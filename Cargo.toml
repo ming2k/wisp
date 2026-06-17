@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2021"
+license = "GPL-3.0-or-later"
+rust-version = "1.80"
+
+[workspace.dependencies]
+# flux graphics stack (sibling checkout, in active development).
+flux = { path = "../flux/core/bindings/rust/flux" }
+flux-text = { path = "../flux/text/bindings/rust/flux-text" }
+
+# Release profile: full LTO + strip for a small, fast-starting binary.
+# `debug = "line-tables-only"` keeps backtraces useful without bloating the
+# binary with full debuginfo.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+debug = "line-tables-only"
+panic = "abort"

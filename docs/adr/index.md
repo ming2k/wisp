@@ -1,0 +1,12 @@
+# Architecture Decision Records
+
+Durable technical decisions for wisp, newest-numbered last. ADRs are
+immutable once accepted; to change a decision, write a new ADR that
+supersedes the old one. New ADRs start from [the template](template.md).
+
+| ADR | Title | Status |
+|-----|-------|--------|
+| [0001](0001-flux-graphics-stack.md) | Render through the flux graphics stack | Accepted |
+| [0002](0002-plain-markdown-managed-store.md) | Notes are plain Markdown in an auto-managed store | Accepted |
+| [0003](0003-active-line-reveals-markup.md) | The caret's line reveals raw Markdown | Accepted |
+| [0004](0004-own-flux-text-bindings.md) | wisp owns the flux-text Rust bindings | Accepted |

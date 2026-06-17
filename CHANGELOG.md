@@ -1,0 +1,160 @@
+# Changelog
+
+User-visible changes to wisp. This project follows semantic versioning; while
+pre-1.0, minor versions may include breaking changes.
+
+## Unreleased
+
+### Added
+
+- Text selection in the editor: drag with the mouse to select a range,
+  double-click to select a word, triple-click to select a line, and
+  `Ctrl+Left`/`Ctrl+Right` to jump the caret one word at a time. The selected
+  range is highlighted (light + dark themes) and replaced when you type, or
+  deleted by `Backspace`/`Delete`. `Ctrl+C` / `Ctrl+X` / `Ctrl+V` shuttle
+  text through the system clipboard; `Ctrl+V` also ingests a clipboard image
+  when no text is available.
+- Undo/redo: every editing step is recorded. `Ctrl+Z` steps back, `Ctrl+Y`
+  or `Ctrl+Shift+Z` steps forward. Consecutive character typing (or
+  Backspace) collapses into a single undo step; moving the caret or
+  selecting starts a new step.
+- Richer Markdown rendering: nested bullets (indent-based), GFM task lists
+  (`- [ ]` / `- [x]` with a checkbox glyph), blockquotes (drawn with a
+  soft left bar and muted text), and GFM pipe tables (column-aligned, with
+  a tinted header row). The structured-block parser in `wisp-core` keeps
+  these as paragraphs/bullets for export compatibility; rendering is in the
+  page painter.
+- Image ingestion: drag a PNG/JPEG onto the window, or `Ctrl+V` a clipboard
+  image, and wisp stores it content-addressed and inserts a Markdown
+  reference at the caret. The image renders inline once the editor leaves
+  its source line.
+- Syntax-tinted code blocks: fenced code with a language hint
+  (```` ```rust ```` ) is highlighted via `syntect`, with the theme picked
+  to match the editor's light/dark mode. Multi-line constructs (block
+  comments, raw strings) highlight correctly across lines.
+- Note switcher: press `Ctrl+P` for a palette that searches across all
+  notes (title + body) and jumps to the selected match. Type to filter,
+  `Up`/`Down` to navigate, `Enter` to open, `Esc` to close.
+- IME pre-edit display: composition (CJK, dead keys, etc.) renders in-line
+  at the caret with an underline + caret bar, and the OS candidate window
+  follows the caret via `set_ime_cursor_area`.
+- Export: `wisp --export md|html|pdf [PATH]` writes the current note in the
+  chosen format. Markdown is the body verbatim; HTML is a self-contained
+  document (escaped, with light/dark CSS via `prefers-color-scheme`); PDF
+  rasterizes the page offscreen and embeds it via `printpdf`. HTML emission
+  is unit-tested in `wisp-core`.
+- flux-md Rust bindings (in the sibling `flux` repo): `flux-md-sys` (bindgen
+  over `<flux/md.h>`) and `flux-md` (safe `Md` renderer + `Theme`). Includes
+  a fix to `flux/text/meson.build` so flux-text builds correctly as a
+  flux-md subproject (flux core's include dir is now added explicitly).
+- Editor window: open wisp to the most recent note or a blank one, type to
+  edit, move the caret with the arrow/Home/End keys, and scroll with the
+  mouse wheel. Press `Ctrl+S` to save and `Ctrl+N` to start a new note.
+- Live, Typora-style Markdown rendering: headings, paragraphs, bullets, and
+  fenced code blocks render styled, with `**bold**` and `` `code` `` inline.
+  The line being edited shows its raw Markdown markers.
+- Auto-managed note store: notes are plain Markdown under the platform data
+  dir, listed most-recently-modified first, with case-insensitive title and
+  body search. The store derives titles and timestamps; empty notes are
+  pruned.
+- Inline images: `![alt](src)` renders an embedded picture; images are stored
+  content-addressed and deduplicated.
+- Headless rendering: `wisp --png` and `wisp --png-media` render a note to a
+  PNG without a window.
+- Collapsible sidebar (built with flux-ui), styled after VS Code: an
+  always-visible activity strip of flat icon buttons (the current view
+  highlighted, the settings gear pinned to the bottom edge) plus a note-list
+  panel opened and closed from the notes icon. The list is split into
+  collapsible Working and History groups: Working lists dirty in-memory drafts
+  and marks them with `*`, while History lists saved notes. Rows use flux-ui's
+  borderless `selectable` style — flat, full-width, clickable anywhere, with
+  the open note highlighted — sitting flush in the panel with no bordered
+  button pills or framed list box.
+- Settings page (sidebar gear): switch theme (light/dark), adjust the editor
+  body text size, choose whether the sidebar starts expanded, and see where
+  notes are stored. Settings persist next to the note store.
+- Release packaging: `cargo build --release` produces a small, LTO-stripped
+  binary. `packaging/linux/` carries an XDG `.desktop` entry, an SVG icon,
+  and an `install.sh` to drop them into `/usr/local` (or any prefix).
+  `packaging/macos/` carries an `Info.plist` and a `bundle.sh` that wraps
+  the release binary in a `.app` bundle.
+
+### Fixed
+
+- WYSIWYG marker reveal: when the caret lands on a heading, bullet, task
+  item, or blockquote line, the editor now draws the *raw* Markdown source
+  (`# Foo`, `- foo`, `- [ ] foo`, `> foo`) instead of the styled-and-stripped
+  form, so the markup itself is editable. The bullet glyph, checkbox, and
+  quote bar are suppressed on the focused line to avoid duplication; the
+  selection highlight and caret position map to raw bytes on that line. Off
+  the caret line the styled rendering stays as before.
+- IME on startup: `set_ime_allowed` is now toggled on every
+  `WindowEvent::Focused` transition. The initial enable in `resumed` races
+  the compositor on some Wayland stacks; the focus handler re-establishes
+  it the first time the window is actually mapped and focused.
+- Glyph weight: flux-text's regular slot was initialised with
+  `FC_WEIGHT_REGULAR` (= 80) passed in where a CSS weight (1–1000) was
+  expected. `weight_to_fc(80)` clamped into the THIN bucket, so fontconfig
+  matched the thinnest available face — most visible on CJK (more strokes
+  per em than Latin), but Latin glyphs were starved too. The slot is now
+  initialised with `400.0f`, which `weight_to_fc` maps to
+  `FC_WEIGHT_REGULAR` (80) as intended. Fix lives in
+  `flux/text/src/face.c`.
+- Scroll flicker on short documents: the mouse-wheel handler now clamps
+  `scroll_y` against the cached content height from the previous paint
+  before applying the delta. Previously a document shorter than the
+  viewport could be scrolled by a wheel tick, then snapped back to 0 on
+  the next paint — the in-between frame read as flicker.
+- Scroll get reverted on long documents: the caret-tracking block ran on
+  every paint and forced `scroll_y` back to wherever the caret sat, so
+  scrolling up (or dragging the new scrollbar) to read earlier content
+  was undone on the next frame. Caret-tracking is now gated on
+  `editor.caret() != last_caret` — it only re-anchors when the caret
+  actually moves (typing, click, undo, paste), not on wheel / scrollbar
+  input.
+- Visible scrollbar: the editor now paints a right-edge scrollbar (track +
+  thumb) when the content overflows the viewport. The thumb is draggable
+  (cursor follows the grab point 1:1), and clicks on the empty track page
+  toward the click. The cursor switches to a pointer over the scrollbar.
+- Selection highlight was invisible (and any semi-transparent fill, including
+  the blockquote bar and table tint, rendered as the wrong colour). The flux
+  canvas blends premultiplied SRC_OVER, but `Rgba::to_flux` was packing
+  straight-alpha colours through `flux::rgba` — fine for opaque colours but
+  read as already-premultiplied at alpha < 255. `to_flux` now premultiplies
+  on the Rust side, mirroring flux's `flux_color_rgba_premul`. The selection
+  tint was also bumped from alpha 48 → 96 so it reads at a glance.
+- Editor hit testing: clicking inside the editor now moves the caret to the
+  clicked text position, and hovering the editor uses the system text cursor.
+- First-run window state: the real editor now opens to a blank note when the
+  store is empty instead of injecting the `Welcome to wisp` sample. The sample
+  remains available in headless `--png` renders.
+- Sidebar hierarchy: Working and History now use vector chevron icons and
+  indented child rows instead of text disclosure markers.
+- Sidebar focus styling: clicking disclosure headers or note rows no longer
+  leaves an extra focus border; hover, selection fill, and the selected-row
+  accent carry the visible state.
+- Sidebar layout polish: activity-strip icons now use square hit targets with
+  centered glyphs, and expanded disclosure headers no longer paint a
+  background behind their child rows.
+- Sidebar grouping: the safe Rust `collapsing` wrapper now closes the opened
+  container after its body, so expanding Working no longer nests History under
+  it.
+- Sidebar toggle is now immediate. Chrome actions (toggle sidebar, open note)
+  mutate state read by the *next* frame, but no repaint was requested —
+  so under `ControlFlow::Wait` the change only appeared on the next unrelated
+  input event, reading as a laggy toggle. The frame now requests a redraw when
+  an action fires. The editor offset also derives from the same sidebar-state
+  snapshot used to build the chrome, so a toggle can no longer reserve panel
+  space the chrome hasn't drawn yet (briefly showing an empty gap).
+- HiDPI rendering: the editor now lays out and draws correctly at fractional
+  and integer display scales (e.g. 200% on Wayland) instead of crowding into
+  a corner with mis-sized text. The flux canvas owns the content scale and
+  flux-text rasterises glyphs to match it.
+- Anti-aliased UI: flux's canvas now renders to a 4x MSAA target, and rounded
+  rectangles and circles (buttons, checkboxes, radios) go through a
+  signed-distance-field fill for resolution-independent edges — crisp at 100%
+  scale, not just on HiDPI.
+
+### Notes
+
+wisp is pre-release and unstable; there are no tagged versions yet.

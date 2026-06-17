@@ -1,0 +1,12 @@
+# Explanation
+
+Understanding-oriented documentation: how wisp is put together and why. For
+decision history, follow the links into the
+[Architecture Decision Records](../adr/index.md).
+
+| Page | Topic |
+|------|-------|
+| [Architecture](architecture.md) | The whole system: principles, crates, and dependencies |
+| [Rendering Pipeline](rendering-pipeline.md) | How a note becomes pixels each frame |
+| [Storage Model](storage-model.md) | How notes and media are managed on disk |
+| [The flux Stack](flux-stack.md) | What wisp uses from flux and how it is bound to Rust |

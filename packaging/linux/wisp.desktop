@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=wisp
+GenericName=Note-taking Editor
+Comment=A WYSIWYG Markdown notebook.
+Comment[zh_CN]=所见即所得的 Markdown 笔记本
+TryExec=wisp
+Exec=wisp %F
+Icon=wisp
+Terminal=false
+Categories=Office;TextEditor;Utility;
+MimeType=text/markdown;
+Keywords=notes;markdown;editor;wisp;
+StartupNotify=true
+StartupWMClass=wisp

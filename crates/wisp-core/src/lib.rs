@@ -1,0 +1,26 @@
+//! wisp-core — the document model and the auto-managed note store.
+//!
+//! No graphics dependency: everything here is pure logic, unit-testable and
+//! reusable for headless tooling (import/export, search indexing).
+//!
+//! Modules: [`id`] (note identity), [`note`] (the note), [`doc`] (Markdown
+//! parsing into blocks and inline spans), [`edit`] (the caret/editor model),
+//! [`settings`] (persisted preferences), and [`store`] (the auto-managed note
+//! + media store). See `docs/explanation/architecture.md` and
+//! `docs/dev/roadmap.md`.
+
+pub mod doc;
+pub mod edit;
+pub mod export;
+pub mod id;
+pub mod note;
+pub mod settings;
+pub mod store;
+
+pub use doc::{inline_spans, parse, Block, Span};
+pub use edit::Editor;
+pub use export::to_html;
+pub use id::NoteId;
+pub use note::Note;
+pub use settings::Settings;
+pub use store::{NoteMeta, Store};

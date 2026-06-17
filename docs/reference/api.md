@@ -1,0 +1,184 @@
+# API Reference
+
+Public Rust API of the `wisp-core` and `wisp-render` crates. For task
+examples, see the [how-to guides](../how-to/index.md); for terms, see the
+[Glossary](glossary.md).
+
+Coverage grows with the code; this lists the current public surface. Types
+are pre-1.0 and may change.
+
+## `wisp-core`
+
+### `NoteId`
+
+A sortable, time-ordered 128-bit note identifier (ULID layout): 48 bits of
+millisecond timestamp followed by 80 random bits, rendered as 26 Crockford
+base-32 characters. Lexicographic order matches creation order.
+
+| Item | Signature | Notes |
+|------|-----------|-------|
+| `NoteId::new` | `fn() -> NoteId` | Mints a fresh id stamped now |
+| `NoteId::timestamp_ms` | `fn(&self) -> u64` | Embedded creation time, ms since the Unix epoch |
+| `NoteId::to_string` | `fn(&self) -> String` | 26-char Crockford base-32 form |
+| `NoteId::parse` | `fn(&str) -> Option<NoteId>` | Parses the base-32 form |
+
+Implements `Copy`, `Ord`, `Hash`, `Display`, and `Default` (= `new`).
+
+### `Note`
+
+A single note. Fields are public.
+
+| Field | Type | Meaning |
+|-------|------|---------|
+| `id` | `NoteId` | Identity |
+| `body` | `String` | Markdown source (source of truth) |
+| `created_ms` | `u64` | Creation time, ms since the Unix epoch |
+| `modified_ms` | `u64` | Last-modified time, ms since the Unix epoch |
+
+| Item | Signature | Notes |
+|------|-----------|-------|
+| `Note::new` | `fn() -> Note` | Empty note stamped now |
+| `Note::from_markdown` | `fn(impl Into<String>) -> Note` | Note from existing Markdown |
+| `Note::title` | `fn(&self) -> &str` | First non-empty line, heading markers stripped; `"Untitled"` if empty |
+| `Note::is_empty` | `fn(&self) -> bool` | True if the body is blank |
+
+### `doc`
+
+Markdown parsing into a flat block model. See
+[Rendering Pipeline](../explanation/rendering-pipeline.md) for how blocks and
+spans are used.
+
+| Item | Signature |
+|------|-----------|
+| `parse` | `fn(&str) -> Vec<Block>` |
+| `inline_spans` | `fn(&str) -> Vec<Span>` |
+
+`Block` variants: `Heading { level: u8, text: String }`,
+`Paragraph { lines: Vec<String> }`, `Bullet { text: String }`,
+`Code { lines: Vec<String> }`, `Image { alt: String, src: String }`.
+
+`Span` fields: `text: String`, `bold: bool`, `code: bool`. Unmatched inline
+markers are returned as literal text.
+
+### `Editor`
+
+A `Note` plus a caret (a byte offset kept on a UTF-8 boundary). Editing
+methods update the note's `modified_ms`. See
+[ADR-0003](../adr/0003-active-line-reveals-markup.md).
+
+| Item | Signature | Notes |
+|------|-----------|-------|
+| `Editor::new` | `fn(Note) -> Editor` | Caret at end of body |
+| `Editor::empty` | `fn() -> Editor` | Editor on a fresh empty note |
+| `Editor::note` / `note_mut` | `fn(&self) -> &Note` / `fn(&mut self) -> &mut Note` | Access the note (e.g. to save) |
+| `Editor::body` | `fn(&self) -> &str` | The Markdown source |
+| `Editor::caret` | `fn(&self) -> usize` | Caret byte offset |
+| `Editor::set_caret` | `fn(&mut self, usize)` | Move the caret, snapping to a valid UTF-8 boundary |
+| `Editor::caret_line_col` | `fn(&self) -> (usize, usize)` | `(line_index, byte_column)` |
+| `Editor::insert` / `insert_char` | `fn(&mut self, &str)` / `fn(&mut self, char)` | Insert at caret |
+| `Editor::newline` | `fn(&mut self)` | Insert `"\n"` |
+| `Editor::backspace` / `delete_forward` | `fn(&mut self) -> bool` | Delete a char; returns whether anything changed |
+| `Editor::move_left` / `move_right` | `fn(&mut self)` | Char-wise caret movement |
+| `Editor::move_home` / `move_end` | `fn(&mut self)` | Line start / end |
+| `Editor::move_up` / `move_down` | `fn(&mut self)` | Line-wise, preserving a goal column |
+
+### `Store`
+
+The auto-managed note store. Notes are `<id>.md` under `<root>/notes/`;
+media are content-addressed under `<root>/media/`. See
+[ADR-0002](../adr/0002-plain-markdown-managed-store.md) and
+[Storage Model](../explanation/storage-model.md). All fallible operations
+return `std::io::Result`.
+
+| Item | Signature | Notes |
+|------|-----------|-------|
+| `Store::open` | `fn(impl AsRef<Path>) -> io::Result<Store>` | Creates `notes/` and `media/` |
+| `Store::open_default` | `fn() -> io::Result<Store>` | `$XDG_DATA_HOME/wisp` or `~/.local/share/wisp` |
+| `Store::notes_dir` / `media_dir` | `fn(&self) -> &Path` | Storage directories |
+| `Store::create` | `fn(&self) -> Note` | A fresh note (not written until saved) |
+| `Store::save` | `fn(&self, &mut Note) -> io::Result<()>` | Atomic write; saving an empty note removes it |
+| `Store::load` | `fn(&self, NoteId) -> io::Result<Note>` | Reads a note by id |
+| `Store::delete` | `fn(&self, NoteId) -> io::Result<()>` | Idempotent |
+| `Store::list` | `fn(&self) -> io::Result<Vec<NoteMeta>>` | Most-recently-modified first |
+| `Store::search` | `fn(&self, &str) -> io::Result<Vec<NoteMeta>>` | Case-insensitive title + body; empty query lists all |
+| `Store::add_media` | `fn(&self, &[u8], &str) -> io::Result<String>` | Stores a blob, returns `media/<hash>.<ext>` |
+| `Store::media_path` | `fn(&self, &str) -> PathBuf` | Resolves a media reference to an absolute path |
+| `Store::read_media` | `fn(&self, &str) -> io::Result<Vec<u8>>` | Reads a media blob |
+
+`NoteMeta` fields: `id: NoteId`, `title: String`, `created_ms: u64`,
+`modified_ms: u64`.
+
+The store also persists user preferences via [`Settings`](#settings):
+`Store::settings_path`, `Store::load_settings` (defaults if absent), and
+`Store::save_settings`.
+
+### `Settings`
+
+User preferences, persisted as a plain `key=value` file at the store root.
+No graphics dependency, so the model stays headless and testable. Unknown keys
+are ignored and missing keys fall back to defaults.
+
+| Field | Type | Meaning |
+|-------|------|---------|
+| `dark` | `bool` | Use the dark theme (default `false`) |
+| `font_size` | `f32` | Editor body text size, logical px (default 17, clamped 12–28) |
+| `sidebar_expanded` | `bool` | Whether the sidebar starts expanded (default `true`) |
+
+| Item | Signature | Notes |
+|------|-----------|-------|
+| `Settings::load` | `fn(impl AsRef<Path>) -> Settings` | Defaults if missing/unreadable |
+| `Settings::save` | `fn(&self, impl AsRef<Path>) -> io::Result<()>` | Atomic write |
+
+Implements `Copy`, `PartialEq`, and `Default`.
+
+## `wisp-render`
+
+Re-exports the `flux` and `flux_text` crates, so flux's own types are
+reachable as `wisp_render::flux::*` (for example `wisp_render::flux::Format`,
+the pixel format enum).
+
+### Colour and theme
+
+| Item | Signature | Notes |
+|------|-----------|-------|
+| `Rgba::new` | `fn(u8, u8, u8, u8) -> Rgba` | Straight-alpha RGBA |
+| `Rgba::rgb` | `fn(u8, u8, u8) -> Rgba` | Opaque |
+| `Rgba::hex` | `fn(u32) -> Rgba` | `0xRRGGBB`, opaque |
+| `Rgba::with_alpha` | `fn(self, u8) -> Rgba` | Same colour, new opacity |
+| `Rgba::to_flux` | `fn(self) -> u32` | Packed `flux_color` |
+| `Theme::light` / `dark` | `fn() -> Theme` | Presets; `Default` = `light` |
+
+`Theme` fields: `background`, `text`, `muted`, `accent`, `selection`,
+`code_bg`, all `Rgba`.
+
+### Text
+
+| Item | Signature | Notes |
+|------|-----------|-------|
+| `TextEngine::new` | `fn(&flux::Device) -> Result<TextEngine, Box<dyn Error>>` | Pairs a flux-text context with a per-frame arena |
+| `TextEngine::set_scale` | `fn(&self, f32)` | Device-pixel (HiDPI) scale for measuring; drawing uses the canvas's content scale |
+| `TextEngine::frame_reset` | `fn(&self)` | Reclaim glyph scratch; call once per frame |
+| `TextEngine::measure` | `fn(&self, &str, &Style) -> Metrics` | Shaped extent, logical pixels |
+| `TextEngine::draw` | `fn(&self, &flux::Canvas, f32, f32, &str, &Style)` | Paint a run at a top-left position |
+| `TextEngine::shaper` | `fn(&self) -> &flux_text::Text` | Underlying context for caret mapping |
+| `style` | `fn(f32, Rgba) -> Style` | Build a `Style` from a size and colour |
+| `headless_device` | `fn() -> Result<flux::Device, flux::Error>` | A headless flux device for offscreen rendering |
+
+`Style`, `Metrics`, and `XRange` are re-exported from `flux_text`.
+
+### Images
+
+| Item | Signature | Notes |
+|------|-----------|-------|
+| `ImageCache::new` | `fn() -> ImageCache` | Empty cache |
+| `ImageCache::contains` | `fn(&self, &str) -> bool` | Whether a key is uploaded |
+| `ImageCache::get` | `fn(&self, &str) -> Option<&CachedImage>` | Uploaded image for a key |
+| `ImageCache::load` | `fn(&mut self, &flux::Device, &str, &[u8]) -> Result<(), Box<dyn Error>>` | Decode (PNG/JPEG) and upload once |
+
+`CachedImage` fields: `image: flux::Image`, `width: u32`, `height: u32`.
+
+## See Also
+
+- [CLI Reference](cli.md)
+- [Glossary](glossary.md)
+- [How-to guides](../how-to/index.md)

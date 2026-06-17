@@ -1,0 +1,60 @@
+//! Text rendering for wisp, over flux-text.
+//!
+//! [`TextEngine`] bundles a flux-text shaping context with the per-frame arena
+//! its glyph quads are allocated from. The render loop calls
+//! [`TextEngine::frame_reset`] once per frame, then [`TextEngine::draw`] for
+//! each run; [`TextEngine::measure`] is available for layout without painting.
+
+pub use flux_text::{Metrics, Style, XRange};
+
+use crate::color::Rgba;
+
+/// Scratch capacity for one frame's worth of glyph quads. Generous for a
+/// screenful of note text; grows are a future concern, not a correctness one.
+const ARENA_BYTES: usize = 1 << 20; // 1 MiB
+
+/// A shaping + drawing context paired with its per-frame scratch arena.
+pub struct TextEngine {
+    text: flux_text::Text,
+    arena: flux::Arena,
+}
+
+impl TextEngine {
+    /// Create an engine that uploads its glyph atlas through `device`.
+    pub fn new(device: &flux::Device) -> Result<TextEngine, Box<dyn std::error::Error>> {
+        let text = flux_text::Text::new(device)?;
+        let arena = flux::Arena::with_capacity(ARENA_BYTES)?;
+        Ok(TextEngine { text, arena })
+    }
+
+    /// Set the device-pixel scale (HiDPI). Call when the surface scale changes.
+    pub fn set_scale(&self, scale: f32) {
+        self.text.set_scale(scale);
+    }
+
+    /// Reclaim the glyph-quad scratch. Call once at the top of each frame,
+    /// before any [`draw`](Self::draw) calls for that frame.
+    pub fn frame_reset(&self) {
+        self.arena.reset();
+    }
+
+    /// Shaped extent of `s` in `style`, logical pixels.
+    pub fn measure(&self, s: &str, style: &Style) -> Metrics {
+        self.text.measure(s, style)
+    }
+
+    /// Paint `s` with its top-left at `(x, y)` (logical pixels).
+    pub fn draw(&self, canvas: &flux::Canvas, x: f32, y: f32, s: &str, style: &Style) {
+        self.text.draw(canvas, &self.arena, x, y, s, style);
+    }
+
+    /// Access the underlying flux-text context for caret/selection mapping.
+    pub fn shaper(&self) -> &flux_text::Text {
+        &self.text
+    }
+}
+
+/// Build a flux-text [`Style`] from a size and a wisp [`Rgba`] colour.
+pub fn style(size_px: f32, color: Rgba) -> Style {
+    Style::new(size_px, color.to_flux())
+}

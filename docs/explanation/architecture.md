@@ -1,0 +1,75 @@
+# Architecture
+
+wisp is a what-you-see-is-what-you-get note-taking application written in
+Rust. It renders through the flux graphics stack and keeps notes in a
+built-in, auto-managed store so the user never thinks about files. This page
+is the system overview; the sibling pages cover the
+[rendering pipeline](rendering-pipeline.md), the
+[storage model](storage-model.md), and [the flux stack](flux-stack.md) in
+depth.
+
+## Product principles
+
+1. **Capture is instant.** Launch lands the user in a writable buffer — the
+   most recent note or a blank one. `Ctrl+N` starts another note, and `Ctrl+S`
+   saves without exposing a file dialog.
+2. **The Markdown is the document.** Like Typora, there is no split
+   editor/preview. Source and rendered form are one surface; the caret's line
+   shows raw Markdown while other lines render styled. See
+   [ADR-0003](../adr/0003-active-line-reveals-markup.md).
+3. **Notes are managed, not filed.** The store owns persistence: stable ids,
+   explicit saves, listing, and search. The user organizes by writing and
+   searching.
+   See [ADR-0002](../adr/0002-plain-markdown-managed-store.md).
+4. **Media is first-class.** An embedded image is stored content-addressed
+   alongside notes and rendered inline.
+
+## Crates
+
+wisp is a Cargo workspace of three crates with a strict dependency direction:
+`wisp-app` depends on `wisp-render` and `wisp-core`; `wisp-render` depends on
+flux; `wisp-core` depends on nothing graphical.
+
+| Crate | Responsibility | Depends on |
+|-------|----------------|------------|
+| `wisp-core` | Document model, Markdown parsing, editor, and the note store. No GPU. | std only |
+| `wisp-render` | Drawing over flux: colour, theme, text shaping, image upload. | `flux`, `flux-text` |
+| `wisp-app` | The binary: windowing, the frame loop, page layout, the flux-ui chrome (sidebar + settings), input, and save shortcuts. | `wisp-core`, `wisp-render`, `flux-ui` |
+
+Because `wisp-core` has no graphics dependency, the model, parser, editor, and
+store are fully unit-testable without a GPU and reusable for headless tooling.
+See [Project Layout](../dev/project-layout.md) for the module map.
+
+## Two render paths, one painter
+
+`wisp-app` can drive flux two ways, and both call the same page painter:
+
+- **Headless** renders to an offscreen flux surface and reads the pixels back
+  to a PNG — deterministic and windowless.
+- **Windowed** renders to a flux swapchain on a `VkSurfaceKHR` obtained from a
+  winit window.
+
+Sharing one painter means a correct headless image implies a correct window
+frame. The mechanics are in [Rendering Pipeline](rendering-pipeline.md).
+
+## Why the editor does not just use flux-md
+
+flux-md renders Markdown read-only and defers caret, selection, and editing. A
+Typora-style surface needs a caret model, exact hit mapping, and live inline
+styling, so wisp builds its own line-based layout over flux-text and the flux
+canvas. flux-md remains useful for static export and as a styling reference.
+See [The flux Stack](flux-stack.md).
+
+## Current limits
+
+wisp is early. The editor supports caret movement, click-to-place-caret,
+editing, inline styling, and scrolling, but not yet selection or undo/redo;
+images render but are not yet ingested from paste or drop. The
+[Roadmap](../dev/roadmap.md) tracks what is done versus planned.
+
+## See Also
+
+- [Rendering Pipeline](rendering-pipeline.md)
+- [Storage Model](storage-model.md)
+- [The flux Stack](flux-stack.md)
+- [Architecture Decision Records](../adr/index.md)

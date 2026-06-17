@@ -1,0 +1,154 @@
+//! Headless render: paint a note to an offscreen flux surface and write a PNG.
+//! No window, no display server — deterministic, and the basis for visual
+//! tests.
+
+use std::path::Path;
+
+use wisp_core::Editor;
+use wisp_render::{flux, ImageCache, TextEngine, Theme};
+
+use crate::page;
+
+const WIDTH: u32 = 800;
+const HEIGHT: u32 = 600;
+
+/// Render `editor`'s note to a PNG. `media` is a set of `(reference, bytes)`
+/// pairs (e.g. from the store) to decode and upload so embedded images render.
+pub fn render_to_png(
+    editor: &Editor,
+    media: &[(String, Vec<u8>)],
+    out: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let theme = Theme::light();
+
+    let device = wisp_render::headless_device()?;
+    let surface = flux::Surface::offscreen(&device, WIDTH, HEIGHT)?;
+    let canvas = flux::Canvas::new(&surface)?;
+    let engine = TextEngine::new(&device)?;
+    engine.set_scale(1.0);
+
+    let mut images = ImageCache::new();
+    for (key, bytes) in media {
+        if let Err(e) = images.load(&device, key, bytes) {
+            eprintln!("wisp: could not load image {key:?}: {e}");
+        }
+    }
+
+    let frame = surface.begin_frame()?;
+    engine.frame_reset();
+    canvas.begin(&frame, Some(theme.background.to_flux()))?;
+    page::paint_note(
+        &canvas,
+        &engine,
+        theme,
+        editor.body(),
+        Some(editor.caret()),
+        None,
+        None,
+        &images,
+        WIDTH as f32,
+        0.0,
+        page::BODY_PX,
+    );
+    canvas.end();
+    frame.submit()?;
+    frame.present()?;
+
+    let mut pixels = vec![0u8; (WIDTH * HEIGHT * 4) as usize];
+    surface.read_pixels(&mut pixels)?;
+    write_png(out, &pixels, WIDTH, HEIGHT)?;
+    Ok(())
+}
+
+/// Render the app chrome (activity strip + note-list panel) to a PNG via
+/// flux-ui, so the sidebar styling can be eyeballed without a window/display
+/// server. Builds one quiescent frame (no input) over a sample note list.
+pub fn render_chrome_to_png(out: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    use flux_ui::{Input, Ui};
+    use wisp_core::{NoteId, Settings};
+
+    use crate::chrome;
+
+    const W: u32 = 420;
+    const H: u32 = 600;
+
+    let theme = Theme::light();
+    let device = wisp_render::headless_device()?;
+    let surface = flux::Surface::offscreen(&device, W, H)?;
+    let canvas = flux::Canvas::new(&surface)?;
+
+    // SAFETY: the device outlives `ui` (dropped at function end, after `ui`).
+    let mut ui = unsafe { Ui::with_device(device.as_raw() as *mut _)? };
+    ui.set_scale(1.0);
+    ui.set_theme(chrome::chrome_theme(false));
+
+    let current = NoteId::new();
+    let notes = vec![
+        (NoteId::new(), "Meeting notes".to_string()),
+        (NoteId::new(), "Grocery list".to_string()),
+    ];
+    let working_notes = vec![chrome::NoteRow {
+        id: current,
+        title: "Current note".to_string(),
+        dirty: true,
+    }];
+    let mut settings = Settings::default();
+    let mut view = chrome::View::Editor;
+    let mut actions = Vec::new();
+
+    let mut input = Input::default();
+    input.set_display_size(W as f32, H as f32);
+
+    // Two frames: the first establishes prev_rects, the second settles
+    // hover/active animation so the steady state is what we capture.
+    let mut palette = chrome::PaletteState::new();
+    for _ in 0..2 {
+        ui.frame(&input, |f| {
+            let mut st = chrome::ChromeState {
+                view: &mut view,
+                expanded: true,
+                settings: &mut settings,
+                working_notes: &working_notes,
+                history_notes: &notes,
+                working_current: Some(current),
+                history_current: None,
+                data_dir: "/tmp/wisp",
+                palette: &mut palette,
+                actions: &mut actions,
+            };
+            chrome::build(f, &mut st);
+        });
+        actions.clear();
+    }
+
+    let frame = surface.begin_frame()?;
+    canvas.begin(&frame, Some(theme.background.to_flux()))?;
+    // SAFETY: inside the canvas envelope; `ui` was created with this device.
+    unsafe { ui.render(canvas.as_raw() as *mut _)? };
+    canvas.end();
+    frame.submit()?;
+    frame.present()?;
+
+    let mut pixels = vec![0u8; (W * H * 4) as usize];
+    surface.read_pixels(&mut pixels)?;
+    write_png(out, &pixels, W, H)?;
+    Ok(())
+}
+
+pub fn write_png(
+    path: &Path,
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let file = std::fs::File::create(path)?;
+    let w = std::io::BufWriter::new(file);
+    let mut encoder = png::Encoder::new(w, width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.write_header()?.write_image_data(rgba)?;
+    Ok(())
+}
