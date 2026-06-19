@@ -66,7 +66,13 @@ pub fn sidebar_width(expanded: bool) -> f32 {
 /// UI shape without editing individual widgets.
 pub fn chrome_theme(dark: bool) -> Theme {
     let theme = if dark { Theme::dark() } else { Theme::light() };
-    theme.with_corner_radius(4.0).with_border_width(1.0)
+    theme
+        .with_corner_radius(4.0)
+        .with_border_width(1.0)
+        // Calm active state for the activity strip: drop the accent bar and
+        // accent-tinted glyph, keep only the background tint. The strip
+        // reads as a quiet flat column instead of a row of accent marks.
+        .with_active_indicator_width(0.0)
 }
 
 /// A request from the chrome to be applied by the app after the frame (kept
@@ -133,6 +139,82 @@ impl Default for PaletteState {
     }
 }
 
+/// Sidebar quick-filter state. Toggled from a search icon in the panel
+/// header; while open the host routes printable keystrokes (and Backspace)
+/// into `query`, and chrome filters the Working/History lists by it.
+/// Distinct from [`PaletteState`] (a Ctrl+P modal over all notes) — this
+/// one stays inline in the sidebar and only narrows the rows already shown.
+pub struct SidebarSearch {
+    pub open: bool,
+    pub query: String,
+}
+
+impl SidebarSearch {
+    pub fn new() -> Self {
+        SidebarSearch {
+            open: false,
+            query: String::new(),
+        }
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+        self.query.clear();
+    }
+}
+
+impl Default for SidebarSearch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Case-insensitive substring test used by the sidebar filter. An empty
+/// (or whitespace-only) query matches everything so the unfiltered list
+/// renders unchanged when the field is open but untouched.
+fn matches_query(title: &str, query: &str) -> bool {
+    let q = query.trim();
+    if q.is_empty() {
+        return true;
+    }
+    title.to_lowercase().contains(&q.to_lowercase())
+}
+
+#[cfg(test)]
+mod sidebar_search_tests {
+    use super::*;
+
+    #[test]
+    fn empty_query_matches_everything() {
+        assert!(matches_query("Anything", ""));
+        assert!(matches_query("Anything", "   "));
+        assert!(matches_query("", ""));
+    }
+
+    #[test]
+    fn match_is_case_insensitive_substring() {
+        assert!(matches_query("Meeting Notes", "meet"));
+        assert!(matches_query("Meeting Notes", "NOTES"));
+        assert!(matches_query("README.md", "readme"));
+    }
+
+    #[test]
+    fn non_matching_query_excludes() {
+        assert!(!matches_query("Meeting Notes", "xyz"));
+        assert!(!matches_query("", "foo"));
+    }
+
+    #[test]
+    fn close_resets_state() {
+        let mut s = SidebarSearch::new();
+        s.open = true;
+        s.query = "abc".into();
+        s.close();
+        assert!(!s.open);
+        assert!(s.query.is_empty());
+    }
+}
+
 /// Right-click context menu for a sidebar note row.
 ///
 /// State machine:
@@ -159,6 +241,10 @@ pub struct ContextMenuState {
     /// The in-progress alias text. Owned by the host because keystrokes are
     /// dispatched there (matching how the palette handles its query).
     pub buf: String,
+    /// Set by widgets that want the overlay closed this frame. The actual
+    /// `overlay_close` call must happen in `build_context_menu` (the same
+    /// scope that opens/renders the overlay) so the hashed overlay id matches.
+    pub close_overlay: bool,
 }
 
 impl ContextMenuState {
@@ -173,6 +259,7 @@ impl ContextMenuState {
             },
             editing: false,
             buf: String::new(),
+            close_overlay: false,
         }
     }
 
@@ -194,6 +281,7 @@ impl ContextMenuState {
         self.target = None;
         self.editing = false;
         self.buf.clear();
+        self.close_overlay = false;
     }
 
     /// Switch to alias-editing mode, pre-filling the buffer with `initial`
@@ -458,6 +546,7 @@ pub struct ChromeState<'a> {
     /// newline), surfaced in the status bar.
     pub char_count: usize,
     pub palette: &'a mut PaletteState,
+    pub sidebar_search: &'a mut SidebarSearch,
     pub context_menu: &'a mut ContextMenuState,
     pub find: &'a mut FindState,
     pub toasts: &'a mut Toasts,
@@ -473,19 +562,52 @@ pub fn build(f: &mut Frame, st: &mut ChromeState<'_>) {
     f.flex(1.0);
     f.row(|f| {
         // --- activity strip (always visible) -------------------------------
-        // Flat, VS Code-style icons: transparent until hovered, with the
-        // current view highlighted (accent glyph + left accent bar).
+        // The strip icons act as tabs for the sidebar panel: FileText opens
+        // the notes list (Working/History), Search opens the quick-filter
+        // view. Clicking the active tab collapses the panel; clicking the
+        // inactive one switches the view in place. Settings is separate —
+        // it swaps the main region, not the panel.
+        let panel_search = *st.view == View::Editor && st.sidebar_search.open;
+        let panel_notes = *st.view == View::Editor && !st.sidebar_search.open;
         f.size_next(STRIP_W, 0.0);
         f.column(|f| {
             f.size_next(STRIP_W, STRIP_W);
-            if f.icon_button_active(Icon::FileText, *st.view == View::Editor) {
-                if *st.view == View::Editor {
-                    st.actions.push(Action::ToggleSidebar);
-                } else {
+            if f.icon_button_active(Icon::FileText, panel_notes) {
+                if *st.view != View::Editor {
                     *st.view = View::Editor;
+                    st.sidebar_search.close();
                     if !st.expanded {
                         st.actions.push(Action::ToggleSidebar);
                     }
+                } else if !st.expanded {
+                    st.actions.push(Action::ToggleSidebar);
+                    st.sidebar_search.close();
+                } else if st.sidebar_search.open {
+                    // Switching from Search view to Notes view, panel stays.
+                    st.sidebar_search.close();
+                } else {
+                    // Already in Notes view → collapse.
+                    st.actions.push(Action::ToggleSidebar);
+                }
+            }
+            f.size_next(STRIP_W, STRIP_W);
+            if f.icon_button_active(Icon::Search, panel_search) {
+                if *st.view != View::Editor {
+                    *st.view = View::Editor;
+                    st.sidebar_search.open = true;
+                    if !st.expanded {
+                        st.actions.push(Action::ToggleSidebar);
+                    }
+                } else if !st.expanded {
+                    st.actions.push(Action::ToggleSidebar);
+                    st.sidebar_search.open = true;
+                } else if !st.sidebar_search.open {
+                    // Switch from Notes view to Search view, panel stays.
+                    st.sidebar_search.open = true;
+                } else {
+                    // Already in Search view → collapse (and reset filter).
+                    st.actions.push(Action::ToggleSidebar);
+                    st.sidebar_search.close();
                 }
             }
             f.spacer(6.0);
@@ -498,52 +620,21 @@ pub fn build(f: &mut Frame, st: &mut ChromeState<'_>) {
             }
         });
 
-        // --- note-list panel (collapsible) ---------------------------------
+        // --- sidebar panel (collapsible) ----------------------------------
+        // Two mutually-exclusive views share the panel: the notes list
+        // (FileText tab) and the quick-filter results (Search tab). The
+        // strip owns the switch; the panel just renders whichever view is
+        // active. When the panel is collapsed `sidebar_search` is closed
+        // (the host resets it on collapse), so re-expanding always lands in
+        // the notes view unless the user clicks Search.
         if st.expanded {
             f.size_next(PANEL_W, 0.0);
             f.column(|f| {
-                f.title("Notes");
-                f.separator();
-                f.scroll("note-list", |f| {
-                    f.collapsing("WORKING", |f| {
-                        if st.working_notes.is_empty() {
-                            sidebar_child_label(f, "No active notes");
-                        }
-                        for note in st.working_notes {
-                            let label = note_label(note.display_title(), note.dirty);
-                            if sidebar_note_row(
-                                f,
-                                st,
-                                note.id,
-                                &label,
-                                st.working_current == Some(note.id),
-                            ) {
-                                st.actions.push(Action::OpenNote(note.id));
-                            }
-                        }
-                    });
-
-                    f.separator();
-                    f.collapsing("HISTORY", |f| {
-                        if st.history_notes.is_empty() {
-                            sidebar_child_label(f, "No saved history");
-                        }
-                        for (id, title) in st.history_notes.iter() {
-                            let label = if title.is_empty() {
-                                "Untitled"
-                            } else {
-                                title.as_str()
-                            };
-                            // Borderless, full-width nav rows (VS Code-style):
-                            // the open note stays highlighted, the rest are
-                            // flat.
-                            if sidebar_note_row(f, st, *id, label, st.history_current == Some(*id))
-                            {
-                                st.actions.push(Action::OpenNote(*id));
-                            }
-                        }
-                    });
-                });
+                if st.sidebar_search.open && *st.view == View::Editor {
+                    build_search_panel(f, st);
+                } else {
+                    build_notes_panel(f, st);
+                }
             });
         }
 
@@ -581,6 +672,129 @@ pub fn build(f: &mut Frame, st: &mut ChromeState<'_>) {
         // Drop expired toasts for this frame, then render what's left.
         st.toasts.tick();
         build_toasts(f, st);
+    });
+}
+
+/// The notes-list view of the sidebar panel — the FileText tab. Splits the
+/// notes into collapsible Working (unsaved drafts) and History (saved)
+/// groups, exactly as before the search tab existed.
+fn build_notes_panel(f: &mut Frame, st: &mut ChromeState<'_>) {
+    f.scroll("note-list", |f| {
+        f.collapsing("WORKING", |f| {
+            if st.working_notes.is_empty() {
+                sidebar_child_label(f, "No active notes");
+            }
+            for note in st.working_notes {
+                let label = note_label(note.display_title(), note.dirty);
+                if sidebar_note_row(f, st, note.id, &label, st.working_current == Some(note.id)) {
+                    st.actions.push(Action::OpenNote(note.id));
+                }
+            }
+        });
+
+        f.separator();
+        f.collapsing("HISTORY", |f| {
+            if st.history_notes.is_empty() {
+                sidebar_child_label(f, "No saved history");
+            }
+            for (id, title) in st.history_notes.iter() {
+                let label = if title.is_empty() {
+                    "Untitled"
+                } else {
+                    title.as_str()
+                };
+                // Borderless, full-width nav rows (VS Code-style): the open
+                // note stays highlighted, the rest are flat.
+                if sidebar_note_row(f, st, *id, label, st.history_current == Some(*id)) {
+                    st.actions.push(Action::OpenNote(*id));
+                }
+            }
+        });
+    });
+}
+
+/// The quick-filter view of the sidebar panel — the Search tab. Renders the
+/// live query input at the top, then a flat list of every note whose title
+/// matches (case-insensitive substring). Working notes (dirty) are listed
+/// first with their `*` marker; History notes follow, deduped against
+/// Working so a dirty note doesn't appear twice. No group headers — the
+/// list is intentionally flat to keep the eye on the matches.
+///
+/// The host owns keystrokes while this view is open (printable text and
+/// Backspace edit `query`, Escape closes); chrome just paints the result.
+fn build_search_panel(f: &mut Frame, st: &mut ChromeState<'_>) {
+    // Query input row: live text on the left, ✕ on the right to dismiss.
+    f.row(|f| {
+        let label = if st.sidebar_search.query.is_empty() {
+            "Filter…".to_string()
+        } else {
+            format!("> {}", st.sidebar_search.query)
+        };
+        f.label_sized(&label, 12.0);
+        f.flex(1.0);
+        f.spacer(0.0);
+        if f.icon_button(Icon::X) {
+            st.sidebar_search.close();
+        }
+    });
+    f.separator();
+
+    f.scroll("search-results", |f| {
+        let query = st.sidebar_search.query.clone();
+        let matches = |title: &str| matches_query(title, &query);
+
+        // Working (dirty) notes first — keep the in-progress work on top.
+        let visible_working: Vec<&NoteRow> = st
+            .working_notes
+            .iter()
+            .filter(|n| matches(n.display_title()))
+            .collect();
+        let working_ids: Vec<NoteId> = visible_working.iter().map(|n| n.id).collect();
+
+        // Saved notes that aren't already shown as dirty, so a stale saved
+        // copy doesn't double up the active draft.
+        let visible_history: Vec<&(NoteId, String)> = st
+            .history_notes
+            .iter()
+            .filter(|(id, title)| {
+                if working_ids.contains(id) {
+                    return false;
+                }
+                let t = if title.is_empty() {
+                    "Untitled"
+                } else {
+                    title.as_str()
+                };
+                matches(t)
+            })
+            .collect();
+
+        if visible_working.is_empty() && visible_history.is_empty() {
+            sidebar_child_label(
+                f,
+                if query.trim().is_empty() {
+                    "No notes"
+                } else {
+                    "No matches"
+                },
+            );
+        }
+        for note in visible_working {
+            let label = note_label(note.display_title(), note.dirty);
+            if sidebar_note_row(f, st, note.id, &label, st.working_current == Some(note.id)) {
+                st.actions.push(Action::OpenNote(note.id));
+            }
+        }
+        for (id, title) in visible_history {
+            let label = if title.is_empty() {
+                "Untitled"
+            } else {
+                title.as_str()
+            };
+            if sidebar_note_row(f, st, *id, label, st.history_current == Some(*id)) {
+                st.actions.push(Action::OpenNote(*id));
+            }
+        }
     });
 }
 
@@ -754,11 +968,9 @@ fn sidebar_note_row(
         // edge inside the row's prev-frame rect.
         let r = f.response();
         if r.right_clicked {
-            // Open the overlay immediately so its body renders on this same
-            // frame (see `build_context_menu`). The host doesn't need an
-            // action for this — the targeted id and anchor live on
-            // `st.context_menu`, which the host owns across frames.
-            f.overlay_open(CTX_MENU_ID);
+            // Record the target and anchor; the actual overlay_open happens
+            // in `build_context_menu` so the overlay id is hashed in the same
+            // scope where the overlay is rendered (flux-ui ids are scoped).
             st.context_menu.open(id, r.rect);
         }
     });
@@ -797,6 +1009,13 @@ pub const CTX_MENU_ID: &str = "note-context-menu";
 /// handles `Escape` (closing the overlay) and the editing keystrokes (since
 /// wisp routes keyboard input itself, not through flux-ui's textfield).
 fn build_context_menu(f: &mut Frame, st: &mut ChromeState<'_>) {
+    // Open the overlay from the same scope that renders it. flux-ui's overlay
+    // id is `hash(id_stack.top, CTX_MENU_ID)`, so `overlay_open` and
+    // `overlay` must be called under the same scope to address the same slot.
+    if st.context_menu.is_open() && !f.overlay_is_open(CTX_MENU_ID) {
+        f.overlay_open(CTX_MENU_ID);
+    }
+
     let overlay_open = f.overlay_is_open(CTX_MENU_ID);
 
     // If flux-ui dismissed the overlay (click-outside) but our state still
@@ -842,10 +1061,11 @@ fn build_context_menu(f: &mut Frame, st: &mut ChromeState<'_>) {
                         .expect("editing requires a target note");
                     let text = std::mem::take(&mut st.context_menu.buf);
                     st.actions.push(Action::CommitAlias(id, text));
-                    // Tear down both the chrome state and the flux-ui overlay
-                    // now; the host runs the action after the frame.
+                    // Tear down chrome state now; the overlay itself is closed
+                    // after the body returns, from the same scope that opened
+                    // it, so the hashed overlay id matches.
                     st.context_menu.close();
-                    f.overlay_close(CTX_MENU_ID);
+                    st.context_menu.close_overlay = true;
                 }
                 if f.button("Cancel") {
                     st.context_menu.cancel_editing();
@@ -873,11 +1093,19 @@ fn build_context_menu(f: &mut Frame, st: &mut ChromeState<'_>) {
                     let id = st.context_menu.target.expect("menu requires a target note");
                     st.actions.push(Action::DeleteNote(id));
                     st.context_menu.close();
-                    f.overlay_close(CTX_MENU_ID);
+                    st.context_menu.close_overlay = true;
                 }
             });
         }
     });
+
+    // Close the overlay from the render scope if a button inside the body
+    // requested it. `overlay_close` inside the body would hash against the
+    // overlay's own id-stack scope and target the wrong slot.
+    if st.context_menu.close_overlay {
+        st.context_menu.close_overlay = false;
+        f.overlay_close(CTX_MENU_ID);
+    }
 }
 
 /// Best-effort lookup of a note's display title from the chrome's current

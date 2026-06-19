@@ -85,6 +85,10 @@ pub struct App {
     scroll_thumb: Option<(f32, f32, f32, f32)>,
     /// Note-switcher overlay state.
     palette: PaletteState,
+    /// Sidebar quick-filter state (the search icon in the panel header).
+    /// Owned here because keystrokes are routed by the host while the
+    /// filter is open, matching how the palette and find bar work.
+    sidebar_search: chrome::SidebarSearch,
     /// Right-click context menu state (sidebar note rows). Owns the in-progress
     /// alias buffer and the targeted note id.
     context_menu: ContextMenuState,
@@ -282,6 +286,7 @@ impl App {
             scroll_drag: None,
             scroll_thumb: None,
             palette: PaletteState::new(),
+            sidebar_search: chrome::SidebarSearch::new(),
             context_menu: ContextMenuState::new(),
             aliases,
             right_mouse_down: false,
@@ -882,6 +887,30 @@ impl App {
         }
     }
 
+    // ---- sidebar quick-filter --------------------------------------
+
+    /// Handle a keystroke while the sidebar filter input is open. Printable
+    /// text extends the query, Backspace edits the last char, Escape closes
+    /// the input (and clears the filter). Everything else is swallowed so
+    /// the editor underneath doesn't double-handle it.
+    fn handle_sidebar_search_key(&mut self, key: &Key, text: Option<&str>) {
+        match key {
+            Key::Named(NamedKey::Escape) => {
+                self.sidebar_search.close();
+            }
+            Key::Named(NamedKey::Backspace) => {
+                self.sidebar_search.query.pop();
+            }
+            _ => {
+                if let Some(t) = text {
+                    if !t.is_empty() && !t.chars().all(|c| c.is_control()) {
+                        self.sidebar_search.query.push_str(t);
+                    }
+                }
+            }
+        }
+    }
+
     // ---- note context menu (alias / delete) -------------------------
 
     /// Permanently delete a note from the store, refresh the sidebar, and
@@ -952,10 +981,10 @@ impl App {
             Key::Named(NamedKey::Enter) => {
                 let id = self.context_menu.target;
                 let buf = std::mem::take(&mut self.context_menu.buf);
+                // Chrome state is closed here; the overlay itself is closed
+                // on the next `build_context_menu` frame from the same scope
+                // that opens/renders it, so the hashed overlay id matches.
                 self.context_menu.close();
-                if let Some(ui) = self.ui.as_mut() {
-                    ui.overlay_close(chrome::CTX_MENU_ID);
-                }
                 if let Some(id) = id {
                     self.commit_alias(id, buf);
                 }
@@ -1185,6 +1214,7 @@ impl App {
             &gfx.engine,
             theme,
             self.editor.body(),
+            Some(self.editor.caret()),
             &gfx.images,
             self.cursor.0 - sidebar_w,
             self.cursor.1,
@@ -1199,6 +1229,12 @@ impl App {
         match action {
             chrome::Action::ToggleSidebar => {
                 self.sidebar_expanded = !self.sidebar_expanded;
+                // Collapsing the panel hides the filter input; drop any
+                // open query so it isn't silently capturing keystrokes or
+                // narrowing the list the next time the panel opens.
+                if !self.sidebar_expanded {
+                    self.sidebar_search.close();
+                }
             }
             chrome::Action::OpenNote(id) => {
                 self.open_note(id);
@@ -1489,6 +1525,7 @@ impl App {
             };
             let (word_count, char_count) = count_words_and_chars(self.editor.body());
             let mut palette = std::mem::take(&mut self.palette);
+            let mut sidebar_search = std::mem::take(&mut self.sidebar_search);
             let mut context_menu = std::mem::take(&mut self.context_menu);
             let mut find = std::mem::take(&mut self.find);
             let mut toasts = std::mem::take(&mut self.toasts);
@@ -1507,6 +1544,7 @@ impl App {
                     word_count,
                     char_count,
                     palette: &mut palette,
+                    sidebar_search: &mut sidebar_search,
                     context_menu: &mut context_menu,
                     find: &mut find,
                     toasts: &mut toasts,
@@ -1515,6 +1553,7 @@ impl App {
                 chrome::build(f, &mut st);
             });
             self.palette = palette;
+            self.sidebar_search = sidebar_search;
             self.context_menu = context_menu;
             self.find = find;
             self.toasts = toasts;
@@ -1953,9 +1992,9 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::Ime(ime) => {
-                // Only the editor cares about IME; ignore when the palette is
-                // open or we're on a non-editor view.
-                if self.palette.open || self.view != View::Editor {
+                // Only the editor cares about IME; ignore when the palette or
+                // sidebar filter is open or we're on a non-editor view.
+                if self.palette.open || self.sidebar_search.open || self.view != View::Editor {
                     return;
                 }
                 match ime {
@@ -2074,6 +2113,21 @@ impl ApplicationHandler for App {
                         }
                         return;
                     }
+                    // The sidebar quick-filter input captures non-Ctrl
+                    // keystrokes while open (same model as the find bar):
+                    // printable text extends the query, Backspace edits,
+                    // Escape closes. Ctrl-prefixed shortcuts still fall
+                    // through so Ctrl+S etc. keep working.
+                    if self.sidebar_search.open
+                        && self.sidebar_expanded
+                        && !self.modifiers.control_key()
+                    {
+                        self.handle_sidebar_search_key(&event.logical_key, event.text.as_deref());
+                        if let Some(w) = self.window.as_ref() {
+                            w.request_redraw();
+                        }
+                        return;
+                    }
                     // The context menu's alias editor captures keystrokes
                     // while the menu is in editing mode: printable text and
                     // Backspace edit the buffer, Enter commits, Escape
@@ -2087,9 +2141,6 @@ impl ApplicationHandler for App {
                             self.handle_context_menu_key(&event.logical_key, event.text.as_deref());
                         } else if matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
                             self.context_menu.close();
-                            if let Some(ui) = self.ui.as_mut() {
-                                ui.overlay_close(chrome::CTX_MENU_ID);
-                            }
                         }
                         if let Some(w) = self.window.as_ref() {
                             w.request_redraw();

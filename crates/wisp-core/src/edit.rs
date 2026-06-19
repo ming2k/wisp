@@ -230,8 +230,9 @@ impl Editor {
     /// Select the word (a maximal run of identifier characters: alphanumeric
     /// plus underscore) containing `byte`. If `byte` is not on an identifier
     /// character, the maximal run of the same non-whitespace character class
-    /// (punctuation, symbol) is selected instead; whitespace clicks select the
-    /// single char to the left of the click.
+    /// (punctuation, symbol) is selected instead; a whitespace click selects
+    /// the whitespace run, and a newline click selects exactly that one line
+    /// break. See [`word_bounds`] for the full boundary rules.
     pub fn select_word_at(&mut self, byte: usize) {
         let n = self.note.body.len();
         let b = byte.min(n);
@@ -619,6 +620,10 @@ pub fn next_word_end(s: &str, i: usize) -> usize {
 /// identifier characters form words, other non-whitespace characters form
 /// their own single-class runs (so clicking `.` selects the `.`), and a
 /// whitespace click selects the whitespace run.
+///
+/// Newlines are treated as individual units: clicking a line break selects
+/// exactly that one `\n` (so double-clicking an empty line never pulls in
+/// adjacent blank lines), and a whitespace run never crosses a newline.
 pub fn word_bounds(s: &str, byte: usize) -> (usize, usize) {
     let n = s.len();
     let b = byte.min(n);
@@ -626,23 +631,41 @@ pub fn word_bounds(s: &str, byte: usize) -> (usize, usize) {
         if n == 0 {
             return (0, 0);
         }
+        // Trailing newline: select just that one line break.
+        let prev = prev_char_boundary(s, n);
+        if s[prev..n].starts_with('\n') {
+            return (prev, n);
+        }
         let c = class_before(s, n);
         let mut lo = n;
-        while lo > 0 && class_before(s, lo) == c {
+        while lo > 0 && class_before(s, lo) == c && !char_before_is(s, lo, '\n') {
             lo = prev_char_boundary(s, lo);
         }
         return (lo, n);
     }
+    // A newline is always its own one-character selection.
+    if s[b..].starts_with('\n') {
+        return (b, next_boundary(s, b));
+    }
     let c = class_at(s, b);
     let mut lo = b;
-    while lo > 0 && class_before(s, lo) == c {
+    while lo > 0 && class_before(s, lo) == c && !char_before_is(s, lo, '\n') {
         lo = prev_char_boundary(s, lo);
     }
     let mut hi = b;
-    while hi < n && class_at(s, hi) == c {
+    while hi < n && class_at(s, hi) == c && !s[hi..].starts_with('\n') {
         hi = next_boundary(s, hi);
     }
     (lo, hi)
+}
+
+/// Whether the character immediately to the left of `i` equals `target`.
+fn char_before_is(s: &str, i: usize, target: char) -> bool {
+    if i == 0 {
+        return false;
+    }
+    let j = prev_char_boundary(s, i);
+    s[j..i].starts_with(target)
 }
 
 /// Snap `i` down to the nearest char boundary at or before it.
@@ -893,6 +916,39 @@ mod tests {
         let mut e = ed("foo bar", 3); // on the space
         e.select_word_at(3);
         assert_eq!(e.selection(), Some((3, 4))); // single-space run
+    }
+
+    #[test]
+    fn select_word_at_newline_selects_single_newline() {
+        // Three consecutive blank lines; clicking any of them selects only
+        // that one line break, not the whole run.
+        // positions: f0 o1 o2 \n3 \n4 \n5 b6 a7 r8
+        let mut e = ed("foo\n\n\nbar", 4); // middle newline
+        e.select_word_at(4);
+        assert_eq!(e.selection(), Some((4, 5)));
+        e.select_word_at(3); // first newline
+        assert_eq!(e.selection(), Some((3, 4)));
+        e.select_word_at(5); // last newline
+        assert_eq!(e.selection(), Some((5, 6)));
+    }
+
+    #[test]
+    fn select_word_at_trailing_newline_selects_single_newline() {
+        // Clicking past the end of a doc ending in blank lines selects only
+        // the final line break.
+        // positions: f0 o1 o2 \n3 \n4
+        let mut e = ed("foo\n\n", 5);
+        e.select_word_at(5);
+        assert_eq!(e.selection(), Some((4, 5)));
+    }
+
+    #[test]
+    fn select_word_at_whitespace_run_stops_at_newline() {
+        // Spaces on either side of a newline form separate runs.
+        // positions: a0 sp1 sp2 \n3 sp4 sp5 b6
+        let mut e = ed("a  \n  b", 1);
+        e.select_word_at(1);
+        assert_eq!(e.selection(), Some((1, 3))); // leading two spaces only
     }
 
     #[test]

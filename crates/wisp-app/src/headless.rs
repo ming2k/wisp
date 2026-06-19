@@ -104,6 +104,7 @@ pub fn render_chrome_to_png(out: &Path) -> Result<(), Box<dyn std::error::Error>
     // Two frames: the first establishes prev_rects, the second settles
     // hover/active animation so the steady state is what we capture.
     let mut palette = chrome::PaletteState::new();
+    let mut sidebar_search = chrome::SidebarSearch::new();
     let mut context_menu = chrome::ContextMenuState::new();
     let mut find = chrome::FindState::new();
     let mut toasts = crate::toasts::Toasts::new();
@@ -124,6 +125,7 @@ pub fn render_chrome_to_png(out: &Path) -> Result<(), Box<dyn std::error::Error>
                 word_count: 42,
                 char_count: 318,
                 palette: &mut palette,
+                sidebar_search: &mut sidebar_search,
                 context_menu: &mut context_menu,
                 find: &mut find,
                 toasts: &mut toasts,

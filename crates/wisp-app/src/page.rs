@@ -470,6 +470,7 @@ pub fn hit_test_note(
     engine: &TextEngine,
     theme: Theme,
     body: &str,
+    caret: Option<usize>,
     images: &ImageCache,
     x: f32,
     y: f32,
@@ -480,6 +481,7 @@ pub fn hit_test_note(
     let content_w = (page_w - MARGIN * 2.0).max(0.0);
     let code_px = (body_px - 2.0).max(8.0);
     let target_y = y + scroll_y;
+    let caret_lc = caret.map(|c| line_col(body, c));
 
     let mut line_y = MARGIN;
     let mut in_code = false;
@@ -495,13 +497,15 @@ pub fn hit_test_note(
             let lh = line_height(engine, &st);
             let next_y = line_y + lh + LINE_GAP * 0.5;
             if target_y < next_y {
-                return line_hit(engine, theme, raw, start, x, MARGIN, 0, raw, &st);
+                return line_hit_plain(engine, raw, start, x, MARGIN, 0, raw, &st);
             }
             line_y = next_y;
             continue;
         }
 
-        if !in_code {
+        let on_caret_line = caret_lc.map(|(l, _)| l) == Some(line_idx);
+
+        if !in_code && !on_caret_line {
             if let Some((_alt, src)) = parse_image_line(raw) {
                 if let Some(cimg) = images.get(src) {
                     let scale = (content_w / cimg.width as f32).min(1.0);
@@ -519,6 +523,7 @@ pub fn hit_test_note(
         let sl = classify(raw, in_code, theme, body_px);
         let lh = line_height(engine, &sl.style);
         let line_x = MARGIN + sl.indent;
+        let reveal_markers = on_caret_line && sl.marker_len > 0;
         let mut next_y = line_y + lh;
         if raw.trim().is_empty() {
             next_y += body_px * 0.4;
@@ -529,17 +534,37 @@ pub fn hit_test_note(
         }
 
         if target_y < next_y {
-            return line_hit(
-                engine,
-                theme,
-                raw,
-                start,
-                x,
-                line_x,
-                sl.marker_len,
-                sl.display,
-                &sl.style,
-            );
+            return if on_caret_line {
+                let (draw, draw_x) = if reveal_markers {
+                    (raw, MARGIN)
+                } else {
+                    (sl.display, line_x)
+                };
+                line_hit_plain(engine, raw, start, x, draw_x, 0, draw, &sl.style)
+            } else if sl.inline {
+                line_hit_inline(
+                    engine,
+                    theme,
+                    raw,
+                    start,
+                    x,
+                    line_x,
+                    sl.marker_len,
+                    sl.display,
+                    &sl.style,
+                )
+            } else {
+                line_hit_plain(
+                    engine,
+                    raw,
+                    start,
+                    x,
+                    line_x,
+                    sl.marker_len,
+                    sl.display,
+                    &sl.style,
+                )
+            };
         }
 
         line_y = next_y;
@@ -551,7 +576,28 @@ pub fn hit_test_note(
     last_line_end
 }
 
-/// Map an editor-local click X to a source byte offset on one line.
+/// Map an editor-local click X to a source byte offset on one line that was
+/// painted as literal source/display text.
+fn line_hit_plain(
+    engine: &TextEngine,
+    raw: &str,
+    start: usize,
+    x: f32,
+    line_x: f32,
+    marker_len: usize,
+    display: &str,
+    st: &Style,
+) -> usize {
+    if x <= line_x || display.is_empty() {
+        return start;
+    }
+    let local_x = x - line_x;
+    let byte = engine.shaper().byte_for_x(display, local_x, st);
+    start + (marker_len + byte).min(raw.len())
+}
+
+/// Map an editor-local click X to a source byte offset on one inline-rendered
+/// line.
 ///
 /// `display` is the structurally-stripped text (heading `#` / bullet `-` /
 /// quote `>` prefixes removed by [`classify`]), but it may still contain
@@ -566,7 +612,7 @@ pub fn hit_test_note(
 /// accumulating pen-X. When the click falls inside a span, find the byte
 /// within that span and map it back to the source via a parallel cursor
 /// that skips markup bytes.
-fn line_hit(
+fn line_hit_inline(
     engine: &TextEngine,
     theme: Theme,
     raw: &str,
@@ -1071,8 +1117,4 @@ fn spark() -> Idea {
 }
 ```
 
-That is the whole pitch: open it, and write.
-
-**加粗中文测试**
-
-尾行普通文字。";
+That is the whole pitch: open it, and write.";

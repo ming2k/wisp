@@ -7,6 +7,21 @@ pre-1.0, minor versions may include breaking changes.
 
 ### Added
 
+- **Sidebar search view.** The activity strip's new search icon (below the
+  notes icon) is a second tab for the sidebar panel: click it to switch the
+  panel from the notes list (Working/History) to a flat quick-filter view.
+  Type to narrow every note by title (case-insensitive substring),
+  `Backspace` to edit, `Escape` or the `✕` icon to close. Working drafts
+  stay on top with their `*` marker; saved notes follow, deduped against
+  Working so a dirty draft doesn't appear twice. Clicking the active tab
+  collapses the sidebar; clicking the inactive one switches views in place.
+  Ctrl-prefixed shortcuts still work while the filter is open.
+- **Calmer activity strip.** The strip's selected state no longer paints
+  a left accent bar or accent-tinted glyph — only a quiet background tint,
+  matching wisp's clean, focused aesthetic. The change is opt-in via a
+  new flux-ui theme token, `active_indicator_width` (default 2.0 preserves
+  the previous accent-bar look for other consumers); wisp's `chrome_theme`
+  sets it to 0.
 - **Status bar**: a thin strip at the bottom of the editor shows the save
   state ("Saved" / "• Modified" / "In memory (no store)"), live word and
   character counts, and a static hint of the most useful keyboard
@@ -54,6 +69,15 @@ pre-1.0, minor versions may include breaking changes.
 
 ### Changed
 
+- **Sidebar header trimmed.** The redundant "Notes" title at the top of the
+  note-list panel is gone — the activity-strip icons and the grouped list
+  already make the panel's purpose clear.
+- **flux-ui theme token.** `fx_theme` gained `active_indicator_width` for
+  theme-driven control over the active state of `fx_icon_button_active`
+  (width of the left accent bar; 0 suppresses both the bar and the accent
+  glyph, leaving only the background tint). `fx_theme_default` /
+  `fx_theme_dark` normalise it to 2.0, preserving the previous behaviour
+  for any consumer that doesn't override it.
 - **IME composition is no longer interrupted by editing keys.** Previously,
   arrow keys, Backspace, and other movement keys during an active IME
   pre-edit moved the editor's body caret, leaving the pre-edit text

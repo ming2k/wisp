@@ -38,7 +38,8 @@ Any other argument prints a usage message and exits with status 2.
 | `Ctrl+N` | Start a new note |
 | Mouse wheel | Scroll the editor, or the note list when the pointer is over it |
 | `Esc` | Leave the settings page back to the editor |
-| Notes icon (strip) | Toggle the note-list panel open / closed |
+| Notes icon (strip) | Open the sidebar on the notes-list view (Working / History); click again to collapse |
+| Search icon (strip) | Open the sidebar on the quick-filter view; type to narrow notes by title, `Esc` or `✕` to close. Clicking Notes or Search switches views in place; clicking the active one collapses the sidebar |
 | Working / History row | Expand or collapse that note group |
 | Note in the list | Open that note from dirty Working drafts or saved History |
 | Gear icon (strip) | Open the settings page (theme, font size, sidebar default) |
