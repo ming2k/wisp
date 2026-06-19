@@ -1,28 +1,50 @@
-# Storage Model
+# Storage and Persistence Model
 
-How wisp manages notes and media on disk so the user never files anything.
+How wisp manages notes and media on disk, and what happens to the current note
+from first edit through save, trash, and crash recovery.
+
 The decision behind this model is [ADR-0002](../adr/0002-plain-markdown-managed-store.md);
-this page explains how it works.
+[ADR-0005](../adr/0005-aliases-sidecar.md) covers the alias sidecar.
 
 ## On-disk layout
 
-A store is a directory with a handful of plain-text files at the root and
-two subdirectories:
+A store has two roots: a **data root** for notes and media, and a **config
+root** for user preferences. Both use platform-specific desktop conventions
+so wisp behaves like a first-class citizen on Linux, macOS, and Windows.
+
+| Platform | Data root | Config root |
+|----------|-----------|-------------|
+| Linux | `$XDG_DATA_HOME/wisp` or `~/.local/share/wisp` | `$XDG_CONFIG_HOME/wisp` or `~/.config/wisp` |
+| macOS | `~/Library/Application Support/wisp` | `~/Library/Preferences/wisp` |
+| Windows | `%LOCALAPPDATA%/wisp` | `%APPDATA%/wisp` |
+
+The data root contains:
 
 ```text
-<root>/
-├── settings          key=value user preferences
+<data-root>/
 ├── aliases           <id>=<alias> per line; user-set display titles
 ├── notes/   <id>.md  one file per note
+├── trash/   <id>.md  notes moved out of the active list
 ├── drafts/  <id>.md  crash-recovery shadows of in-flight edits
 └── media/   <hash>.<ext>     content-addressed media blobs
 ```
 
-The default root is `$XDG_DATA_HOME/wisp`, falling back to
-`~/.local/share/wisp`. Notes are plain Markdown — the same text the editor
-edits — so they stay portable, greppable, and recoverable even though wisp
-hides the filesystem from the user. `settings` and `aliases` follow the same
-plain-text, atomic-write philosophy so they're just as recoverable.
+The config root contains:
+
+```text
+<config-root>/
+└── settings          key=value user preferences
+```
+
+Notes are plain Markdown — the same text the editor edits — so they stay
+portable, greppable, and recoverable even though wisp hides the filesystem
+from the user. `settings` and `aliases` follow the same plain-text,
+atomic-write philosophy so they're just as recoverable.
+
+On first launch wisp creates both directories automatically. Settings used to
+live in the data root in early versions; if only a data-root `settings` file
+exists, wisp still loads it, and the next explicit save writes the settings to
+the config root.
 
 ## Identity and ordering
 
@@ -34,12 +56,83 @@ properties fall out of this:
   `created_ms` needs no separate record.
 - **Listing order is free.** Lexicographic id order matches creation order.
 
-The last-modified time comes from the file's mtime, so a listing stays correct
+The last-modified time comes from the file's `mtime`, so a listing stays correct
 without a sidecar index. The user-visible **title** is derived from the first
 non-empty line (heading markers stripped); the user never names or places a
 note.
 
-### Aliases
+## Note lifecycle
+
+### Opening and recovery
+
+When wisp starts it opens the default store and loads the most recent note.
+If a crash-recovery draft exists for that note, the draft is loaded instead
+and the editor is marked dirty so you know there are unsaved edits to review.
+A toast warns: *"Recovered unsaved edits from last session — Ctrl+S to keep"*.
+The same recovery logic runs when you switch to another note that has a draft.
+
+### Editing and dirty state
+
+While you type, paste, or undo, wisp keeps the changed body in memory and
+marks the note **dirty**. The window title shows a leading `•`. The sidebar's
+**WORKING** section is a window-level set of notes opened in this session;
+dirty rows show a `*`, but clean opened notes can stay there too.
+
+Nothing is written to the saved `.md` file during this phase. The only disk
+activity is the crash-recovery autosave described below.
+
+### Crash-recovery autosave
+
+After `2.5` seconds of inactivity, wisp writes a **draft** copy of every dirty
+note to `drafts/<id>.md` in the store. Drafts are verbatim shadows of the
+in-flight body, separate from the saved note. They are not shown in the
+sidebar or note list; their only purpose is to bound data loss in a crash.
+
+- A new keystroke resets the `2.5` second timer.
+- Once drafts are written for the current revision, no more drafts are written
+  until the body changes again.
+- An empty draft removes the draft file, matching the rule that empty notes
+  leave no trace.
+
+### Explicit save
+
+Pressing `Ctrl+S` (or selecting **Save**) commits the in-memory body to disk:
+
+1. The body is written to a temporary sibling file.
+2. The temporary file is renamed over `notes/<id>.md`, so a crash mid-write
+   cannot truncate the existing note.
+3. The note's draft is discarded, because the saved body and editor now agree.
+4. The dirty flag clears, the Working row loses its `*`, and the sidebar
+   refreshes.
+
+Saving an empty note deletes its `notes/<id>.md` file instead. This prevents
+abandoned "new notes" from piling up.
+
+### Switching notes
+
+When you open a different note, the previous note stays in the window's
+Working set. If it was dirty, its in-memory version is stashed so switching
+back restores the unsaved edits. Clean Working rows are just navigation
+context; close them from the Working context menu when they are no longer
+relevant. If wisp exits normally with dirty notes, those edits are lost unless
+you saved them — only crash recovery is automatic.
+
+### Trash and delete
+
+Trashing a note from the sidebar context menu:
+
+1. Saves any dirty edits first, so nothing is lost.
+2. Moves `notes/<id>.md` to `trash/<id>.md`, keeping the same stable id.
+3. Discards any draft for that note.
+4. Switches the editor to the next most-recent note, or a fresh blank note if
+   none remain.
+
+Because trashed notes keep their id, aliases continue to match them through
+the same `aliases` sidecar entry. Active note listing and search read from
+`notes/`; the sidebar's **TRASH** group reads from `trash/`. This keeps the
+storage model file-based and does not require a database.
+
+## Aliases
 
 A note can optionally carry an **alias** — a user-set display title that
 overrides the derived first-line title in lists, the `Ctrl+P` palette, and
@@ -50,33 +143,6 @@ with no data loss. Aliases also participate in search, so a renamed note is
 findable by either its visible name or its content. See
 [ADR-0005](../adr/0005-aliases-sidecar.md) for the design tradeoffs.
 
-### Crash-recovery drafts
-
-While a note has unsaved edits, wisp periodically (every couple of seconds)
-writes a **draft** to `drafts/<id>.md` — a verbatim copy of the editor's
-in-flight body, separate from the saved note. If wisp or the system crashes,
-the next launch prefers the draft over the saved body, marks the editor
-dirty, and shows a recovery banner so the user can review (Ctrl+S to keep,
-Ctrl+Z to discard). Saving the note normally deletes its draft, since the
-saved body and editor then agree. Drafts are an internal reliability feature
-— they're never shown in the sidebar — and deleting the `drafts/` directory
-is always safe (it just loses a few seconds of unwritten typing).
-
-## Saving
-
-Saves are atomic: the body is written to a temporary sibling and renamed over
-the target, so a crash mid-write never truncates an existing note. Saving an
-empty note removes its file instead — an abandoned "new note" leaves no trace.
-The windowed editor keeps edits in its working set until the user presses
-`Ctrl+S`; saved-history ordering changes only after that explicit save.
-
-## Search
-
-`search` is case-insensitive over titles and bodies, returning matches most
-recently modified first. An empty query lists everything. It reads note files
-directly today; a cached index is a possible future optimization, not a
-correctness requirement.
-
 ## Media
 
 Embedded media are **content-addressed**: stored under a name derived from a
@@ -85,9 +151,17 @@ note references a blob with standard Markdown, `![alt](media/<hash>.<ext>)`,
 and the renderer resolves it through the store. Because references are
 note-relative and blobs live beside the notes, a note stays self-contained.
 
+## Search
+
+`search` is case-insensitive over titles and bodies, returning matches most
+recently modified first. An empty query lists everything. It reads note files
+directly today; a cached index is a possible future optimization, not a
+correctness requirement.
+
 ## See Also
 
 - [ADR-0002: Notes are plain Markdown in an auto-managed store](../adr/0002-plain-markdown-managed-store.md)
 - [ADR-0005: Aliases are a sidecar file at the store root](../adr/0005-aliases-sidecar.md)
+- [ADR-0006: Store follows platform desktop directory conventions](../adr/0006-platform-desktop-directories.md)
 - [API Reference](../reference/api.md)
 - [How to Embed an Image in a Note](../how-to/embed-an-image.md)

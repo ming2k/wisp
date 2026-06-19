@@ -6,4 +6,5 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+directories = { workspace = true }
 log = { workspace = true }

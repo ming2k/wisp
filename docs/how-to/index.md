@@ -7,5 +7,5 @@ Task-oriented guides. Each one assumes you already have a working build (see
 |-------|------|
 | [How to Render a Note to a PNG](render-a-note-to-png.md) | Produce a deterministic image of a note without a window |
 | [How to Embed an Image in a Note](embed-an-image.md) | Store and render an inline image |
-| [How to Rename or Delete a Note](rename-or-delete-a-note.md) | Set a custom display title or permanently remove a note |
+| [How to Rename or Trash a Note](rename-or-trash-a-note.md) | Set a custom display title or move a note to Trash |
 | [How to Add a flux Binding](add-a-flux-binding.md) | Expose a new flux C function to wisp |

@@ -41,7 +41,7 @@ Any other argument prints a usage message and exits with status 2.
 | Notes icon (strip) | Open the sidebar on the notes-list view (Working / History); click again to collapse |
 | Search icon (strip) | Open the sidebar on the quick-filter view; type to narrow notes by title, `Esc` or `✕` to close. Clicking Notes or Search switches views in place; clicking the active one collapses the sidebar |
 | Working / History row | Expand or collapse that note group |
-| Note in the list | Open that note from dirty Working drafts or saved History |
+| Note in the list | Open that note from Working, History, or Search results |
 | Gear icon (strip) | Open the settings page (theme, font size, sidebar default) |
 
 ## Environment

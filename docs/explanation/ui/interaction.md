@@ -17,8 +17,8 @@ queue and applies each effect.
 |------------------|-----------|-------------------------|
 | `OpenNote(NoteId)` | Note row click, palette row click | Load and show that note |
 | `ToggleSidebar` | Strip file-text icon | Flip `expanded` |
-| `CommitAlias(NoteId, String)` | Context menu `Save` | Write the alias (empty clears it) |
-| `DeleteNote(NoteId)` | Context menu `Delete` | Permanently remove the note |
+| `CloseWorkingNote(NoteId)` | Working context menu `Close` | Remove a clean note from the window's Working set |
+| `TrashNote(NoteId)` | Context menu `Trash` | Move the note to store trash |
 | `FindNext` / `FindPrevious` | Find bar Prev / Next | Cycle the focused match |
 | `ReplaceOne` / `ReplaceAll` | Find bar Replace / All | Substitute matches in the body |
 
@@ -37,7 +37,7 @@ can open or dismiss an overlay from a keyboard handler that runs between frames.
 | Call | When |
 |------|------|
 | `overlay_open(id)` | A widget wants to show the overlay this frame |
-| `overlay_close(id)` | The overlay should dismiss (Save, Delete, click-outside) |
+| `overlay_close(id)` | The overlay should dismiss (Alias, Trash, click-outside) |
 | `overlay_is_open(id)` | Gate the body; resync chrome state if flux-ui auto-dismissed |
 
 wisp uses two overlays:
@@ -57,13 +57,13 @@ to remember to dismiss anything itself.
 
 wisp routes keyboard input itself rather than going through flux-ui's text
 field, because the editor, the palette, the find bar, the sidebar filter, and
-the context-menu alias editor all want raw keystrokes against their own
+the inline alias editor all want raw keystrokes against their own
 buffers. The host (`window::App`) decides which consumer owns a keystroke based
 on what is open, in this priority:
 
-1. **Context menu alias editor** (`context_menu.editing`) — printable characters
-   extend `buf`, `Backspace` pops, `Enter` commits (`CommitAlias`), `Escape`
-   cancels back to the action list.
+1. **Inline alias editor** (`context_menu.editing`) — printable characters
+   extend `buf`, `Backspace` pops, `Enter` commits the alias, `Escape`
+   cancels.
 2. **Find bar** (`find.open`) — printable characters edit `query` (or `replace`
    when focused); `Enter` = next, `Shift+Enter` = previous,
    `Ctrl+Enter` = replace, `Ctrl+H` = toggle replace, `Escape` = close.

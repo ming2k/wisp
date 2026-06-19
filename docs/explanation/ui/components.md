@@ -24,20 +24,25 @@ the gear is pushed to the bottom edge and the navigation icons sit at the top.
 ## Note-list panel
 
 The collapsible column to the right of the strip (`PANEL_W` = 210 px), shown
-only when `expanded`. It contains two `collapsing` groups, both inside one
+only when `expanded`. It contains three `collapsing` groups, all inside one
 `scroll` keyed `"note-list"`:
 
-- **WORKING** — dirty (`NoteRow::dirty`) notes not yet flushed to the store.
+- **WORKING** — notes opened in the current window's working set; dirty rows
+  carry `NoteRow::dirty` and render with `*`.
 - **HISTORY** — saved notes, as `(NoteId, String)` title pairs.
+- **TRASH** — trashed notes, as `(NoteId, String)` title pairs.
 
-Each note renders as a `selectable` row via `sidebar_note_row`. The currently
-open note is highlighted (`working_current` / `history_current`). A left click
-pushes `Action::OpenNote(id)`; a right click opens the
+Each note renders as a fixed-width `selectable` row via `sidebar_note_row`, so
+hover fills align with the panel instead of shrinking to the title text. The
+currently open note is highlighted (`working_current` / `history_current`). A
+left click pushes `Action::OpenNote(id)`; a right click opens the
 [context menu](#context-menu) overlay anchored at that row's rect.
 
+Trash rows render as flat selectable rows but are display-only.
+
 When a group has no visible rows the panel shows a muted child label —
-`"No active notes"`, `"No saved history"`, or `"No matches"` if a filter is
-active.
+`"No open notes"`, `"No saved history"`, `"Trash is empty"`, or
+`"No matches"` if a filter is active.
 
 ### Sidebar quick-filter
 
@@ -122,15 +127,17 @@ flux-ui **overlay** anchored at the row's rect. It is a small state machine:
 | State | `target` | `editing` | Shown |
 |-------|----------|-----------|-------|
 | Closed | `None` | — | Nothing |
-| Menu | `Some(id)` | `false` | `Alias…` / `Delete` buttons |
-| Editing | `Some(id)` | `true` | Inline alias field + Save / Cancel |
+| Menu | `Some(id)` | `false` | Flat `Close` (Working only) / `Alias` / `Trash` rows |
+| Editing | `Some(id)` | `true` | Inline alias editor in the sidebar row |
 
-`Alias…` pre-fills the editor with the existing alias or the derived title;
-`Save` pushes `Action::CommitAlias(id, text)` (empty text clears the alias).
-`Delete` pushes `Action::DeleteNote(id)`. The overlay's open/close lifecycle is
-owned by chrome via `Frame::overlay_open` / `overlay_close` keyed
-`CTX_MENU_ID`; flux-ui auto-dismisses it on click-outside, which chrome detects
-and resyncs from. Aliases themselves are documented in
+`Alias` pre-fills the inline editor with the existing alias or the derived
+title; the row shows a caret, IME pre-edit text, and an Enter/Esc hint. Enter
+commits through the host (empty text clears the alias). `Close` pushes
+`Action::CloseWorkingNote(id)` from Working rows only. `Trash` pushes
+`Action::TrashNote(id)`. The overlay's open/close lifecycle is owned by chrome
+via `Frame::overlay_open` / `overlay_close` keyed `CTX_MENU_ID`; flux-ui
+auto-dismisses it on click-outside, which chrome detects and resyncs from.
+Aliases themselves are documented in
 [ADR-0005](../../adr/0005-aliases-sidecar.md).
 
 ## Toasts

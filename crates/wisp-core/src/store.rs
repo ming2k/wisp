@@ -2,8 +2,9 @@
 //!
 //! wisp's promise is that the user never files anything. The store owns
 //! persistence: it mints ids, writes notes as plain Markdown under the
-//! platform data dir, lists them most-recent-first, and searches them. The
-//! user organises by writing and searching — not by maintaining a tree.
+//! platform data dir, moves discarded notes to a local trash directory, lists
+//! them most-recent-first, and searches them. The user organises by writing
+//! and searching — not by maintaining a tree.
 //!
 //! Design choices:
 //! - **Plain Markdown on disk.** One note → one `<id>.md` file. No database,
@@ -54,60 +55,107 @@ impl NoteMeta {
 /// A directory of notes, managed for the user.
 #[derive(Debug, Clone)]
 pub struct Store {
-    root: PathBuf,
+    data_root: PathBuf,
+    config_root: PathBuf,
     notes_dir: PathBuf,
+    trash_dir: PathBuf,
     media_dir: PathBuf,
     drafts_dir: PathBuf,
 }
 
 impl Store {
-    /// Open (creating if needed) a store rooted at `root`. Notes live in
-    /// `root/notes/`; embedded media in `root/media/`; crash-recovery
-    /// drafts in `root/drafts/`.
+    /// Open (creating if needed) a store with both data and config rooted at
+    /// `root`. Notes, media, drafts, trash, and aliases live under `root`;
+    /// settings also live under `root`. This is convenient for tests and for
+    /// explicitly passing a store path; [`Store::open_default`] uses separate
+    /// platform directories instead.
     pub fn open(root: impl AsRef<Path>) -> io::Result<Store> {
         let root = root.as_ref().to_path_buf();
-        let notes_dir = root.join("notes");
-        let media_dir = root.join("media");
-        let drafts_dir = root.join("drafts");
+        Self::open_with_config(&root, &root)
+    }
+
+    /// Open the store at the platform default locations:
+    ///
+    /// - Linux: data in `$XDG_DATA_HOME/wisp` (fallback `~/.local/share/wisp`),
+    ///   config in `$XDG_CONFIG_HOME/wisp` (fallback `~/.config/wisp`).
+    /// - macOS: data in `~/Library/Application Support/wisp`, config in
+    ///   `~/Library/Preferences/wisp`.
+    /// - Windows: data in `%LOCALAPPDATA%/wisp`, config in `%APPDATA%/wisp`.
+    pub fn open_default() -> io::Result<Store> {
+        let (data, config) = default_dirs()?;
+        Self::open_with_config(&data, &config)
+    }
+
+    /// Open (creating if needed) a store with an explicit data root and config
+    /// root. Notes, media, drafts, trash, and aliases live under `data_root`;
+    /// settings live under `config_root`.
+    pub fn open_with_config(
+        data_root: impl AsRef<Path>,
+        config_root: impl AsRef<Path>,
+    ) -> io::Result<Store> {
+        let data_root = data_root.as_ref().to_path_buf();
+        let config_root = config_root.as_ref().to_path_buf();
+        let notes_dir = data_root.join("notes");
+        let trash_dir = data_root.join("trash");
+        let media_dir = data_root.join("media");
+        let drafts_dir = data_root.join("drafts");
         fs::create_dir_all(&notes_dir)?;
+        fs::create_dir_all(&trash_dir)?;
         fs::create_dir_all(&media_dir)?;
         fs::create_dir_all(&drafts_dir)?;
+        fs::create_dir_all(&config_root)?;
         Ok(Store {
-            root,
+            data_root,
+            config_root,
             notes_dir,
+            trash_dir,
             media_dir,
             drafts_dir,
         })
     }
 
-    /// Open the store at the platform default location
-    /// (`$XDG_DATA_HOME/wisp` or `~/.local/share/wisp` on Linux).
-    pub fn open_default() -> io::Result<Store> {
-        Self::open(default_data_dir()?)
+    /// The store's data root directory (holds `notes/`, `media/`, `drafts/`,
+    /// `trash/`, and `aliases`).
+    pub fn data_root(&self) -> &Path {
+        &self.data_root
     }
 
-    /// The store's root directory (holds `notes/`, `media/`, and `settings`).
-    pub fn root(&self) -> &Path {
-        &self.root
+    /// The store's config root directory (holds `settings`).
+    pub fn config_root(&self) -> &Path {
+        &self.config_root
     }
 
-    /// Path of the settings file at the store root.
+    /// Path of the settings file under the config root.
     pub fn settings_path(&self) -> PathBuf {
-        self.root.join("settings")
+        self.config_root.join("settings")
     }
 
-    /// Path of the aliases file at the store root. Holds user-set display
+    /// Legacy settings path under the data root. Used only to migrate existing
+    /// users who created their store before settings moved to the config dir.
+    fn legacy_settings_path(&self) -> PathBuf {
+        self.data_root.join("settings")
+    }
+
+    /// Path of the aliases file at the data root. Holds user-set display
     /// titles (see [`Aliases`]).
     pub fn aliases_path(&self) -> PathBuf {
-        self.root.join("aliases")
+        self.data_root.join("aliases")
     }
 
     /// Load persisted [`Settings`], or defaults if none are saved yet.
+    ///
+    /// For backward compatibility, if no settings file exists in the config
+    /// root, this falls back to the legacy location in the data root. The next
+    /// explicit save writes to the config root.
     pub fn load_settings(&self) -> Settings {
-        Settings::load(self.settings_path())
+        let path = self.settings_path();
+        if path.exists() {
+            return Settings::load(path);
+        }
+        Settings::load(self.legacy_settings_path())
     }
 
-    /// Persist [`Settings`] atomically at the store root.
+    /// Persist [`Settings`] atomically under the config root.
     pub fn save_settings(&self, settings: &Settings) -> io::Result<()> {
         settings.save(self.settings_path())
     }
@@ -117,7 +165,7 @@ impl Store {
         Aliases::load(self.aliases_path())
     }
 
-    /// Persist the alias map atomically at the store root.
+    /// Persist the alias map atomically at the data root.
     pub fn save_aliases(&self, aliases: &Aliases) -> io::Result<()> {
         aliases.save(self.aliases_path())
     }
@@ -138,6 +186,13 @@ impl Store {
     /// The directory notes are stored in.
     pub fn notes_dir(&self) -> &Path {
         &self.notes_dir
+    }
+
+    /// The directory trashed notes are stored in. Entries keep their original
+    /// `<id>.md` filename so aliases and future restore flows can still match
+    /// by stable note id.
+    pub fn trash_dir(&self) -> &Path {
+        &self.trash_dir
     }
 
     /// The directory embedded media is stored in.
@@ -244,6 +299,10 @@ impl Store {
         self.notes_dir.join(format!("{id}.md"))
     }
 
+    fn trash_path_for(&self, id: NoteId) -> PathBuf {
+        self.trash_dir.join(format!("{id}.md"))
+    }
+
     /// Persist `note`. Writing an empty note removes it instead (abandoned
     /// "new note" → no file). The note's `modified_ms` reflects the write.
     pub fn save(&self, note: &mut Note) -> io::Result<()> {
@@ -273,6 +332,17 @@ impl Store {
         })
     }
 
+    /// Move a note to the store trash. Missing notes are not an error.
+    pub fn trash(&self, id: NoteId) -> io::Result<()> {
+        let src = self.path_for(id);
+        let dst = self.trash_path_for(id);
+        match fs::rename(&src, &dst) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Permanently delete a note. Missing notes are not an error.
     pub fn delete(&self, id: NoteId) -> io::Result<()> {
         match fs::remove_file(self.path_for(id)) {
@@ -282,12 +352,9 @@ impl Store {
         }
     }
 
-    /// All notes' metadata, most-recently-modified first. Note aliases
-    /// (`alias` field) are populated from the persisted sidecar; pass an
-    /// empty [`Aliases`] if you don't care about them.
-    pub fn list(&self, aliases: &Aliases) -> io::Result<Vec<NoteMeta>> {
+    fn list_dir(&self, dir: &Path, aliases: &Aliases) -> io::Result<Vec<NoteMeta>> {
         let mut metas = Vec::new();
-        for entry in fs::read_dir(&self.notes_dir)? {
+        for entry in fs::read_dir(dir)? {
             let entry = entry?;
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("md") {
@@ -312,6 +379,18 @@ impl Store {
         }
         metas.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms).then(b.id.cmp(&a.id)));
         Ok(metas)
+    }
+
+    /// All active notes' metadata, most-recently-modified first. Note aliases
+    /// (`alias` field) are populated from the persisted sidecar; pass an
+    /// empty [`Aliases`] if you don't care about them.
+    pub fn list(&self, aliases: &Aliases) -> io::Result<Vec<NoteMeta>> {
+        self.list_dir(&self.notes_dir, aliases)
+    }
+
+    /// All trashed notes' metadata, most-recently-modified first.
+    pub fn list_trash(&self, aliases: &Aliases) -> io::Result<Vec<NoteMeta>> {
+        self.list_dir(&self.trash_dir, aliases)
     }
 
     /// Notes whose title, alias, or body contains `query` (case-insensitive),
@@ -396,17 +475,21 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// `$XDG_DATA_HOME/wisp`, falling back to `$HOME/.local/share/wisp`.
-fn default_data_dir() -> io::Result<PathBuf> {
-    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|s| !s.is_empty()) {
-        return Ok(PathBuf::from(xdg).join("wisp"));
-    }
-    if let Some(home) = std::env::var_os("HOME").filter(|s| !s.is_empty()) {
-        return Ok(PathBuf::from(home).join(".local/share/wisp"));
-    }
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        "neither XDG_DATA_HOME nor HOME is set",
+/// Platform-specific default (data_dir, config_dir) for wisp.
+///
+/// - Linux follows the XDG Base Directory Specification.
+/// - macOS follows Apple conventions (`Application Support` / `Preferences`).
+/// - Windows follows Known Folders (`LocalAppData` / `RoamingAppData`).
+fn default_dirs() -> io::Result<(PathBuf, PathBuf)> {
+    let dirs = directories::ProjectDirs::from("", "", "wisp").ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "could not determine platform home directory",
+        )
+    })?;
+    Ok((
+        dirs.data_dir().to_path_buf(),
+        dirs.config_dir().to_path_buf(),
     ))
 }
 
@@ -548,6 +631,26 @@ mod tests {
     }
 
     #[test]
+    fn trash_moves_note_out_of_active_list() {
+        let t = TempStore::new();
+        let mut n = t.store.create();
+        n.body = "# Keep alias\nbody".into();
+        t.store.save(&mut n).unwrap();
+
+        let mut aliases = Aliases::new();
+        aliases.set(n.id, "Custom name");
+        t.store.trash(n.id).unwrap();
+
+        assert!(t.store.load(n.id).is_err());
+        assert!(t.store.list(&aliases).unwrap().is_empty());
+
+        let trash = t.store.list_trash(&aliases).unwrap();
+        assert_eq!(trash.len(), 1);
+        assert_eq!(trash[0].id, n.id);
+        assert_eq!(trash[0].display_title(), "Custom name");
+    }
+
+    #[test]
     fn drafts_round_trip_and_list() {
         let t = TempStore::new();
         let id = NoteId::new();
@@ -596,5 +699,32 @@ mod tests {
         t.store.discard_draft(id).unwrap();
         t.store.discard_draft(id).unwrap();
         assert!(t.store.load_draft(id).is_none());
+    }
+
+    #[test]
+    fn settings_load_falls_back_to_legacy_data_root() {
+        // When settings exist only in the data root (pre-platform-dir stores),
+        // load_settings should still find them. The next save writes to the
+        // config root.
+        let data_root = std::env::temp_dir().join(format!("wisp-data-{}-1", NoteId::new()));
+        let config_root = std::env::temp_dir().join(format!("wisp-config-{}-1", NoteId::new()));
+        let store = Store::open_with_config(&data_root, &config_root).unwrap();
+
+        fs::create_dir_all(&data_root).unwrap();
+        fs::write(data_root.join("settings"), "dark=true\n").unwrap();
+
+        let loaded = store.load_settings();
+        assert!(loaded.dark);
+
+        // After saving, the config root should hold the settings and the data
+        // root copy is no longer consulted.
+        store.save_settings(&loaded).unwrap();
+        assert!(config_root.join("settings").exists());
+        fs::write(data_root.join("settings"), "dark=false\n").unwrap();
+        let reloaded = store.load_settings();
+        assert!(reloaded.dark, "config root takes precedence over legacy");
+
+        let _ = fs::remove_dir_all(&data_root);
+        let _ = fs::remove_dir_all(&config_root);
     }
 }

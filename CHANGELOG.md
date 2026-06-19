@@ -11,10 +11,11 @@ pre-1.0, minor versions may include breaking changes.
   notes icon) is a second tab for the sidebar panel: click it to switch the
   panel from the notes list (Working/History) to a flat quick-filter view.
   Type to narrow every note by title (case-insensitive substring),
-  `Backspace` to edit, `Escape` or the `✕` icon to close. Working drafts
-  stay on top with their `*` marker; saved notes follow, deduped against
-  Working so a dirty draft doesn't appear twice. Clicking the active tab
-  collapses the sidebar; clicking the inactive one switches views in place.
+  `Backspace` to edit, `Escape` or the `✕` icon to close. Working notes
+  stay on top with `*` markers on dirty rows; saved notes follow, deduped
+  against Working so a note already in the window context doesn't appear
+  twice. Clicking the active tab collapses the sidebar; clicking the inactive
+  one switches views in place.
   Ctrl-prefixed shortcuts still work while the filter is open.
 - **Calmer activity strip.** The strip's selected state no longer paints
   a left accent bar or accent-tinted glyph — only a quiet background tint,
@@ -61,14 +62,26 @@ pre-1.0, minor versions may include breaking changes.
   `wisp-app` installs `env_logger`, so `RUST_LOG=wisp=info` surfaces
   diagnostic output (default: warn + error to stderr).
 - Right-click a note row in the sidebar (Working or History) for a context
-  menu with **Alias…** (set a custom display title that overrides the
-  derived first-line title) and **Delete** (permanently removes the note).
-  Aliases are persisted in a sidecar `aliases` file at the store root and
-  show up in the sidebar, the `Ctrl+P` palette (which also matches against
-  them), and search. Type to edit, `Enter` to save, `Esc` to cancel.
+  menu with **Alias** (set a custom display title that overrides the
+  derived first-line title) and **Trash** (moves the note into the sidebar's
+  Trash group). Aliases are persisted in a sidecar `aliases` file at the store
+  root and show up in the sidebar, the `Ctrl+P` palette (which also matches
+  against them), and search. Type inline in the row, `Enter` to save, `Esc` to
+  cancel.
 
 ### Changed
 
+- **Sidebar context menu polish.** Right-click menus now show vertical,
+  flat hover rows for Alias and Trash instead of a horizontal pair of filled
+  buttons, and clicking elsewhere dismisses the menu reliably.
+- **Inline alias editor focus.** Editing a sidebar alias now owns text input:
+  the main editor caret is hidden, IME pre-edit/commit goes into the alias,
+  and the row shows a caret plus Enter/Esc hint.
+- **Sidebar panel layout and Working semantics.** Sidebar note rows now use
+  consistent panel-width hit targets with calmer padding, alias editing drops
+  the old `>` prompt, and Working now means notes opened in the current window
+  rather than only dirty drafts. Working rows also support **Close** in their
+  right-click menu.
 - **Sidebar header trimmed.** The redundant "Notes" title at the top of the
   note-list panel is gone — the activity-strip icons and the grouped list
   already make the panel's purpose clear.

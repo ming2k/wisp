@@ -1,8 +1,8 @@
-//! User-facing preferences, persisted alongside the note store.
+//! User-facing preferences, persisted in the store's config root.
 //!
 //! Settings are deliberately tiny and headless (no graphics types), so the
 //! model stays unit-testable. They are stored as a plain `key=value` text file
-//! at the store root — same philosophy as the notes themselves: portable,
+//! under the config root — same philosophy as the notes themselves: portable,
 //! greppable, and recoverable. Unknown keys are ignored and missing keys fall
 //! back to defaults, so the format is forward- and backward-compatible.
 

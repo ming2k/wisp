@@ -6,8 +6,8 @@
 //! with `ash-window` from flux's instance. Each frame builds the chrome with
 //! flux-ui, then paints: the editor region with wisp's own page painter (when
 //! the editor view is active) and the chrome on top. Keyboard drives a
-//! `wisp_core::Editor`; Ctrl+S saves; the sidebar lists dirty drafts and saved
-//! notes separately.
+//! `wisp_core::Editor`; Ctrl+S saves; the sidebar lists the window's Working
+//! set, saved History, and Trash.
 
 use std::ffi::CStr;
 use std::path::Path;
@@ -62,6 +62,7 @@ pub struct App {
     view: View,
     sidebar_expanded: bool,
     notes: Vec<(NoteId, String)>,
+    trash_notes: Vec<(NoteId, String)>,
     data_dir: String,
     scroll_y: f32,
     /// Cached total content height from the last paint. The wheel handler
@@ -265,7 +266,7 @@ impl App {
         let aliases = store.as_ref().map(|s| s.load_aliases()).unwrap_or_default();
         let data_dir = store
             .as_ref()
-            .map(|s| s.root().display().to_string())
+            .map(|s| s.data_root().display().to_string())
             .unwrap_or_else(|| "(in-memory; no store)".to_string());
         let mut app = App {
             window: None,
@@ -278,6 +279,7 @@ impl App {
             view: View::Editor,
             sidebar_expanded: settings.sidebar_expanded,
             notes: Vec::new(),
+            trash_notes: Vec::new(),
             data_dir,
             scroll_y: 0.0,
             content_height: 0.0,
@@ -384,29 +386,33 @@ impl App {
     /// The stored title is the *display* title: alias if set, otherwise the
     /// title derived from the note's first non-empty line.
     fn refresh_notes(&mut self) {
-        self.notes = self
-            .store
-            .as_ref()
-            .and_then(|s| s.list(&self.aliases).ok())
-            .map(|list| {
-                list.into_iter()
-                    .map(|m| (m.id, m.display_title().to_string()))
-                    .collect()
-            })
-            .unwrap_or_default();
+        if let Some(store) = self.store.as_ref() {
+            self.notes = store
+                .list(&self.aliases)
+                .map(|list| {
+                    list.into_iter()
+                        .map(|m| (m.id, m.display_title().to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            self.trash_notes = store
+                .list_trash(&self.aliases)
+                .map(|list| {
+                    list.into_iter()
+                        .map(|m| (m.id, m.display_title().to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+        } else {
+            self.notes.clear();
+            self.trash_notes.clear();
+        }
     }
 
     fn sync_current_working_note(&mut self) {
-        if !self.dirty {
-            self.working_notes
-                .retain(|entry| entry.note.id != self.editor.note().id);
-            // Title may still change (e.g. save flipped dirty to false).
-            self.update_window_title();
-            return;
-        }
         let current = WorkingNote {
             note: self.editor.note().clone(),
-            dirty: true,
+            dirty: self.dirty,
         };
         match self
             .working_notes
@@ -425,6 +431,10 @@ impl App {
 
     fn set_editor(&mut self, note: Note, dirty: bool) {
         self.stash_current_working_note();
+        self.activate_editor(note, dirty);
+    }
+
+    fn activate_editor(&mut self, note: Note, dirty: bool) {
         self.editor = Editor::new(note);
         self.editor.clear_history();
         self.dirty = dirty;
@@ -507,7 +517,9 @@ impl App {
         let alias_hit = self
             .aliases
             .iter()
-            .find(|(_, a)| a.to_lowercase() == needle)
+            .find(|(id, a)| {
+                self.notes.iter().any(|(note_id, _)| note_id == id) && a.to_lowercase() == needle
+            })
             .map(|(id, _)| id);
         if let Some(id) = alias_hit {
             self.open_note(id);
@@ -550,36 +562,46 @@ impl App {
 
     fn working_note_rows(&self) -> Vec<chrome::NoteRow> {
         let mut rows = Vec::new();
-        if self.dirty {
+        let mut pushed_current = false;
+        for entry in &self.working_notes {
+            let is_current = entry.note.id == self.editor.note().id;
+            let note = if is_current {
+                self.editor.note()
+            } else {
+                &entry.note
+            };
+            let dirty = if is_current { self.dirty } else { entry.dirty };
+            pushed_current |= is_current;
             rows.push(chrome::NoteRow {
-                id: self.editor.note().id,
-                title: self.editor.note().title().to_string(),
-                alias: self
-                    .aliases
-                    .get(self.editor.note().id)
-                    .map(|s| s.to_string()),
-                dirty: true,
+                id: note.id,
+                title: note.title().to_string(),
+                alias: self.aliases.get(note.id).map(|s| s.to_string()),
+                dirty,
             });
         }
-        for entry in &self.working_notes {
-            if entry.note.id == self.editor.note().id {
-                continue;
-            }
-            if !entry.dirty {
-                continue;
-            }
-            rows.push(chrome::NoteRow {
-                id: entry.note.id,
-                title: entry.note.title().to_string(),
-                alias: self.aliases.get(entry.note.id).map(|s| s.to_string()),
-                dirty: true,
-            });
+        if !pushed_current {
+            rows.insert(
+                0,
+                chrome::NoteRow {
+                    id: self.editor.note().id,
+                    title: self.editor.note().title().to_string(),
+                    alias: self
+                        .aliases
+                        .get(self.editor.note().id)
+                        .map(|s| s.to_string()),
+                    dirty: self.dirty,
+                },
+            );
         }
         rows
     }
 
     fn history_note_rows(&self) -> Vec<(NoteId, String)> {
         self.notes.clone()
+    }
+
+    fn trash_note_rows(&self) -> Vec<(NoteId, String)> {
+        self.trash_notes.clone()
     }
 
     /// Apply a keystroke. Returns true if the document changed.
@@ -911,32 +933,89 @@ impl App {
         }
     }
 
-    // ---- note context menu (alias / delete) -------------------------
+    // ---- note context menu (alias / trash) --------------------------
 
-    /// Permanently delete a note from the store, refresh the sidebar, and
-    /// switch the editor to another note (or a fresh blank one) when the
-    /// active note was deleted. No-op without a store.
-    fn delete_note(&mut self, id: NoteId) {
+    /// Remove a clean note from this window's Working set. Dirty rows stay
+    /// open to avoid silently dropping unsaved edits.
+    fn close_working_note(&mut self, id: NoteId) {
+        let current_dirty = self.editor.note().id == id && self.dirty;
+        let stashed_dirty = self
+            .working_notes
+            .iter()
+            .any(|entry| entry.note.id == id && entry.dirty);
+        if current_dirty || stashed_dirty {
+            self.toasts
+                .warn("Save the note before closing it from Working");
+            return;
+        }
+
+        self.working_notes.retain(|entry| entry.note.id != id);
+        if self.editor.note().id != id {
+            return;
+        }
+
+        if let Some(next) = self.working_notes.first().cloned() {
+            self.activate_editor(next.note, next.dirty);
+            return;
+        }
+
+        let next_history = self
+            .store
+            .as_ref()
+            .and_then(|s| s.list(&self.aliases).ok())
+            .and_then(|list| list.into_iter().find(|m| m.id != id).map(|m| m.id));
+        if let Some(next_id) = next_history {
+            if let Some(store) = self.store.as_ref() {
+                if let Ok(note) = store.load(next_id) {
+                    self.activate_editor(note, false);
+                    return;
+                }
+            }
+        }
+        let note = self
+            .store
+            .as_ref()
+            .map(Store::create)
+            .unwrap_or_else(Note::new);
+        self.activate_editor(note, false);
+    }
+
+    /// Move a note to the store trash, refresh the sidebar, and switch the
+    /// editor to another note (or a fresh blank one) when the active note was
+    /// trashed. No-op without a store.
+    fn trash_note(&mut self, id: NoteId) {
         let Some(store) = self.store.as_ref() else {
             return;
         };
-        if let Err(e) = store.delete(id) {
-            log::error!("could not delete note {id}: {e}");
+        let dirty_note = if self.editor.note().id == id && self.dirty {
+            Some(self.editor.note().clone())
+        } else {
+            self.working_notes
+                .iter()
+                .find(|w| w.note.id == id && w.dirty)
+                .map(|w| w.note.clone())
+        };
+        if let Some(mut note) = dirty_note {
+            if let Err(e) = store.save(&mut note) {
+                log::error!("could not save note {id} before trashing: {e}");
+                self.toasts
+                    .error(format!("Trash failed: {e}").trim_end_matches('\n'));
+                return;
+            }
+        }
+        if let Err(e) = store.trash(id) {
+            log::error!("could not trash note {id}: {e}");
             self.toasts
-                .error(format!("Delete failed: {e}").trim_end_matches('\n'));
+                .error(format!("Trash failed: {e}").trim_end_matches('\n'));
             return;
         }
         // Drop it from the working set too, so the sidebar updates.
         self.working_notes.retain(|w| w.note.id != id);
-        self.aliases.clear(id);
-        if let Err(e) = store.save_aliases(&self.aliases) {
-            log::warn!("could not save aliases after delete: {e}");
-        }
-        // Clean up any orphaned crash-recovery draft for the deleted note.
+        // Clean up any orphaned crash-recovery draft for the trashed note.
         if let Err(e) = store.discard_draft(id) {
-            log::warn!("could not discard draft for deleted {id}: {e}");
+            log::warn!("could not discard draft for trashed {id}: {e}");
         }
-        // If we deleted the note currently in the editor, switch away.
+        // If we trashed the note currently in the editor, switch away.
         if self.editor.note().id == id {
             // Prefer the most-recent remaining note, else a fresh blank.
             let next = self
@@ -972,26 +1051,22 @@ impl App {
         self.update_window_title();
     }
 
-    /// Handle a keystroke while the context menu's alias editor is active.
+    /// Handle a keystroke while a sidebar row's inline alias editor is active.
     /// Printable characters extend the buffer, `Backspace` pops, `Enter`
-    /// commits via [`Self::commit_alias`] and closes the menu, `Escape`
-    /// cancels back to the action list (without closing the whole menu).
-    fn handle_context_menu_key(&mut self, key: &Key, text: Option<&str>) {
+    /// commits via [`Self::commit_alias`] and closes the editor, `Escape`
+    /// cancels.
+    fn handle_inline_alias_key(&mut self, key: &Key, text: Option<&str>) {
         match key {
             Key::Named(NamedKey::Enter) => {
                 let id = self.context_menu.target;
                 let buf = std::mem::take(&mut self.context_menu.buf);
-                // Chrome state is closed here; the overlay itself is closed
-                // on the next `build_context_menu` frame from the same scope
-                // that opens/renders it, so the hashed overlay id matches.
                 self.context_menu.close();
                 if let Some(id) = id {
                     self.commit_alias(id, buf);
                 }
             }
             Key::Named(NamedKey::Escape) => {
-                // Escape in the editor cancels the edit, keeps the menu open.
-                self.context_menu.cancel_editing();
+                self.context_menu.close();
             }
             Key::Named(NamedKey::Backspace) => {
                 self.context_menu.buf.pop();
@@ -1240,11 +1315,11 @@ impl App {
                 self.open_note(id);
                 self.close_palette();
             }
-            chrome::Action::CommitAlias(id, text) => {
-                self.commit_alias(id, text);
+            chrome::Action::CloseWorkingNote(id) => {
+                self.close_working_note(id);
             }
-            chrome::Action::DeleteNote(id) => {
-                self.delete_note(id);
+            chrome::Action::TrashNote(id) => {
+                self.trash_note(id);
             }
             chrome::Action::FindNext => {
                 self.find_next(false);
@@ -1504,6 +1579,7 @@ impl App {
         let mut settings = self.settings;
         let working_notes = self.working_note_rows();
         let history_notes = self.history_note_rows();
+        let trash_notes = self.trash_note_rows();
         let mut actions: Vec<chrome::Action> = Vec::new();
         // Snapshot the sidebar state used to BUILD the chrome this frame. The
         // editor offset below is derived from the same snapshot, so the editor
@@ -1512,8 +1588,8 @@ impl App {
         // otherwise reserves panel space the chrome hasn't drawn yet).
         let expanded = self.sidebar_expanded;
         {
-            let working_current = self.dirty.then_some(self.editor.note().id);
-            let history_current = (!self.dirty).then_some(self.editor.note().id);
+            let working_current = Some(self.editor.note().id);
+            let history_current = Some(self.editor.note().id);
             let data_dir = self.data_dir.as_str();
             let display_size = (logical_w, logical_h);
             let save_state = if self.store.is_none() {
@@ -1526,6 +1602,7 @@ impl App {
             let (word_count, char_count) = count_words_and_chars(self.editor.body());
             let mut palette = std::mem::take(&mut self.palette);
             let mut sidebar_search = std::mem::take(&mut self.sidebar_search);
+            let was_alias_editing = self.context_menu.is_editing();
             let mut context_menu = std::mem::take(&mut self.context_menu);
             let mut find = std::mem::take(&mut self.find);
             let mut toasts = std::mem::take(&mut self.toasts);
@@ -1536,6 +1613,7 @@ impl App {
                     settings: &mut settings,
                     working_notes: &working_notes,
                     history_notes: &history_notes,
+                    trash_notes: &trash_notes,
                     working_current,
                     history_current,
                     data_dir,
@@ -1555,6 +1633,10 @@ impl App {
             self.palette = palette;
             self.sidebar_search = sidebar_search;
             self.context_menu = context_menu;
+            if self.context_menu.is_editing() && !was_alias_editing {
+                self.ime_preedit = None;
+                self.ime_manual_commit = None;
+            }
             self.find = find;
             self.toasts = toasts;
         }
@@ -1644,10 +1726,15 @@ impl App {
                 // this region; flux-text reads the live transform scale so the
                 // glyphs stay crisp, and the canvas returns to identity for the
                 // flux-ui chrome, which applies its own scale.
-                let preedit = self.ime_preedit.as_ref().map(|(t, c)| page::Preedit {
-                    text: t.as_str(),
-                    caret: *c,
-                });
+                let editor_text_focus = !self.context_menu.is_editing();
+                let preedit = if editor_text_focus {
+                    self.ime_preedit.as_ref().map(|(t, c)| page::Preedit {
+                        text: t.as_str(),
+                        caret: *c,
+                    })
+                } else {
+                    None
+                };
                 gfx.canvas.save();
                 gfx.canvas.scale(scale, scale);
                 gfx.canvas.translate(sidebar_w, 0.0);
@@ -1664,8 +1751,8 @@ impl App {
                     &gfx.engine,
                     theme,
                     self.editor.body(),
-                    Some(self.editor.caret()),
-                    self.editor.selection(),
+                    editor_text_focus.then_some(self.editor.caret()),
+                    editor_text_focus.then(|| self.editor.selection()).flatten(),
                     preedit,
                     &highlights,
                     &gfx.images,
@@ -1731,6 +1818,33 @@ impl App {
                         .to_physical(scale as f64);
                     let size: winit::dpi::PhysicalSize<f64> =
                         winit::dpi::LogicalSize::<f64>::new(2.0, m.caret_h.max(8.0) as f64)
+                            .to_physical(scale as f64);
+                    w.set_ime_cursor_area(pos, size);
+                }
+            }
+            if self.context_menu.is_editing() {
+                if let Some(w) = self.window.as_ref() {
+                    let anchor = self.context_menu.anchor;
+                    let preedit_caret = self
+                        .context_menu
+                        .preedit_caret
+                        .map(|(lo, hi)| hi.max(lo))
+                        .unwrap_or(self.context_menu.preedit.len());
+                    let preedit_chars_before_caret = self
+                        .context_menu
+                        .preedit
+                        .char_indices()
+                        .take_while(|(idx, _)| *idx < preedit_caret)
+                        .count();
+                    let char_count =
+                        self.context_menu.buf.chars().count() + preedit_chars_before_caret + 2;
+                    let x = (anchor.x + 8.0 + char_count as f32 * 7.0)
+                        .min(anchor.x + anchor.w.max(32.0) - 2.0);
+                    let pos: winit::dpi::PhysicalPosition<f64> =
+                        winit::dpi::LogicalPosition::<f64>::new(x as f64, anchor.y as f64)
+                            .to_physical(scale as f64);
+                    let size: winit::dpi::PhysicalSize<f64> =
+                        winit::dpi::LogicalSize::<f64>::new(2.0, anchor.h.max(16.0) as f64)
                             .to_physical(scale as f64);
                     w.set_ime_cursor_area(pos, size);
                 }
@@ -1992,6 +2106,34 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::Ime(ime) => {
+                if self.context_menu.is_editing() {
+                    match ime {
+                        Ime::Enabled | Ime::Disabled => {
+                            self.context_menu.clear_preedit();
+                            self.ime_manual_commit = None;
+                        }
+                        Ime::Preedit(text, caret) => {
+                            self.ime_manual_commit = None;
+                            if text.is_empty() {
+                                self.context_menu.clear_preedit();
+                            } else {
+                                self.context_menu.set_preedit(text, caret);
+                            }
+                        }
+                        Ime::Commit(s) => {
+                            self.ime_manual_commit = None;
+                            if !s.is_empty() {
+                                self.context_menu.commit_preedit(&s);
+                            } else {
+                                self.context_menu.clear_preedit();
+                            }
+                        }
+                    }
+                    if let Some(w) = self.window.as_ref() {
+                        w.request_redraw();
+                    }
+                    return;
+                }
                 // Only the editor cares about IME; ignore when the palette or
                 // sidebar filter is open or we're on a non-editor view.
                 if self.palette.open || self.sidebar_search.open || self.view != View::Editor {
@@ -2040,6 +2182,34 @@ impl ApplicationHandler for App {
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.state == ElementState::Pressed {
+                    // Inline alias editing owns text input while active. Put
+                    // it before the editor IME guard so composition keys don't
+                    // move the main document caret or leak into the body.
+                    if self.context_menu.is_editing() {
+                        if self.context_menu.is_composing() {
+                            let is_modifier_only = matches!(
+                                event.logical_key,
+                                Key::Named(
+                                    NamedKey::Shift
+                                        | NamedKey::Control
+                                        | NamedKey::Alt
+                                        | NamedKey::Super
+                                )
+                            );
+                            if is_modifier_only {
+                                // Nothing to do, but keep the event out of the
+                                // editor while the alias field owns focus.
+                            } else if matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
+                                self.context_menu.clear_preedit();
+                            }
+                        } else {
+                            self.handle_inline_alias_key(&event.logical_key, event.text.as_deref());
+                        }
+                        if let Some(w) = self.window.as_ref() {
+                            w.request_redraw();
+                        }
+                        return;
+                    }
                     // While the IME is composing (preedit active), swallow
                     // non-shortcut key events so they don't reach the
                     // editor. This is critical for arrow keys, Backspace,
@@ -2128,18 +2298,11 @@ impl ApplicationHandler for App {
                         }
                         return;
                     }
-                    // The context menu's alias editor captures keystrokes
-                    // while the menu is in editing mode: printable text and
-                    // Backspace edit the buffer, Enter commits, Escape
-                    // cancels. When the menu is open but not editing, let
-                    // Escape dismiss it (matching the overlay layer's own
-                    // dismissal, but as a fallback when the focus model
-                    // misses the key) and swallow all other keys so they
-                    // don't leak into the editor underneath.
+                    // When the context menu is open, let Escape dismiss it
+                    // and swallow all other keys so they don't leak into the
+                    // editor underneath.
                     if self.context_menu.is_open() {
-                        if self.context_menu.editing {
-                            self.handle_context_menu_key(&event.logical_key, event.text.as_deref());
-                        } else if matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
+                        if matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
                             self.context_menu.close();
                         }
                         if let Some(w) = self.window.as_ref() {

@@ -88,6 +88,7 @@ pub fn render_chrome_to_png(out: &Path) -> Result<(), Box<dyn std::error::Error>
         (NoteId::new(), "Meeting notes".to_string()),
         (NoteId::new(), "Grocery list".to_string()),
     ];
+    let trash_notes = vec![(NoteId::new(), "Old scratch".to_string())];
     let working_notes = vec![chrome::NoteRow {
         id: current,
         title: "Current note".to_string(),
@@ -117,6 +118,7 @@ pub fn render_chrome_to_png(out: &Path) -> Result<(), Box<dyn std::error::Error>
                 settings: &mut settings,
                 working_notes: &working_notes,
                 history_notes: &notes,
+                trash_notes: &trash_notes,
                 working_current: Some(current),
                 history_current: None,
                 data_dir: "/tmp/wisp",

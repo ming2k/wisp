@@ -26,6 +26,10 @@ pub const PANEL_W: f32 = 210.0;
 /// flux-ui labels currently paint with the theme's built-in 8px text inset,
 /// so this must be tall enough for 11px status text plus that inset.
 pub const STATUS_BAR_H: f32 = 30.0;
+const PANEL_PAD: f32 = 8.0;
+const PANEL_ROW_GAP: f32 = 4.0;
+const NOTE_ROW_INDENT: f32 = 14.0;
+const NOTE_ROW_W: f32 = PANEL_W - PANEL_PAD * 2.0 - NOTE_ROW_INDENT;
 
 /// How the editor's state reads in the status bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -82,10 +86,10 @@ pub fn chrome_theme(dark: bool) -> Theme {
 pub enum Action {
     OpenNote(NoteId),
     ToggleSidebar,
-    /// Commit the in-progress alias text for `id`. An empty string clears it.
-    CommitAlias(NoteId, String),
-    /// Permanently delete `id` from the store.
-    DeleteNote(NoteId),
+    /// Remove `id` from this window's Working set.
+    CloseWorkingNote(NoteId),
+    /// Move `id` from active notes into the store trash.
+    TrashNote(NoteId),
     /// Find bar: advance to the next match.
     FindNext,
     /// Find bar: advance to the previous match.
@@ -102,6 +106,12 @@ pub struct NoteRow {
     pub title: String,
     pub alias: Option<String>,
     pub dirty: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarRowSource {
+    Working,
+    History,
 }
 
 impl NoteRow {
@@ -220,15 +230,14 @@ mod sidebar_search_tests {
 /// State machine:
 /// - **closed**: `target` is `None`, no menu shown.
 /// - **menu**:   `target` is `Some(_)` and `editing` is false; the overlay
-///   shows Alias / Delete.
-/// - **editing**: `editing` is true; the overlay shows an inline text field
-///   bound to `buf`, pre-filled with the existing alias (or the derived
-///   title as a starting point).
+///   shows Alias / Trash.
+/// - **editing**: `editing` is true; the targeted sidebar row shows an inline
+///   alias editor bound to `buf`, pre-filled with the existing alias (or the
+///   derived title as a starting point).
 ///
 /// The host ([`crate::window::App`]) owns keyboard input while `editing`:
 /// printable characters extend `buf`, `Backspace` pops, `Enter` commits
-/// (pushing [`Action::CommitAlias`] then closing), `Escape` cancels back to
-/// the menu.
+/// the alias through the host and closes the editor, `Escape` cancels.
 pub struct ContextMenuState {
     /// The note the menu targets. `None` ⇒ menu closed.
     pub target: Option<NoteId>,
@@ -241,10 +250,21 @@ pub struct ContextMenuState {
     /// The in-progress alias text. Owned by the host because keystrokes are
     /// dispatched there (matching how the palette handles its query).
     pub buf: String,
+    /// Active IME pre-edit while the inline alias editor owns text input.
+    pub preedit: String,
+    /// Optional byte range of the IME caret within `preedit`.
+    pub preedit_caret: Option<(usize, usize)>,
+    /// Which sidebar group supplied `target`, used to show group-specific
+    /// menu entries such as Working's Close action.
+    pub source: Option<SidebarRowSource>,
     /// Set by widgets that want the overlay closed this frame. The actual
     /// `overlay_close` call must happen in `build_context_menu` (the same
     /// scope that opens/renders the overlay) so the hashed overlay id matches.
     pub close_overlay: bool,
+    /// Set when a sidebar row right-click has requested a fresh overlay open.
+    /// This distinguishes a deliberate open from flux-ui's click-outside
+    /// dismissal, which otherwise leaves `target` set until chrome resyncs.
+    pub open_overlay: bool,
 }
 
 impl ContextMenuState {
@@ -259,29 +279,49 @@ impl ContextMenuState {
             },
             editing: false,
             buf: String::new(),
+            preedit: String::new(),
+            preedit_caret: None,
+            source: None,
             close_overlay: false,
+            open_overlay: false,
         }
     }
 
     pub fn is_open(&self) -> bool {
-        self.target.is_some()
+        self.target.is_some() && !self.editing
+    }
+
+    pub fn is_editing(&self) -> bool {
+        self.target.is_some() && self.editing
+    }
+
+    pub fn is_composing(&self) -> bool {
+        self.is_editing() && !self.preedit.is_empty()
     }
 
     /// Open the menu for `id`, anchored at `rect`, in action-list mode.
-    pub fn open(&mut self, id: NoteId, rect: Rect) {
+    pub fn open(&mut self, id: NoteId, rect: Rect, source: SidebarRowSource) {
         self.target = Some(id);
         self.anchor = rect;
         self.editing = false;
         self.buf.clear();
+        self.preedit.clear();
+        self.preedit_caret = None;
+        self.source = Some(source);
+        self.open_overlay = true;
     }
 
-    /// Tear down everything (after Delete, click-outside, or Escape-while-
+    /// Tear down everything (after Trash, click-outside, or Escape-while-
     /// not-editing).
     pub fn close(&mut self) {
         self.target = None;
         self.editing = false;
         self.buf.clear();
+        self.preedit.clear();
+        self.preedit_caret = None;
+        self.source = None;
         self.close_overlay = false;
+        self.open_overlay = false;
     }
 
     /// Switch to alias-editing mode, pre-filling the buffer with `initial`
@@ -290,12 +330,24 @@ impl ContextMenuState {
         self.editing = true;
         self.buf.clear();
         self.buf.push_str(initial);
+        self.preedit.clear();
+        self.preedit_caret = None;
+        self.close_overlay = true;
     }
 
-    /// Leave editing mode back to the action list, discarding the buffer.
-    pub fn cancel_editing(&mut self) {
-        self.editing = false;
-        self.buf.clear();
+    pub fn set_preedit(&mut self, text: String, caret: Option<(usize, usize)>) {
+        self.preedit = text;
+        self.preedit_caret = caret;
+    }
+
+    pub fn clear_preedit(&mut self) {
+        self.preedit.clear();
+        self.preedit_caret = None;
+    }
+
+    pub fn commit_preedit(&mut self, text: &str) {
+        self.buf.push_str(text);
+        self.clear_preedit();
     }
 }
 
@@ -529,6 +581,7 @@ pub struct ChromeState<'a> {
     pub settings: &'a mut Settings,
     pub working_notes: &'a [NoteRow],
     pub history_notes: &'a [(NoteId, String)],
+    pub trash_notes: &'a [(NoteId, String)],
     /// Dirty note currently open in the editor, highlighted in Working.
     pub working_current: Option<NoteId>,
     /// Saved note currently open in the editor, highlighted in History.
@@ -675,50 +728,85 @@ pub fn build(f: &mut Frame, st: &mut ChromeState<'_>) {
     });
 }
 
-/// The notes-list view of the sidebar panel — the FileText tab. Splits the
-/// notes into collapsible Working (unsaved drafts) and History (saved)
-/// groups, exactly as before the search tab existed.
+/// The notes-list view of the sidebar panel — the FileText tab.
 fn build_notes_panel(f: &mut Frame, st: &mut ChromeState<'_>) {
-    f.scroll("note-list", |f| {
-        f.collapsing("WORKING", |f| {
-            if st.working_notes.is_empty() {
-                sidebar_child_label(f, "No active notes");
-            }
-            for note in st.working_notes {
-                let label = note_label(note.display_title(), note.dirty);
-                if sidebar_note_row(f, st, note.id, &label, st.working_current == Some(note.id)) {
-                    st.actions.push(Action::OpenNote(note.id));
-                }
-            }
-        });
+    f.column_ex(
+        &LayoutOpts {
+            gap: PANEL_ROW_GAP,
+            pad: PANEL_PAD,
+            cross: flux_ui::Align::Stretch,
+            ..Default::default()
+        },
+        |f| {
+            f.scroll("note-list", |f| {
+                f.collapsing("WORKING", |f| {
+                    if st.working_notes.is_empty() {
+                        sidebar_child_label(f, "No open notes");
+                    }
+                    for note in st.working_notes {
+                        let label = note_label(note.display_title(), note.dirty);
+                        if sidebar_note_row(
+                            f,
+                            st,
+                            note.id,
+                            &label,
+                            st.working_current == Some(note.id),
+                            SidebarRowSource::Working,
+                        ) {
+                            st.actions.push(Action::OpenNote(note.id));
+                        }
+                    }
+                });
 
-        f.separator();
-        f.collapsing("HISTORY", |f| {
-            if st.history_notes.is_empty() {
-                sidebar_child_label(f, "No saved history");
-            }
-            for (id, title) in st.history_notes.iter() {
-                let label = if title.is_empty() {
-                    "Untitled"
-                } else {
-                    title.as_str()
-                };
-                // Borderless, full-width nav rows (VS Code-style): the open
-                // note stays highlighted, the rest are flat.
-                if sidebar_note_row(f, st, *id, label, st.history_current == Some(*id)) {
-                    st.actions.push(Action::OpenNote(*id));
-                }
-            }
-        });
-    });
+                f.separator();
+                f.collapsing("HISTORY", |f| {
+                    if st.history_notes.is_empty() {
+                        sidebar_child_label(f, "No saved history");
+                    }
+                    for (id, title) in st.history_notes.iter() {
+                        let label = if title.is_empty() {
+                            "Untitled"
+                        } else {
+                            title.as_str()
+                        };
+                        if sidebar_note_row(
+                            f,
+                            st,
+                            *id,
+                            label,
+                            st.history_current == Some(*id),
+                            SidebarRowSource::History,
+                        ) {
+                            st.actions.push(Action::OpenNote(*id));
+                        }
+                    }
+                });
+
+                f.separator();
+                f.collapsing("TRASH", |f| {
+                    if st.trash_notes.is_empty() {
+                        sidebar_child_label(f, "Trash is empty");
+                    }
+                    for (_id, title) in st.trash_notes.iter() {
+                        let label = if title.is_empty() {
+                            "Untitled"
+                        } else {
+                            title.as_str()
+                        };
+                        sidebar_note_row_readonly(f, label, false);
+                    }
+                });
+            });
+        },
+    );
 }
 
 /// The quick-filter view of the sidebar panel — the Search tab. Renders the
 /// live query input at the top, then a flat list of every note whose title
-/// matches (case-insensitive substring). Working notes (dirty) are listed
-/// first with their `*` marker; History notes follow, deduped against
-/// Working so a dirty note doesn't appear twice. No group headers — the
-/// list is intentionally flat to keep the eye on the matches.
+/// matches (case-insensitive substring). Working notes are listed first with
+/// `*` markers on dirty rows; History notes follow, deduped against Working
+/// so a note in the window's working set doesn't appear twice. No group
+/// headers — the list is intentionally flat to keep the eye on the matches.
 ///
 /// The host owns keystrokes while this view is open (printable text and
 /// Backspace edit `query`, Escape closes); chrome just paints the result.
@@ -743,7 +831,7 @@ fn build_search_panel(f: &mut Frame, st: &mut ChromeState<'_>) {
         let query = st.sidebar_search.query.clone();
         let matches = |title: &str| matches_query(title, &query);
 
-        // Working (dirty) notes first — keep the in-progress work on top.
+        // Working notes first — keep the window's active context on top.
         let visible_working: Vec<&NoteRow> = st
             .working_notes
             .iter()
@@ -751,8 +839,7 @@ fn build_search_panel(f: &mut Frame, st: &mut ChromeState<'_>) {
             .collect();
         let working_ids: Vec<NoteId> = visible_working.iter().map(|n| n.id).collect();
 
-        // Saved notes that aren't already shown as dirty, so a stale saved
-        // copy doesn't double up the active draft.
+        // Saved notes that aren't already shown in Working.
         let visible_history: Vec<&(NoteId, String)> = st
             .history_notes
             .iter()
@@ -781,7 +868,14 @@ fn build_search_panel(f: &mut Frame, st: &mut ChromeState<'_>) {
         }
         for note in visible_working {
             let label = note_label(note.display_title(), note.dirty);
-            if sidebar_note_row(f, st, note.id, &label, st.working_current == Some(note.id)) {
+            if sidebar_note_row(
+                f,
+                st,
+                note.id,
+                &label,
+                st.working_current == Some(note.id),
+                SidebarRowSource::Working,
+            ) {
                 st.actions.push(Action::OpenNote(note.id));
             }
         }
@@ -791,7 +885,14 @@ fn build_search_panel(f: &mut Frame, st: &mut ChromeState<'_>) {
             } else {
                 title.as_str()
             };
-            if sidebar_note_row(f, st, *id, label, st.history_current == Some(*id)) {
+            if sidebar_note_row(
+                f,
+                st,
+                *id,
+                label,
+                st.history_current == Some(*id),
+                SidebarRowSource::History,
+            ) {
                 st.actions.push(Action::OpenNote(*id));
             }
         }
@@ -958,10 +1059,27 @@ fn sidebar_note_row(
     id: NoteId,
     label: &str,
     selected: bool,
+    source: SidebarRowSource,
 ) -> bool {
+    if st.context_menu.is_editing() && st.context_menu.target == Some(id) {
+        let label = alias_edit_label(st.context_menu);
+        f.row(|f| {
+            f.spacer(NOTE_ROW_INDENT);
+            f.size_next(NOTE_ROW_W, 0.0);
+            f.selectable(&label, true);
+        });
+        f.row(|f| {
+            f.spacer(NOTE_ROW_INDENT);
+            f.size_next(NOTE_ROW_W, 0.0);
+            f.label_sized("Enter save · Esc cancel", 11.0);
+        });
+        return false;
+    }
+
     let mut clicked = false;
     f.row(|f| {
-        f.spacer(22.0);
+        f.spacer(NOTE_ROW_INDENT);
+        f.size_next(NOTE_ROW_W, 0.0);
         clicked = f.selectable(label, selected);
         // `f.response()` carries the *just-built* selectable's interaction
         // flags, including `right_clicked`. flux-ui fires it on the release
@@ -971,15 +1089,24 @@ fn sidebar_note_row(
             // Record the target and anchor; the actual overlay_open happens
             // in `build_context_menu` so the overlay id is hashed in the same
             // scope where the overlay is rendered (flux-ui ids are scoped).
-            st.context_menu.open(id, r.rect);
+            st.context_menu.open(id, r.rect, source);
         }
     });
     clicked
 }
 
+fn sidebar_note_row_readonly(f: &mut Frame, label: &str, selected: bool) {
+    f.row(|f| {
+        f.spacer(NOTE_ROW_INDENT);
+        f.size_next(NOTE_ROW_W, 0.0);
+        f.selectable(label, selected);
+    });
+}
+
 fn sidebar_child_label(f: &mut Frame, label: &str) {
     f.row(|f| {
-        f.spacer(22.0);
+        f.spacer(NOTE_ROW_INDENT);
+        f.size_next(NOTE_ROW_W, 0.0);
         f.label_sized(label, 12.0);
     });
 }
@@ -993,15 +1120,42 @@ fn note_label(title: &str, dirty: bool) -> String {
     }
 }
 
+fn alias_edit_label(menu: &ContextMenuState) -> String {
+    let mut text = String::new();
+    text.push_str(&menu.buf);
+    if menu.preedit.is_empty() {
+        text.push('|');
+        return text;
+    }
+
+    let caret = menu
+        .preedit_caret
+        .map(|(lo, hi)| hi.max(lo))
+        .unwrap_or(menu.preedit.len())
+        .min(menu.preedit.len());
+    let caret = prev_char_boundary(&menu.preedit, caret);
+    let (before, after) = menu.preedit.split_at(caret);
+    text.push_str(before);
+    text.push('|');
+    text.push_str(after);
+    text
+}
+
+fn prev_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
 /// Stable overlay id for the sidebar context menu. Single-instance — only one
 /// note is ever targeted at a time. Exposed so the host (`window.rs`) can
 /// close the overlay outside the frame (e.g. on `Enter` in the alias editor).
 pub const CTX_MENU_ID: &str = "note-context-menu";
 
 /// Render the right-click context menu as a flux-ui overlay. The overlay is
-/// anchored at `context_menu.anchor` (the row's rect) and shows either:
-/// - the action list (Alias… / Delete), or
-/// - the alias text editor, when `context_menu.editing` is true.
+/// anchored at `context_menu.anchor` (the row's rect) and shows Alias / Trash.
 ///
 /// Open/close is owned by chrome via [`Frame::overlay_open`] /
 /// [`Frame::overlay_close`]; flux-ui dismisses the overlay automatically on
@@ -1009,14 +1163,28 @@ pub const CTX_MENU_ID: &str = "note-context-menu";
 /// handles `Escape` (closing the overlay) and the editing keystrokes (since
 /// wisp routes keyboard input itself, not through flux-ui's textfield).
 fn build_context_menu(f: &mut Frame, st: &mut ChromeState<'_>) {
-    // Open the overlay from the same scope that renders it. flux-ui's overlay
-    // id is `hash(id_stack.top, CTX_MENU_ID)`, so `overlay_open` and
-    // `overlay` must be called under the same scope to address the same slot.
-    if st.context_menu.is_open() && !f.overlay_is_open(CTX_MENU_ID) {
-        f.overlay_open(CTX_MENU_ID);
+    // Open only for an explicit sidebar-row right-click. If flux-ui closed
+    // the overlay via click-outside, `target` may still be set at the start
+    // of the next frame; blindly reopening here would undo that dismissal.
+    if st.context_menu.open_overlay {
+        if st.context_menu.is_open() && !f.overlay_is_open(CTX_MENU_ID) {
+            // Open the overlay from the same scope that renders it. flux-ui's
+            // overlay id is `hash(id_stack.top, CTX_MENU_ID)`, so
+            // `overlay_open` and `overlay` must be called under the same
+            // scope to address the same slot.
+            f.overlay_open(CTX_MENU_ID);
+        }
+        st.context_menu.open_overlay = false;
     }
 
     let overlay_open = f.overlay_is_open(CTX_MENU_ID);
+
+    if st.context_menu.is_editing() {
+        if overlay_open {
+            f.overlay_close(CTX_MENU_ID);
+        }
+        return;
+    }
 
     // If flux-ui dismissed the overlay (click-outside) but our state still
     // thinks it's open, resync so the next right-click starts clean.
@@ -1046,56 +1214,26 @@ fn build_context_menu(f: &mut Frame, st: &mut ChromeState<'_>) {
         min_width: 180.0,
     };
     f.overlay(CTX_MENU_ID, st.context_menu.anchor, &opts, |f| {
-        if st.context_menu.editing {
-            let prompt = if st.context_menu.buf.is_empty() {
-                "Alias…".to_string()
-            } else {
-                format!("> {}", st.context_menu.buf)
-            };
-            f.label(&prompt);
-            f.row(|f| {
-                if f.button("Save") {
-                    let id = st
-                        .context_menu
-                        .target
-                        .expect("editing requires a target note");
-                    let text = std::mem::take(&mut st.context_menu.buf);
-                    st.actions.push(Action::CommitAlias(id, text));
-                    // Tear down chrome state now; the overlay itself is closed
-                    // after the body returns, from the same scope that opened
-                    // it, so the hashed overlay id matches.
-                    st.context_menu.close();
-                    st.context_menu.close_overlay = true;
-                }
-                if f.button("Cancel") {
-                    st.context_menu.cancel_editing();
-                }
-            });
-            f.label_sized("Enter to save · Esc to cancel", 11.0);
-        } else {
-            // Action list. Use LayoutOpts on the row so the buttons aren't
-            // jammed against the overlay edges.
-            let row_opts = LayoutOpts {
-                gap: 4.0,
-                pad: 0.0,
-                cross: flux_ui::Align::Stretch,
-                ..Default::default()
-            };
-            f.row_ex(&row_opts, |f| {
-                if f.button("Alias…") {
-                    // Pre-fill with the existing alias (or the row's derived
-                    // title) so the user starts from something recognizable.
-                    let id = st.context_menu.target.expect("menu requires a target note");
-                    let initial = note_title_for(st, id).unwrap_or_default();
-                    st.context_menu.begin_editing(&initial);
-                }
-                if f.button("Delete") {
-                    let id = st.context_menu.target.expect("menu requires a target note");
-                    st.actions.push(Action::DeleteNote(id));
-                    st.context_menu.close();
-                    st.context_menu.close_overlay = true;
-                }
-            });
+        // Context-menu entries are flat rows, not filled buttons.
+        if st.context_menu.source == Some(SidebarRowSource::Working) && f.selectable("Close", false)
+        {
+            let id = st.context_menu.target.expect("menu requires a target note");
+            st.actions.push(Action::CloseWorkingNote(id));
+            st.context_menu.close();
+            st.context_menu.close_overlay = true;
+        }
+        if f.selectable("Alias", false) {
+            // Pre-fill with the existing alias (or the row's derived
+            // title) so the user starts from something recognizable.
+            let id = st.context_menu.target.expect("menu requires a target note");
+            let initial = note_title_for(st, id).unwrap_or_default();
+            st.context_menu.begin_editing(&initial);
+        }
+        if f.selectable("Trash", false) {
+            let id = st.context_menu.target.expect("menu requires a target note");
+            st.actions.push(Action::TrashNote(id));
+            st.context_menu.close();
+            st.context_menu.close_overlay = true;
         }
     });
 

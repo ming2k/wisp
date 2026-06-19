@@ -18,6 +18,10 @@ flux-text = { path = "../flux/text/bindings/rust/flux-text" }
 log = "0.4"
 env_logger = "0.11"
 
+# Cross-platform desktop data/config/cache directories following XDG on Linux,
+# Apple conventions on macOS, and Known Folders on Windows.
+directories = "5"
+
 # Release profile: full LTO + strip for a small, fast-starting binary.
 # `debug = "line-tables-only"` keeps backtraces useful without bloating the
 # binary with full debuginfo.

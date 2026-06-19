@@ -92,14 +92,16 @@ return `std::io::Result`.
 
 | Item | Signature | Notes |
 |------|-----------|-------|
-| `Store::open` | `fn(impl AsRef<Path>) -> io::Result<Store>` | Creates `notes/` and `media/` |
+| `Store::open` | `fn(impl AsRef<Path>) -> io::Result<Store>` | Creates `notes/`, `trash/`, and `media/` |
 | `Store::open_default` | `fn() -> io::Result<Store>` | `$XDG_DATA_HOME/wisp` or `~/.local/share/wisp` |
-| `Store::notes_dir` / `media_dir` | `fn(&self) -> &Path` | Storage directories |
+| `Store::notes_dir` / `trash_dir` / `media_dir` | `fn(&self) -> &Path` | Storage directories |
 | `Store::create` | `fn(&self) -> Note` | A fresh note (not written until saved) |
 | `Store::save` | `fn(&self, &mut Note) -> io::Result<()>` | Atomic write; saving an empty note removes it |
 | `Store::load` | `fn(&self, NoteId) -> io::Result<Note>` | Reads a note by id |
+| `Store::trash` | `fn(&self, NoteId) -> io::Result<()>` | Move a note to `trash/`; idempotent for missing active notes |
 | `Store::delete` | `fn(&self, NoteId) -> io::Result<()>` | Idempotent |
 | `Store::list` | `fn(&self, &Aliases) -> io::Result<Vec<NoteMeta>>` | Most-recently-modified first; `NoteMeta.alias` populated from the map |
+| `Store::list_trash` | `fn(&self, &Aliases) -> io::Result<Vec<NoteMeta>>` | Trashed notes, most-recently-modified first |
 | `Store::search` | `fn(&self, &str, &Aliases) -> io::Result<Vec<NoteMeta>>` | Case-insensitive alias + title + body; empty query lists all |
 | `Store::load_aliases` | `fn(&self) -> Aliases` | Loads the alias map (empty if absent) |
 | `Store::save_aliases` | `fn(&self, &Aliases) -> io::Result<()>` | Atomic write |
