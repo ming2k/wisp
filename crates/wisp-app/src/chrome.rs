@@ -22,7 +22,10 @@ pub const STRIP_W: f32 = 48.0;
 pub const PANEL_W: f32 = 210.0;
 /// Height of the bottom status bar in the editor view. The editor's
 /// viewport is shortened by this so the bar never overlaps the page.
-pub const STATUS_BAR_H: f32 = 22.0;
+///
+/// flux-ui labels currently paint with the theme's built-in 8px text inset,
+/// so this must be tall enough for 11px status text plus that inset.
+pub const STATUS_BAR_H: f32 = 30.0;
 
 /// How the editor's state reads in the status bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -625,6 +628,7 @@ fn build_palette(f: &mut Frame, st: &mut ChromeState<'_>) {
 /// and let the flex spacer absorb the slack.
 fn build_status_bar(f: &mut Frame, st: &mut ChromeState<'_>) {
     let bg = f.theme().bg().with_alpha(20);
+    let border = f.theme().border().with_alpha(160);
     let words = st.word_count;
     let chars = st.char_count;
     let word_plural = if words == 1 { "word" } else { "words" };
@@ -639,23 +643,38 @@ fn build_status_bar(f: &mut Frame, st: &mut ChromeState<'_>) {
         View::Editor => "Ctrl+S save · Ctrl+F find",
         View::Settings => "Esc back to editor",
     };
-    f.separator();
     f.size_next(0.0, STATUS_BAR_H);
-    f.row_ex(
+    f.column_ex(
         &LayoutOpts {
-            gap: 8.0,
-            pad: 8.0,
-            cross: flux_ui::Align::Center,
             bg,
             ..Default::default()
         },
         |f| {
-            f.label_sized(&left, 11.0);
-            // Flex spacer absorbs any slack between the two labels so
-            // they sit at the window edges without overflowing.
-            f.flex(1.0);
-            f.spacer(0.0);
-            f.label_sized(right, 11.0);
+            f.size_next(0.0, 1.0);
+            f.row_ex(
+                &LayoutOpts {
+                    bg: border,
+                    ..Default::default()
+                },
+                |_| {},
+            );
+            f.size_next(0.0, STATUS_BAR_H - 1.0);
+            f.row_ex(
+                &LayoutOpts {
+                    gap: 8.0,
+                    pad: 0.0,
+                    cross: flux_ui::Align::Center,
+                    ..Default::default()
+                },
+                |f| {
+                    f.label_sized(&left, 11.0);
+                    // Flex spacer absorbs any slack between the two labels so
+                    // they sit at the window edges without overflowing.
+                    f.flex(1.0);
+                    f.spacer(0.0);
+                    f.label_sized(right, 11.0);
+                },
+            );
         },
     );
 }

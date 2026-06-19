@@ -495,7 +495,7 @@ pub fn hit_test_note(
             let lh = line_height(engine, &st);
             let next_y = line_y + lh + LINE_GAP * 0.5;
             if target_y < next_y {
-                return line_hit(engine, raw, start, x, MARGIN, 0, raw, &st);
+                return line_hit(engine, theme, raw, start, x, MARGIN, 0, raw, &st);
             }
             line_y = next_y;
             continue;
@@ -531,6 +531,7 @@ pub fn hit_test_note(
         if target_y < next_y {
             return line_hit(
                 engine,
+                theme,
                 raw,
                 start,
                 x,
@@ -550,8 +551,24 @@ pub fn hit_test_note(
     last_line_end
 }
 
+/// Map an editor-local click X to a source byte offset on one line.
+///
+/// `display` is the structurally-stripped text (heading `#` / bullet `-` /
+/// quote `>` prefixes removed by [`classify`]), but it may still contain
+/// inline markup (`**bold**`, `` `code` ``, `[[wikilink]]`). When the line
+/// is painted *without* the caret on it, [`draw_inline`] hides those
+/// markers — so the user sees `"bold"` but `display` contains `"**bold**"`.
+/// Measuring the click against `display` (with markers) gives a wrong
+/// pixel→byte mapping.
+///
+/// Fix: walk [`wisp_core::inline_spans`] the same way `draw_inline` does,
+/// measuring each span with its own style (bold spans are wider, etc.) and
+/// accumulating pen-X. When the click falls inside a span, find the byte
+/// within that span and map it back to the source via a parallel cursor
+/// that skips markup bytes.
 fn line_hit(
     engine: &TextEngine,
+    theme: Theme,
     raw: &str,
     start: usize,
     x: f32,
@@ -564,8 +581,46 @@ fn line_hit(
         return start;
     }
     let local_x = x - line_x;
-    let display_byte = engine.shaper().byte_for_x(display, local_x, st);
-    start + (marker_len + display_byte).min(raw.len())
+
+    // Walk spans left-to-right, measuring each with its own style (matching
+    // draw_inline) so the pixel positions reflect what the user sees.
+    let mut pen_x = 0.0_f32;
+    let mut src_cursor = 0_usize; // byte cursor in `display`, advancing past markup
+
+    for span in wisp_core::inline_spans(display) {
+        if span.text.is_empty() {
+            continue;
+        }
+        // Advance src_cursor past markup bytes (**, `, [[, ]]) until we
+        // find where this span's visible text starts in `display`.
+        while src_cursor < display.len() && !display[src_cursor..].starts_with(span.text.as_str()) {
+            src_cursor += 1;
+        }
+        // Measure this span with its own style (bold/code change width).
+        let mut span_st = *st;
+        if span.bold {
+            span_st.weight = 700.0;
+        }
+        if span.code {
+            span_st.color = theme.muted.to_flux();
+        }
+        let span_w = engine.measure(&span.text, &span_st).width;
+
+        if local_x < pen_x + span_w {
+            // Click falls within this span. Find the byte within it.
+            let byte_in_span = engine
+                .shaper()
+                .byte_for_x(&span.text, local_x - pen_x, &span_st);
+            let source_byte = src_cursor + byte_in_span;
+            return start + (marker_len + source_byte).min(raw.len());
+        }
+
+        pen_x += span_w;
+        src_cursor += span.text.len();
+    }
+
+    // Click is past the end of the last span.
+    start + raw.len()
 }
 
 fn classify<'a>(raw: &'a str, in_code: bool, theme: Theme, body_px: f32) -> Styled<'a> {
@@ -1016,4 +1071,8 @@ fn spark() -> Idea {
 }
 ```
 
-That is the whole pitch: open it, and write.";
+That is the whole pitch: open it, and write.
+
+**加粗中文测试**
+
+尾行普通文字。";
