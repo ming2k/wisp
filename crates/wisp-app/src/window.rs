@@ -153,6 +153,10 @@ pub struct App {
     modifiers: ModifiersState,
     /// Drag-selection is active: the next cursor move extends the selection.
     drag_selecting: bool,
+    /// Set by the last chrome build when the cursor was over a text-input
+    /// widget (the sidebar search field), so [`update_cursor_icon`] can show
+    /// a text (I-beam) cursor over it — matching the editor's affordance.
+    chrome_cursor_over_text: bool,
     /// Last mouse press (time + position), for double/triple-click detection.
     last_click: Option<(Instant, (f32, f32), u32)>,
     last_frame: Instant,
@@ -318,6 +322,7 @@ impl App {
             ui_scroll: 0.0,
             modifiers: ModifiersState::empty(),
             drag_selecting: false,
+            chrome_cursor_over_text: false,
             last_click: None,
             last_frame: Instant::now(),
         };
@@ -916,6 +921,7 @@ impl App {
     /// the input (and clears the filter). Everything else is swallowed so
     /// the editor underneath doesn't double-handle it.
     fn handle_sidebar_search_key(&mut self, key: &Key, text: Option<&str>) {
+        self.sidebar_search.clear_preedit();
         match key {
             Key::Named(NamedKey::Escape) => {
                 self.sidebar_search.close();
@@ -1262,6 +1268,10 @@ impl App {
                 CursorIcon::Pointer
             } else if self.cursor_over_editor() {
                 CursorIcon::Text
+            } else if self.chrome_cursor_over_text {
+                // Over a chrome text-input widget (e.g. the sidebar search
+                // field): show the I-beam so it reads as typeable.
+                CursorIcon::Text
             } else {
                 CursorIcon::Default
             };
@@ -1606,6 +1616,7 @@ impl App {
             let mut context_menu = std::mem::take(&mut self.context_menu);
             let mut find = std::mem::take(&mut self.find);
             let mut toasts = std::mem::take(&mut self.toasts);
+            let mut chrome_cursor_over_text = false;
             ui.frame(&input, |f| {
                 let mut st = chrome::ChromeState {
                     view: &mut view,
@@ -1627,6 +1638,7 @@ impl App {
                     find: &mut find,
                     toasts: &mut toasts,
                     actions: &mut actions,
+                    cursor_over_text_input: &mut chrome_cursor_over_text,
                 };
                 chrome::build(f, &mut st);
             });
@@ -1639,6 +1651,7 @@ impl App {
             }
             self.find = find;
             self.toasts = toasts;
+            self.chrome_cursor_over_text = chrome_cursor_over_text;
         }
         self.view = view;
         self.update_cursor_icon();
@@ -1726,7 +1739,11 @@ impl App {
                 // this region; flux-text reads the live transform scale so the
                 // glyphs stay crisp, and the canvas returns to identity for the
                 // flux-ui chrome, which applies its own scale.
-                let editor_text_focus = !self.context_menu.is_editing();
+                let editor_text_focus = !self.context_menu.is_editing()
+                    && !self.find.open
+                    && !(self.sidebar_search.open
+                        && self.sidebar_expanded
+                        && self.sidebar_search.is_focused());
                 let preedit = if editor_text_focus {
                     self.ime_preedit.as_ref().map(|(t, c)| page::Preedit {
                         text: t.as_str(),
@@ -2017,6 +2034,7 @@ impl ApplicationHandler for App {
                                     }
                                 }
                             } else if self.cursor_over_editor() {
+                                self.sidebar_search.blur();
                                 // Finalize any active IME preedit before
                                 // placing the caret — clicking away from the
                                 // composition is an implicit commit.
@@ -2134,9 +2152,41 @@ impl ApplicationHandler for App {
                     }
                     return;
                 }
-                // Only the editor cares about IME; ignore when the palette or
-                // sidebar filter is open or we're on a non-editor view.
-                if self.palette.open || self.sidebar_search.open || self.view != View::Editor {
+                if self.sidebar_search.open
+                    && self.sidebar_expanded
+                    && self.sidebar_search.is_focused()
+                    && self.view == View::Editor
+                {
+                    match ime {
+                        Ime::Enabled | Ime::Disabled => {
+                            self.sidebar_search.clear_preedit();
+                            self.ime_manual_commit = None;
+                        }
+                        Ime::Preedit(text, _caret) => {
+                            self.ime_manual_commit = None;
+                            if text.is_empty() {
+                                self.sidebar_search.clear_preedit();
+                            } else {
+                                self.sidebar_search.set_preedit(text);
+                            }
+                        }
+                        Ime::Commit(s) => {
+                            self.ime_manual_commit = None;
+                            if !s.is_empty() {
+                                self.sidebar_search.commit_preedit(&s);
+                            } else {
+                                self.sidebar_search.clear_preedit();
+                            }
+                        }
+                    }
+                    if let Some(w) = self.window.as_ref() {
+                        w.request_redraw();
+                    }
+                    return;
+                }
+                // Only the editor cares about IME; ignore when the palette is
+                // open or we're on a non-editor view.
+                if self.palette.open || self.view != View::Editor {
                     return;
                 }
                 match ime {
@@ -2209,6 +2259,37 @@ impl ApplicationHandler for App {
                             w.request_redraw();
                         }
                         return;
+                    }
+                    if self.sidebar_search.open
+                        && self.sidebar_expanded
+                        && self.sidebar_search.is_focused()
+                        && self.sidebar_search.is_composing()
+                    {
+                        let is_shortcut =
+                            self.modifiers.control_key() || self.modifiers.super_key();
+                        let is_modifier_only = matches!(
+                            event.logical_key,
+                            Key::Named(
+                                NamedKey::Shift
+                                    | NamedKey::Control
+                                    | NamedKey::Alt
+                                    | NamedKey::Super
+                            )
+                        );
+                        if is_shortcut || is_modifier_only {
+                            // Fall through to regular shortcut handling.
+                        } else if matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
+                            self.sidebar_search.clear_preedit();
+                            if let Some(w) = self.window.as_ref() {
+                                w.request_redraw();
+                            }
+                            return;
+                        } else {
+                            if let Some(w) = self.window.as_ref() {
+                                w.request_redraw();
+                            }
+                            return;
+                        }
                     }
                     // While the IME is composing (preedit active), swallow
                     // non-shortcut key events so they don't reach the
@@ -2290,6 +2371,7 @@ impl ApplicationHandler for App {
                     // through so Ctrl+S etc. keep working.
                     if self.sidebar_search.open
                         && self.sidebar_expanded
+                        && self.sidebar_search.is_focused()
                         && !self.modifiers.control_key()
                     {
                         self.handle_sidebar_search_key(&event.logical_key, event.text.as_deref());

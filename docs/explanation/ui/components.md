@@ -9,8 +9,9 @@ mechanics of how actions and overlays move between regions are in
 ## Activity strip
 
 The always-visible leftmost column (`STRIP_W` = 48 px). It is a VS Code-style
-**activity bar**: flat icon buttons that are transparent at rest, gain a subtle
-fill on hover, and show a steady accent highlight for the active view.
+**activity bar** on its own background surface: flat icon buttons that are
+transparent at rest, gain a subtle fill on hover, and show a steady background
+tint for the active view.
 
 | Icon | `Icon` variant | Effect |
 |------|----------------|--------|
@@ -24,8 +25,10 @@ the gear is pushed to the bottom edge and the navigation icons sit at the top.
 ## Note-list panel
 
 The collapsible column to the right of the strip (`PANEL_W` = 210 px), shown
-only when `expanded`. It contains three `collapsing` groups, all inside one
-`scroll` keyed `"note-list"`:
+only when `expanded`. It paints a panel background distinct from the strip and
+editor region, then renders a compact title row (`NOTES` for the note list or
+`SEARCH` for quick-filter mode). The note-list body contains three
+`collapsing` groups, all inside one `scroll` keyed `"note-list"`:
 
 - **WORKING** — notes opened in the current window's working set; dirty rows
   carry `NoteRow::dirty` and render with `*`.
@@ -47,10 +50,12 @@ When a group has no visible rows the panel shows a muted child label —
 ### Sidebar quick-filter
 
 `SidebarSearch` is an inline filter toggled from the strip's search icon. While
-open, the host routes printable keystrokes and `Backspace` into `query`, and the
-panel filters both groups through `matches_query` (case-insensitive substring;
-empty query matches everything). A close `✕` at the panel's top-right dismisses
-it without reaching back to the strip. It is distinct from the
+the search field is focused, the host routes printable keystrokes, IME preedit,
+IME commits, and `Backspace` into `query`, and the panel filters both groups
+through `matches_query` (case-insensitive substring; empty query keeps the
+results area blank). The search view has its own `SEARCH` title row and a
+bordered search field; a close `✕` in the field row dismisses it without
+reaching back to the strip. It is distinct from the
 [palette](#note-palette): the filter stays inline and only narrows the rows
 already shown, while the palette is a `Ctrl+P` modal over *all* notes.
 

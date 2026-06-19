@@ -80,6 +80,111 @@ pub struct Highlight {
     pub color: u32,
 }
 
+/// A fenced code block identified during a pre-scan of the body. The main
+/// paint loop uses this for two things: (1) drawing one continuous background
+/// bar that spans every content line *and* the gaps between them (the old
+/// single-pass loop left visible seams between lines); (2) deferring the
+/// code-block "look" until the user moves the caret off the opening fence —
+/// while the caret sits on ` ```lang ` the block paints as raw source so the
+/// fence can be edited without the rendering snapping in mid-keystroke.
+struct CodeBlock {
+    /// Source-line index of the opening ` ``` ` fence.
+    open_line: usize,
+    /// One past the last content line. Equals `close_line` when the block is
+    /// terminated; otherwise the total line count (unterminated fence).
+    content_end: usize,
+    /// Source-line index of the closing ` ``` ` fence, if present.
+    close_line: Option<usize>,
+    /// `false` when the caret is on the opening fence — the block paints as
+    /// raw source until the caret leaves.
+    active: bool,
+}
+
+impl CodeBlock {
+    /// First content-line index (the line after the opening fence).
+    fn content_first(&self) -> usize {
+        self.open_line + 1
+    }
+
+    /// Last source-line index that belongs to this block — the closing fence
+    /// when terminated, otherwise the final content line (or the opening
+    /// fence itself for an empty unterminated block).
+    fn last_line(&self) -> usize {
+        self.close_line
+            .unwrap_or_else(|| self.content_end.saturating_sub(1))
+            .max(self.open_line)
+    }
+}
+
+/// Per-line role within a code block, looked up by source-line index during
+/// the single paint/hit-test pass.
+#[derive(Clone, Copy)]
+enum CodeLineStatus {
+    /// Not part of any code block.
+    None,
+    /// The opening ` ``` ` fence of block `idx`.
+    Opening(usize),
+    /// A content line of block `idx`.
+    Content(usize),
+    /// The closing ` ``` ` fence of block `idx`.
+    Closing(usize),
+}
+
+/// Scan `body` for fenced code blocks. `caret_line` marks a block inactive
+/// when the caret sits on its opening fence, so the renderer can defer the
+/// code-block look until the user commits the fence (Enter).
+fn scan_code_blocks(body: &str, caret_line: Option<usize>) -> Vec<CodeBlock> {
+    let lines: Vec<&str> = body.split('\n').collect();
+    let mut blocks = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].trim_start().starts_with("```") {
+            let mut j = i + 1;
+            while j < lines.len() && !lines[j].trim_start().starts_with("```") {
+                j += 1;
+            }
+            let close_line = if j < lines.len() { Some(j) } else { None };
+            let content_end = close_line.unwrap_or(lines.len());
+            // A block is active unless the caret is on its opening fence.
+            let active = caret_line != Some(i);
+            blocks.push(CodeBlock {
+                open_line: i,
+                content_end,
+                close_line,
+                active,
+            });
+            i = if close_line.is_some() {
+                j + 1
+            } else {
+                lines.len()
+            };
+        } else {
+            i += 1;
+        }
+    }
+    blocks
+}
+
+/// Build a per-source-line lookup of code-block roles from a scan.
+fn code_line_status(body: &str, blocks: &[CodeBlock]) -> Vec<CodeLineStatus> {
+    let line_count = body.split('\n').count();
+    let mut status = vec![CodeLineStatus::None; line_count];
+    for (idx, cb) in blocks.iter().enumerate() {
+        if cb.open_line < line_count {
+            status[cb.open_line] = CodeLineStatus::Opening(idx);
+        }
+        for slot in &mut status[cb.content_first()..cb.content_end.min(line_count)] {
+            *slot = CodeLineStatus::Content(idx);
+        }
+        if let Some(cl) = cb.close_line {
+            if cl < line_count {
+                status[cl] = CodeLineStatus::Closing(idx);
+            }
+        }
+    }
+    status
+}
+
 /// Paint a note body, scrolled up by `scroll_y` pixels. If `caret` is
 /// `Some(byte_offset)`, an insertion bar is drawn there. If `selection` is
 /// `Some((lo, hi))`, the byte range `[lo, hi)` is highlighted. If `preedit`
@@ -117,14 +222,26 @@ pub fn paint_note(
         }
     }
 
+    // Pre-scan fenced code blocks. Each block's per-line role is looked up
+    // during the single paint pass for two reasons: (1) the code background
+    // is one continuous bar across every content line plus the gaps between
+    // them, drawn per-line with bar height that bridges the line gap so the
+    // bars tile into a single surface; (2) a block whose opening fence holds
+    // the caret is "uncommitted" and paints as raw source until the caret
+    // leaves — so ` ```lang ` only snaps into a rendered code block on Enter.
+    let code_blocks = scan_code_blocks(body, caret_lc.map(|(l, _)| l));
+    let code_status = code_line_status(body, &code_blocks);
+
+    // Collect source lines so the inactive-block painter can index by line.
+    let source: Vec<(usize, &str)> = source_lines(body).collect();
+
     let mut y = MARGIN - scroll_y;
-    let mut in_code = false;
     // Per-block syntect state. Held outside the loop so consecutive code
     // lines share parse state (multi-line comments, etc.).
     let mut highlighter: Option<crate::syntax::HighlightLines<'static>> = None;
     let mut caret_box: Option<(f32, f32, f32)> = None; // x, y, height
 
-    for (line_idx, (start, raw)) in source_lines(body).enumerate() {
+    for (line_idx, &(start, raw)) in source.iter().enumerate() {
         // Table rows are rendered as a block when the loop reaches the
         // block's first line; subsequent rows are skipped here.
         if let Some(&table_idx) = tables_by_line.get(&line_idx) {
@@ -150,33 +267,76 @@ pub fn paint_note(
             continue;
         }
 
-        // Fence lines toggle code mode and are drawn as faint markers.
-        if raw.trim_start().starts_with("```") {
-            if !in_code {
-                // Opening fence: capture the language hint (the text after
-                // the three backticks, trimmed) and start a fresh
-                // highlighter for the block.
-                let lang = raw
-                    .trim_start()
-                    .strip_prefix("```")
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
-                highlighter = Some(match lang.as_deref() {
-                    Some(l) => crate::syntax::begin(l, theme.is_dark()),
-                    None => crate::syntax::begin("", theme.is_dark()),
-                });
-            } else {
-                highlighter = None;
+        // Code-block roles come from the pre-scan, not a toggle: the scan
+        // already paired opening/closing fences and marked blocks inactive
+        // when the caret sits on the opening fence.
+        let cs = code_status
+            .get(line_idx)
+            .copied()
+            .unwrap_or(CodeLineStatus::None);
+        let cb_idx = match cs {
+            CodeLineStatus::Opening(i)
+            | CodeLineStatus::Content(i)
+            | CodeLineStatus::Closing(i) => Some(i),
+            CodeLineStatus::None => None,
+        };
+
+        // Inactive block (caret on its opening fence): paint the whole block
+        // as raw source in one pass; its remaining lines are skipped below.
+        if cb_idx.is_some_and(|i| !code_blocks[i].active) {
+            if let CodeLineStatus::Opening(idx) = cs {
+                y = paint_code_block_raw(
+                    canvas,
+                    engine,
+                    theme,
+                    &code_blocks[idx],
+                    &source,
+                    y,
+                    body_px,
+                    caret_lc,
+                    selection,
+                    highlights,
+                    &mut caret_box,
+                );
             }
-            in_code = !in_code;
+            continue;
+        }
+
+        // Active fence: toggle the highlighter and paint the fence as a faint
+        // marker. The continuous code background is drawn per content-line
+        // (see below) with a height that bridges the line gap, so consecutive
+        // bars tile into a single uninterrupted surface.
+        if raw.trim_start().starts_with("```") {
             let st = style(code_px, theme.muted);
             let lh = line_height(engine, &st);
+            match cs {
+                CodeLineStatus::Opening(_) => {
+                    // Capture the language hint (the text after the three
+                    // backticks, trimmed) and start a fresh highlighter.
+                    let lang = raw
+                        .trim_start()
+                        .strip_prefix("```")
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    highlighter = Some(match lang.as_deref() {
+                        Some(l) => crate::syntax::begin(l, theme.is_dark()),
+                        None => crate::syntax::begin("", theme.is_dark()),
+                    });
+                }
+                CodeLineStatus::Closing(_) => {
+                    highlighter = None;
+                }
+                _ => {}
+            }
             if Some(line_idx) == caret_lc.map(|(l, _)| l) {
                 caret_box = Some((MARGIN, y, lh));
             }
             y += lh + LINE_GAP * 0.5;
             continue;
         }
+
+        // Content lines of an active block are in code mode.
+        let in_code = matches!(cs, CodeLineStatus::Content(_));
 
         let on_caret_line = caret_lc.map(|(l, _)| l) == Some(line_idx);
 
@@ -206,11 +366,16 @@ pub fn paint_note(
         let reveal_markers = on_caret_line && sl.marker_len > 0;
 
         if sl.code_bg {
+            // Code-block background. Each content line draws a bar tall
+            // enough to bridge the line gap below it, so consecutive bars
+            // tile into one continuous surface (no seams between lines).
+            // Half a gap of padding above and below gives the block a small
+            // top/bottom margin while keeping the bars edge-to-edge.
             canvas.fill_rect(
                 MARGIN - 12.0,
-                y - 3.0,
+                y - LINE_GAP / 2.0,
                 content_w + 24.0,
-                lh + 6.0,
+                lh + LINE_GAP,
                 theme.code_bg.to_flux(),
             );
         }
@@ -483,16 +648,52 @@ pub fn hit_test_note(
     let target_y = y + scroll_y;
     let caret_lc = caret.map(|c| line_col(body, c));
 
+    // Same code-block pre-scan as `paint_note`: click mapping must follow
+    // the painted layout, including the inactive-block raw-source fallback.
+    let code_blocks = scan_code_blocks(body, caret_lc.map(|(l, _)| l));
+    let code_status = code_line_status(body, &code_blocks);
+    let source: Vec<(usize, &str)> = source_lines(body).collect();
+
     let mut line_y = MARGIN;
-    let mut in_code = false;
     let mut last_line_end = body.len();
 
-    for (line_idx, (start, raw)) in source_lines(body).enumerate() {
+    for (line_idx, &(start, raw)) in source.iter().enumerate() {
         let line_end = start + raw.len();
         last_line_end = line_end.min(body.len());
 
+        // Code-block role from the pre-scan (matches paint_note's layout).
+        let cs = code_status
+            .get(line_idx)
+            .copied()
+            .unwrap_or(CodeLineStatus::None);
+        let cb_idx = match cs {
+            CodeLineStatus::Opening(i) | CodeLineStatus::Content(i) | CodeLineStatus::Closing(i) => {
+                Some(i)
+            }
+            CodeLineStatus::None => None,
+        };
+
+        // Inactive block: the click lands in raw-source territory. Resolve
+        // it against the block's lines in one pass at the opening; the
+        // block's remaining lines are skipped here.
+        if cb_idx.is_some_and(|i| !code_blocks[i].active) {
+            if let CodeLineStatus::Opening(idx) = cs {
+                return hit_test_code_block_raw(
+                    engine,
+                    theme,
+                    &code_blocks[idx],
+                    &source,
+                    line_y,
+                    target_y,
+                    x,
+                    body_px,
+                );
+            }
+            continue;
+        }
+
+        // Active fence: advance past it; a click on the fence maps to raw.
         if raw.trim_start().starts_with("```") {
-            in_code = !in_code;
             let st = style(code_px, theme.muted);
             let lh = line_height(engine, &st);
             let next_y = line_y + lh + LINE_GAP * 0.5;
@@ -504,6 +705,7 @@ pub fn hit_test_note(
         }
 
         let on_caret_line = caret_lc.map(|(l, _)| l) == Some(line_idx);
+        let in_code = matches!(cs, CodeLineStatus::Content(_));
 
         if !in_code && !on_caret_line {
             if let Some((_alt, src)) = parse_image_line(raw) {
@@ -574,6 +776,43 @@ pub fn hit_test_note(
     }
 
     last_line_end
+}
+
+/// Hit-test an inactive code block (caret on its opening fence). Mirrors
+/// [`paint_code_block_raw`]: every line renders as raw source with the body
+/// style, so the click maps directly against each line's raw bytes at the
+/// page margin. The vertical advance must match the painter exactly or
+/// clicks would drift off the line the user sees.
+#[allow(clippy::too_many_arguments)]
+fn hit_test_code_block_raw(
+    engine: &TextEngine,
+    theme: Theme,
+    block: &CodeBlock,
+    source: &[(usize, &str)],
+    mut line_y: f32,
+    target_y: f32,
+    x: f32,
+    body_px: f32,
+) -> usize {
+    let st = style(body_px, theme.text);
+    let lh = line_height(engine, &st);
+    let last = block.last_line();
+    for line_idx in block.open_line..=last {
+        let (start, raw) = source.get(line_idx).copied().unwrap_or((0, ""));
+        let mut next_y = line_y + lh;
+        if raw.trim().is_empty() {
+            next_y += body_px * 0.4;
+        } else {
+            next_y += LINE_GAP;
+        }
+        if target_y < next_y {
+            return line_hit_plain(engine, raw, start, x, MARGIN, 0, raw, &st);
+        }
+        line_y = next_y;
+    }
+    // Past the block's last line: end of that line.
+    let (start, raw) = source.get(last).copied().unwrap_or((0, ""));
+    start + raw.len()
 }
 
 /// Map an editor-local click X to a source byte offset on one line that was
@@ -961,6 +1200,104 @@ fn paint_table(
     y
 }
 
+/// Paint an inactive code block (caret on its opening fence) as raw source
+/// text — no code background, no syntax highlighting, no muted code style.
+/// Every line from the opening fence through the closing fence (or end of
+/// body) renders with the body style, so the user can freely edit the fence
+/// and language hint without the rendering snapping in mid-keystroke. Lines
+/// inside the block that would otherwise be misread as Markdown (a `#`
+/// shell comment becoming a heading, a `-` becoming a bullet) stay verbatim.
+/// Once the caret leaves the opening fence the block becomes active and the
+/// main loop renders it with the continuous background and highlighting.
+#[allow(clippy::too_many_arguments)]
+fn paint_code_block_raw(
+    canvas: &flux::Canvas,
+    engine: &TextEngine,
+    theme: Theme,
+    block: &CodeBlock,
+    source: &[(usize, &str)],
+    mut y: f32,
+    body_px: f32,
+    caret_lc: Option<(usize, usize)>,
+    selection: Option<(usize, usize)>,
+    highlights: &[Highlight],
+    caret_box: &mut Option<(f32, f32, f32)>,
+) -> f32 {
+    let st = style(body_px, theme.text);
+    let lh = line_height(engine, &st);
+    let last = block.last_line();
+
+    for line_idx in block.open_line..=last {
+        let (start, raw) = source.get(line_idx).copied().unwrap_or((0, ""));
+        let line_end = start + raw.len();
+
+        // Selection on this raw line (drawn before the text so glyphs sit
+        // on top of the fill).
+        if let Some((sel_lo, sel_hi)) = selection {
+            if sel_lo < line_end && sel_hi > start {
+                paint_line_selection(
+                    canvas,
+                    engine,
+                    raw,
+                    start,
+                    MARGIN,
+                    y,
+                    lh,
+                    0,
+                    raw,
+                    &st,
+                    theme.selection.to_flux(),
+                    sel_lo.max(start),
+                    sel_hi.min(line_end),
+                );
+            }
+        }
+        // Find highlights, layered under the selection (same as the main loop).
+        for hl in highlights
+            .iter()
+            .filter(|h| h.lo < line_end && h.hi > start)
+        {
+            paint_line_selection(
+                canvas,
+                engine,
+                raw,
+                start,
+                MARGIN,
+                y,
+                lh,
+                0,
+                raw,
+                &st,
+                hl.color,
+                hl.lo.max(start),
+                hl.hi.min(line_end),
+            );
+        }
+
+        if !raw.is_empty() {
+            engine.draw(canvas, MARGIN, y, raw, &st);
+        }
+
+        if let Some((cl, cc)) = caret_lc {
+            if cl == line_idx {
+                let offset = engine.shaper().x_for_byte(raw, cc, &st);
+                *caret_box = Some((MARGIN + offset, y, lh));
+            }
+        }
+
+        // Vertical advance mirrors a body paragraph so layout stays
+        // predictable while the block is uncommitted.
+        y += lh;
+        if raw.trim().is_empty() {
+            y += body_px * 0.4;
+        } else {
+            y += LINE_GAP;
+        }
+    }
+
+    y
+}
+
 /// Reconstruct the source form `| a | b |` from a parsed cell list.
 fn reconstruct_table_line(cells: &[String]) -> String {
     let mut s = String::from("| ");
@@ -1118,3 +1455,81 @@ fn spark() -> Idea {
 ```
 
 That is the whole pitch: open it, and write.";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scan_pairs_opening_and_closing_fences() {
+        // ```\nfoo\n```  → block on line 0, close on line 2, content on line 1.
+        let blocks = scan_code_blocks("```\nfoo\n```\nafter", None);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].open_line, 0);
+        assert_eq!(blocks[0].close_line, Some(2));
+        assert_eq!(blocks[0].content_end, 2);
+        assert!(blocks[0].active);
+    }
+
+    #[test]
+    fn unterminated_fence_extends_to_end() {
+        // No closing fence: content runs to the last line, close_line is None.
+        let blocks = scan_code_blocks("```\nstuck\nmore", None);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].open_line, 0);
+        assert_eq!(blocks[0].close_line, None);
+        assert_eq!(blocks[0].content_end, 3); // total lines
+    }
+
+    #[test]
+    fn empty_code_block_has_no_content() {
+        // Consecutive fences: open on 0, close on 1 — zero content lines.
+        let blocks = scan_code_blocks("```\n```\n", None);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].open_line, 0);
+        assert_eq!(blocks[0].close_line, Some(1));
+        assert_eq!(blocks[0].last_line(), 1);
+    }
+
+    #[test]
+    fn caret_on_opening_fence_marks_block_inactive() {
+        // Caret on line 0 (the opening fence) → block is inactive.
+        let blocks = scan_code_blocks("```sh\ncode\n```", Some(0));
+        assert!(!blocks[0].active);
+        // Caret anywhere else (including inside the block) → active.
+        let blocks = scan_code_blocks("```sh\ncode\n```", Some(1));
+        assert!(blocks[0].active);
+        let blocks = scan_code_blocks("```sh\ncode\n```", Some(2));
+        assert!(blocks[0].active);
+    }
+
+    #[test]
+    fn multiple_blocks_pair_independently() {
+        // Two separate code blocks don't bleed into each other.
+        let body = "```\na\n```\ntext\n```\nb\n```";
+        let blocks = scan_code_blocks(body, None);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].open_line, 0);
+        assert_eq!(blocks[0].close_line, Some(2));
+        assert_eq!(blocks[1].open_line, 4);
+        assert_eq!(blocks[1].close_line, Some(6));
+    }
+
+    #[test]
+    fn code_line_status_tags_every_role() {
+        // 0=opening, 1=content, 2=closing, 3=none.
+        let blocks = scan_code_blocks("```\nx\n```\nplain", None);
+        let status = code_line_status("```\nx\n```\nplain", &blocks);
+        assert!(matches!(status[0], CodeLineStatus::Opening(0)));
+        assert!(matches!(status[1], CodeLineStatus::Content(0)));
+        assert!(matches!(status[2], CodeLineStatus::Closing(0)));
+        assert!(matches!(status[3], CodeLineStatus::None));
+    }
+
+    #[test]
+    fn last_line_handles_unterminated_block() {
+        // Unterminated block: last_line falls back to the final content line.
+        let blocks = scan_code_blocks("```\na\nb", None);
+        assert_eq!(blocks[0].last_line(), 2);
+    }
+}

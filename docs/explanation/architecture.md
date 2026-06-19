@@ -58,7 +58,8 @@ flux-md renders Markdown read-only and defers caret, selection, and editing. A
 Typora-style surface needs a caret model, exact hit mapping, and live inline
 styling, so wisp builds its own line-based layout over flux-text and the flux
 canvas. flux-md remains useful for static export and as a styling reference.
-See [The flux Stack](flux-stack.md).
+See [The WYSIWYG Editor](wysiwyg-editor.md) for the full boundary and
+[The flux Stack](flux-stack.md).
 
 ## Current limits
 

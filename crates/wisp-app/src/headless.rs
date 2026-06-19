@@ -110,6 +110,7 @@ pub fn render_chrome_to_png(out: &Path) -> Result<(), Box<dyn std::error::Error>
     let mut find = chrome::FindState::new();
     let mut toasts = crate::toasts::Toasts::new();
     toasts.info("Sample toast");
+    let mut chrome_cursor_over_text = false;
     for _ in 0..2 {
         ui.frame(&input, |f| {
             let mut st = chrome::ChromeState {
@@ -132,6 +133,7 @@ pub fn render_chrome_to_png(out: &Path) -> Result<(), Box<dyn std::error::Error>
                 find: &mut find,
                 toasts: &mut toasts,
                 actions: &mut actions,
+                cursor_over_text_input: &mut chrome_cursor_over_text,
             };
             chrome::build(f, &mut st);
         });

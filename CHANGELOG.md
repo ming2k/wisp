@@ -7,10 +7,15 @@ pre-1.0, minor versions may include breaking changes.
 
 ### Added
 
+- **Sidebar panel title and calmer surfaces.** The expanded sidebar now has a
+  compact `NOTES` / `SEARCH` title above the panel contents, with distinct
+  strip and panel background layers so the activity strip, panel, and editor
+  region read as separate areas. Collapsible section headers now sit on the
+  panel surface at rest and only lift on hover.
 - **Sidebar search view.** The activity strip's new search icon (below the
   notes icon) is a second tab for the sidebar panel: click it to switch the
-  panel from the notes list (Working/History) to a flat quick-filter view.
-  Type to narrow every note by title (case-insensitive substring),
+  panel from the notes list (Working/History) to a search-box view. Type to
+  show and narrow note matches by title (case-insensitive substring),
   `Backspace` to edit, `Escape` or the `✕` icon to close. Working notes
   stay on top with `*` markers on dirty rows; saved notes follow, deduped
   against Working so a note already in the window context doesn't appear
@@ -71,6 +76,17 @@ pre-1.0, minor versions may include breaking changes.
 
 ### Changed
 
+- **Fenced code blocks render with a continuous background and defer until
+  the fence is committed.** The code-block background is now a single
+  unbroken surface — each content line's bar bridges the line gap so
+  consecutive bars tile edge-to-edge, instead of the old per-line bars that
+  left visible seams between lines. A code block also no longer snaps into
+  its rendered form (background + syntax highlighting) while the caret is on
+  the opening ` ```lang ` fence: the whole block paints as raw source until
+  the caret leaves the fence (typically by pressing Enter), so editing the
+  language hint doesn't trigger mid-keystroke re-rendering. Click mapping in
+  the uncommitted state follows the raw-source layout.
+
 - **Sidebar context menu polish.** Right-click menus now show vertical,
   flat hover rows for Alias and Trash instead of a horizontal pair of filled
   buttons, and clicking elsewhere dismisses the menu reliably.
@@ -82,9 +98,9 @@ pre-1.0, minor versions may include breaking changes.
   the old `>` prompt, and Working now means notes opened in the current window
   rather than only dirty drafts. Working rows also support **Close** in their
   right-click menu.
-- **Sidebar header trimmed.** The redundant "Notes" title at the top of the
-  note-list panel is gone — the activity-strip icons and the grouped list
-  already make the panel's purpose clear.
+- **Sidebar panel header restored.** The note-list and search panels now keep a
+  compact top label so the expanded activity-strip panel has a clear current
+  view indicator.
 - **flux-ui theme token.** `fx_theme` gained `active_indicator_width` for
   theme-driven control over the active state of `fx_icon_button_active`
   (width of the left accent bar; 0 suppresses both the bar and the accent
@@ -206,6 +222,17 @@ pre-1.0, minor versions may include breaking changes.
 
 ### Fixed
 
+- **Sidebar search field shows the text cursor on hover.** Hovering the
+  search input in the sidebar now changes the mouse cursor to the I-beam
+  (text) cursor, matching the editor's affordance and signalling that the
+  field is typeable. The chrome reports whether the cursor is over a
+  text-input widget each frame and the window sets the cursor icon
+  accordingly.
+- **Sidebar search focus and IME.** The expanded search panel no longer steals
+  main-editor focus by itself. Only the search field hides the editor caret and
+  captures text input; clicking the editor restores the editor caret while the
+  panel stays open. IME preedit and commit events go into the search query when
+  the search field is focused.
 - WYSIWYG marker reveal: when the caret lands on a heading, bullet, task
   item, or blockquote line, the editor now draws the *raw* Markdown source
   (`# Foo`, `- foo`, `- [ ] foo`, `> foo`) instead of the styled-and-stripped

@@ -106,5 +106,6 @@ rendering changes are verified without a display server. See
 ## See Also
 
 - [Architecture](architecture.md)
+- [The WYSIWYG Editor](wysiwyg-editor.md)
 - [The flux Stack](flux-stack.md)
 - [API Reference](../reference/api.md)

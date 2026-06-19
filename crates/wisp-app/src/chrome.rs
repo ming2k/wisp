@@ -8,7 +8,7 @@
 //! [`crate::page`]). The split is by fixed widths so the app knows the editor's
 //! origin without querying flux-ui's layout: [`sidebar_width`].
 
-use flux_ui::{Frame, Icon, LayoutOpts, OverlayOpts, Rect, Theme};
+use flux_ui::{Align, Color, Frame, Icon, LayoutOpts, OverlayOpts, Rect, TextBuf, Theme};
 
 use wisp_core::settings::{MAX_FONT_SIZE, MIN_FONT_SIZE};
 use wisp_core::{NoteId, Settings};
@@ -28,8 +28,16 @@ pub const PANEL_W: f32 = 210.0;
 pub const STATUS_BAR_H: f32 = 30.0;
 const PANEL_PAD: f32 = 8.0;
 const PANEL_ROW_GAP: f32 = 4.0;
+const PANEL_TITLE_H: f32 = 38.0;
+const SEARCH_FIELD_W: f32 = 152.0;
 const NOTE_ROW_INDENT: f32 = 14.0;
 const NOTE_ROW_W: f32 = PANEL_W - PANEL_PAD * 2.0 - NOTE_ROW_INDENT;
+
+#[derive(Debug, Clone, Copy)]
+struct ChromeSurfaces {
+    strip: Color,
+    panel: Color,
+}
 
 /// How the editor's state reads in the status bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -77,6 +85,22 @@ pub fn chrome_theme(dark: bool) -> Theme {
         // accent-tinted glyph, keep only the background tint. The strip
         // reads as a quiet flat column instead of a row of accent marks.
         .with_active_indicator_width(0.0)
+}
+
+fn chrome_surfaces(theme: Theme) -> ChromeSurfaces {
+    let panel = theme.bg();
+    let strip = if theme.is_dark() {
+        shift_color(panel, -8)
+    } else {
+        Color::rgba(0xff, 0xff, 0xff, 0xff)
+    };
+    ChromeSurfaces { strip, panel }
+}
+
+fn shift_color(color: Color, delta: i16) -> Color {
+    let (r, g, b, a) = color.components();
+    let shift = |v: u8| (v as i16 + delta).clamp(0, 255) as u8;
+    Color::rgba(shift(r), shift(g), shift(b), a)
 }
 
 /// A request from the chrome to be applied by the app after the frame (kept
@@ -157,6 +181,8 @@ impl Default for PaletteState {
 pub struct SidebarSearch {
     pub open: bool,
     pub query: String,
+    preedit: String,
+    focused: bool,
 }
 
 impl SidebarSearch {
@@ -164,12 +190,52 @@ impl SidebarSearch {
         SidebarSearch {
             open: false,
             query: String::new(),
+            preedit: String::new(),
+            focused: false,
         }
     }
 
     pub fn close(&mut self) {
         self.open = false;
         self.query.clear();
+        self.preedit.clear();
+        self.focused = false;
+    }
+
+    pub fn focus(&mut self) {
+        self.focused = true;
+    }
+
+    pub fn blur(&mut self) {
+        self.focused = false;
+        self.clear_preedit();
+    }
+
+    pub fn is_focused(&self) -> bool {
+        self.focused
+    }
+
+    pub fn is_composing(&self) -> bool {
+        !self.preedit.is_empty()
+    }
+
+    pub fn set_preedit(&mut self, text: String) {
+        self.preedit = text;
+    }
+
+    pub fn clear_preedit(&mut self) {
+        self.preedit.clear();
+    }
+
+    pub fn commit_preedit(&mut self, text: &str) {
+        self.query.push_str(text);
+        self.clear_preedit();
+    }
+
+    fn display_query(&self) -> String {
+        let mut text = self.query.clone();
+        text.push_str(&self.preedit);
+        text
     }
 }
 
@@ -219,9 +285,40 @@ mod sidebar_search_tests {
         let mut s = SidebarSearch::new();
         s.open = true;
         s.query = "abc".into();
+        s.set_preedit("临".into());
         s.close();
         assert!(!s.open);
         assert!(s.query.is_empty());
+        assert!(!s.is_composing());
+        assert!(!s.is_focused());
+    }
+
+    #[test]
+    fn preedit_displays_until_commit() {
+        let mut s = SidebarSearch::new();
+        s.query = "foo".into();
+        s.set_preedit("临".into());
+        assert_eq!(s.display_query(), "foo临");
+        assert!(s.is_composing());
+
+        s.commit_preedit("时");
+        assert_eq!(s.query, "foo时");
+        assert_eq!(s.display_query(), "foo时");
+        assert!(!s.is_composing());
+    }
+
+    #[test]
+    fn focus_and_blur_are_independent_from_open() {
+        let mut s = SidebarSearch::new();
+        s.open = true;
+        assert!(!s.is_focused());
+        s.focus();
+        assert!(s.is_focused());
+        s.set_preedit("临".into());
+        s.blur();
+        assert!(s.open);
+        assert!(!s.is_focused());
+        assert!(!s.is_composing());
     }
 }
 
@@ -604,11 +701,18 @@ pub struct ChromeState<'a> {
     pub find: &'a mut FindState,
     pub toasts: &'a mut Toasts,
     pub actions: &'a mut Vec<Action>,
+    /// Output: set to `true` by the build when the cursor is over a
+    /// text-input widget (the search field) so the host can show a text
+    /// (I-beam) cursor instead of the default arrow. The host zeroes it
+    /// before each build; chrome only ever ORs into it.
+    pub cursor_over_text_input: &'a mut bool,
 }
 
 /// Build one frame of chrome: activity strip, optional note-list panel, and the
 /// main region (settings page, or empty so wisp paints the editor there).
 pub fn build(f: &mut Frame, st: &mut ChromeState<'_>) {
+    let surfaces = chrome_surfaces(f.theme());
+
     // The implicit root is a column, so grow the chrome row to the full window
     // height; otherwise it collapses to its content and the strip can't reach
     // the bottom edge (where the settings gear lives).
@@ -619,59 +723,79 @@ pub fn build(f: &mut Frame, st: &mut ChromeState<'_>) {
         // the notes list (Working/History), Search opens the quick-filter
         // view. Clicking the active tab collapses the panel; clicking the
         // inactive one switches the view in place. Settings is separate —
-        // it swaps the main region, not the panel.
+        // it swaps the main region and has no panel of its own, so entering
+        // it also collapses any open panel.
         let panel_search = *st.view == View::Editor && st.sidebar_search.open;
         let panel_notes = *st.view == View::Editor && !st.sidebar_search.open;
         f.size_next(STRIP_W, 0.0);
-        f.column(|f| {
-            f.size_next(STRIP_W, STRIP_W);
-            if f.icon_button_active(Icon::FileText, panel_notes) {
-                if *st.view != View::Editor {
-                    *st.view = View::Editor;
-                    st.sidebar_search.close();
-                    if !st.expanded {
+        f.column_ex(
+            &LayoutOpts {
+                bg: surfaces.strip,
+                ..Default::default()
+            },
+            |f| {
+                f.size_next(STRIP_W, STRIP_W);
+                if f.icon_button_active(Icon::FileText, panel_notes) {
+                    if *st.view != View::Editor {
+                        *st.view = View::Editor;
+                        st.sidebar_search.close();
+                        if !st.expanded {
+                            st.actions.push(Action::ToggleSidebar);
+                        }
+                    } else if !st.expanded {
+                        st.actions.push(Action::ToggleSidebar);
+                        st.sidebar_search.close();
+                    } else if st.sidebar_search.open {
+                        // Switching from Search view to Notes view, panel stays.
+                        st.sidebar_search.close();
+                    } else {
+                        // Already in Notes view → collapse.
                         st.actions.push(Action::ToggleSidebar);
                     }
-                } else if !st.expanded {
-                    st.actions.push(Action::ToggleSidebar);
-                    st.sidebar_search.close();
-                } else if st.sidebar_search.open {
-                    // Switching from Search view to Notes view, panel stays.
-                    st.sidebar_search.close();
-                } else {
-                    // Already in Notes view → collapse.
-                    st.actions.push(Action::ToggleSidebar);
                 }
-            }
-            f.size_next(STRIP_W, STRIP_W);
-            if f.icon_button_active(Icon::Search, panel_search) {
-                if *st.view != View::Editor {
-                    *st.view = View::Editor;
-                    st.sidebar_search.open = true;
-                    if !st.expanded {
+                f.size_next(STRIP_W, STRIP_W);
+                if f.icon_button_active(Icon::Search, panel_search) {
+                    if *st.view != View::Editor {
+                        *st.view = View::Editor;
+                        st.sidebar_search.open = true;
+                        st.sidebar_search.focus();
+                        if !st.expanded {
+                            st.actions.push(Action::ToggleSidebar);
+                        }
+                    } else if !st.expanded {
                         st.actions.push(Action::ToggleSidebar);
+                        st.sidebar_search.open = true;
+                        st.sidebar_search.focus();
+                    } else if !st.sidebar_search.open {
+                        // Switch from Notes view to Search view, panel stays.
+                        st.sidebar_search.open = true;
+                        st.sidebar_search.focus();
+                    } else {
+                        // Already in Search view → collapse (and reset filter).
+                        st.actions.push(Action::ToggleSidebar);
+                        st.sidebar_search.close();
                     }
-                } else if !st.expanded {
-                    st.actions.push(Action::ToggleSidebar);
-                    st.sidebar_search.open = true;
-                } else if !st.sidebar_search.open {
-                    // Switch from Notes view to Search view, panel stays.
-                    st.sidebar_search.open = true;
-                } else {
-                    // Already in Search view → collapse (and reset filter).
-                    st.actions.push(Action::ToggleSidebar);
-                    st.sidebar_search.close();
                 }
-            }
-            f.spacer(6.0);
-            // Push the settings gear to the bottom of the strip.
-            f.flex(1.0);
-            f.spacer(0.0);
-            f.size_next(STRIP_W, STRIP_W);
-            if f.icon_button_active(Icon::Settings, *st.view == View::Settings) {
-                *st.view = View::Settings;
-            }
-        });
+                f.spacer(6.0);
+                // Push the settings gear to the bottom of the strip.
+                f.flex(1.0);
+                f.spacer(0.0);
+                f.size_next(STRIP_W, STRIP_W);
+                if f.icon_button_active(Icon::Settings, *st.view == View::Settings) {
+                    // Settings replaces the main region; it has no sidebar
+                    // panel of its own. Collapse any open panel so the
+                    // notes/search list doesn't sit next to the settings
+                    // page. Leaving Settings via FileText/Search re-expands
+                    // the panel (see those handlers above).
+                    if *st.view != View::Settings {
+                        *st.view = View::Settings;
+                        if st.expanded {
+                            st.actions.push(Action::ToggleSidebar);
+                        }
+                    }
+                }
+            },
+        );
 
         // --- sidebar panel (collapsible) ----------------------------------
         // Two mutually-exclusive views share the panel: the notes list
@@ -682,13 +806,19 @@ pub fn build(f: &mut Frame, st: &mut ChromeState<'_>) {
         // the notes view unless the user clicks Search.
         if st.expanded {
             f.size_next(PANEL_W, 0.0);
-            f.column(|f| {
-                if st.sidebar_search.open && *st.view == View::Editor {
-                    build_search_panel(f, st);
-                } else {
-                    build_notes_panel(f, st);
-                }
-            });
+            f.column_ex(
+                &LayoutOpts {
+                    bg: surfaces.panel,
+                    ..Default::default()
+                },
+                |f| {
+                    if st.sidebar_search.open && *st.view == View::Editor {
+                        build_search_panel(f, st);
+                    } else {
+                        build_notes_panel(f, st);
+                    }
+                },
+            );
         }
 
         // --- main region ---------------------------------------------------
@@ -730,14 +860,17 @@ pub fn build(f: &mut Frame, st: &mut ChromeState<'_>) {
 
 /// The notes-list view of the sidebar panel — the FileText tab.
 fn build_notes_panel(f: &mut Frame, st: &mut ChromeState<'_>) {
+    panel_title(f, "NOTES");
     f.column_ex(
         &LayoutOpts {
+            flex: 1.0,
             gap: PANEL_ROW_GAP,
             pad: PANEL_PAD,
-            cross: flux_ui::Align::Stretch,
+            cross: Align::Stretch,
             ..Default::default()
         },
         |f| {
+            f.flex(1.0);
             f.scroll("note-list", |f| {
                 f.collapsing("WORKING", |f| {
                     if st.working_notes.is_empty() {
@@ -801,102 +934,132 @@ fn build_notes_panel(f: &mut Frame, st: &mut ChromeState<'_>) {
     );
 }
 
-/// The quick-filter view of the sidebar panel — the Search tab. Renders the
-/// live query input at the top, then a flat list of every note whose title
-/// matches (case-insensitive substring). Working notes are listed first with
-/// `*` markers on dirty rows; History notes follow, deduped against Working
-/// so a note in the window's working set doesn't appear twice. No group
-/// headers — the list is intentionally flat to keep the eye on the matches.
+/// The quick-filter view of the sidebar panel — the Search tab. Renders a
+/// search field at the top, then a flat list of every note whose title matches
+/// once the query is non-empty. Working notes are listed first with `*` markers
+/// on dirty rows; History notes follow, deduped against Working so a note in
+/// the window's working set doesn't appear twice.
 ///
 /// The host owns keystrokes while this view is open (printable text and
 /// Backspace edit `query`, Escape closes); chrome just paints the result.
 fn build_search_panel(f: &mut Frame, st: &mut ChromeState<'_>) {
-    // Query input row: live text on the left, ✕ on the right to dismiss.
-    f.row(|f| {
-        let label = if st.sidebar_search.query.is_empty() {
-            "Filter…".to_string()
-        } else {
-            format!("> {}", st.sidebar_search.query)
-        };
-        f.label_sized(&label, 12.0);
-        f.flex(1.0);
-        f.spacer(0.0);
-        if f.icon_button(Icon::X) {
-            st.sidebar_search.close();
-        }
-    });
-    f.separator();
-
-    f.scroll("search-results", |f| {
-        let query = st.sidebar_search.query.clone();
-        let matches = |title: &str| matches_query(title, &query);
-
-        // Working notes first — keep the window's active context on top.
-        let visible_working: Vec<&NoteRow> = st
-            .working_notes
-            .iter()
-            .filter(|n| matches(n.display_title()))
-            .collect();
-        let working_ids: Vec<NoteId> = visible_working.iter().map(|n| n.id).collect();
-
-        // Saved notes that aren't already shown in Working.
-        let visible_history: Vec<&(NoteId, String)> = st
-            .history_notes
-            .iter()
-            .filter(|(id, title)| {
-                if working_ids.contains(id) {
-                    return false;
+    panel_title(f, "SEARCH");
+    f.column_ex(
+        &LayoutOpts {
+            flex: 1.0,
+            gap: PANEL_ROW_GAP,
+            pad: PANEL_PAD,
+            cross: Align::Stretch,
+            ..Default::default()
+        },
+        |f| {
+            // The host owns sidebar-search text input, but a real textfield
+            // gives the panel the expected search-box affordance.
+            f.row(|f| {
+                let display_query = st.sidebar_search.display_query();
+                let mut query_buf = TextBuf::new(256, &display_query);
+                f.size_next(SEARCH_FIELD_W, 0.0);
+                if f.textfield("Search", &mut query_buf) {
+                    st.sidebar_search.query = query_buf.as_str().into_owned();
+                    st.sidebar_search.clear_preedit();
                 }
-                let t = if title.is_empty() {
-                    "Untitled"
-                } else {
-                    title.as_str()
-                };
-                matches(t)
-            })
-            .collect();
+                // Flag the host that the cursor is over a text input so it
+                // shows the I-beam cursor (matching the editor's affordance).
+                if f.response().hovered {
+                    *st.cursor_over_text_input = true;
+                }
+                if f.response().focused {
+                    st.sidebar_search.focus();
+                }
+                if f.icon_button(Icon::X) {
+                    st.sidebar_search.close();
+                }
+            });
 
-        if visible_working.is_empty() && visible_history.is_empty() {
-            sidebar_child_label(
-                f,
+            f.flex(1.0);
+            f.scroll("search-results", |f| {
+                let query = st.sidebar_search.query.clone();
                 if query.trim().is_empty() {
-                    "No notes"
-                } else {
-                    "No matches"
-                },
-            );
-        }
-        for note in visible_working {
-            let label = note_label(note.display_title(), note.dirty);
-            if sidebar_note_row(
-                f,
-                st,
-                note.id,
-                &label,
-                st.working_current == Some(note.id),
-                SidebarRowSource::Working,
-            ) {
-                st.actions.push(Action::OpenNote(note.id));
-            }
-        }
-        for (id, title) in visible_history {
-            let label = if title.is_empty() {
-                "Untitled"
-            } else {
-                title.as_str()
-            };
-            if sidebar_note_row(
-                f,
-                st,
-                *id,
-                label,
-                st.history_current == Some(*id),
-                SidebarRowSource::History,
-            ) {
-                st.actions.push(Action::OpenNote(*id));
-            }
-        }
-    });
+                    return;
+                }
+
+                let matches = |title: &str| matches_query(title, &query);
+
+                // Working notes first — keep the window's active context on top.
+                let visible_working: Vec<&NoteRow> = st
+                    .working_notes
+                    .iter()
+                    .filter(|n| matches(n.display_title()))
+                    .collect();
+                let working_ids: Vec<NoteId> = visible_working.iter().map(|n| n.id).collect();
+
+                // Saved notes that aren't already shown in Working.
+                let visible_history: Vec<&(NoteId, String)> = st
+                    .history_notes
+                    .iter()
+                    .filter(|(id, title)| {
+                        if working_ids.contains(id) {
+                            return false;
+                        }
+                        let t = if title.is_empty() {
+                            "Untitled"
+                        } else {
+                            title.as_str()
+                        };
+                        matches(t)
+                    })
+                    .collect();
+
+                if visible_working.is_empty() && visible_history.is_empty() {
+                    sidebar_child_label(f, "No matches");
+                }
+                for note in visible_working {
+                    let label = note_label(note.display_title(), note.dirty);
+                    if sidebar_note_row(
+                        f,
+                        st,
+                        note.id,
+                        &label,
+                        st.working_current == Some(note.id),
+                        SidebarRowSource::Working,
+                    ) {
+                        st.actions.push(Action::OpenNote(note.id));
+                    }
+                }
+                for (id, title) in visible_history {
+                    let label = if title.is_empty() {
+                        "Untitled"
+                    } else {
+                        title.as_str()
+                    };
+                    if sidebar_note_row(
+                        f,
+                        st,
+                        *id,
+                        label,
+                        st.history_current == Some(*id),
+                        SidebarRowSource::History,
+                    ) {
+                        st.actions.push(Action::OpenNote(*id));
+                    }
+                }
+            });
+        },
+    );
+}
+
+fn panel_title(f: &mut Frame, title: &str) {
+    f.row_ex(
+        &LayoutOpts {
+            height: PANEL_TITLE_H,
+            pad: PANEL_PAD,
+            cross: Align::Center,
+            ..Default::default()
+        },
+        |f| {
+            f.label_sized(title, 12.0);
+        },
+    );
 }
 
 /// The note-switcher panel. Drawn inline at the top of the main region (a
