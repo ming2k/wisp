@@ -196,8 +196,7 @@ impl Editor {
     /// undo step. Otherwise the current state is pushed onto `past` and
     /// `future` is cleared (a new branch cuts off redo).
     fn begin_op(&mut self, tag: OpTag) {
-        let coalesce = matches!(tag, OpTag::Insert | OpTag::Delete)
-            && self.last_op == Some(tag);
+        let coalesce = matches!(tag, OpTag::Insert | OpTag::Delete) && self.last_op == Some(tag);
         if !coalesce {
             self.future.clear();
             self.push_past_now();

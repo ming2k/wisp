@@ -1,138 +1,105 @@
 //! wisp — a WYSIWYG note-taking app on the flux graphics stack.
 //!
-//! Usage:
-//!   wisp                          open the app window (M2)
-//!   wisp --png [PATH]             headless: render a sample note to a PNG (M1/M3)
-//!   wisp --png-media [P]          headless: render a note with an embedded image (M6)
-//!   wisp --png-chrome [P]         headless: render the chrome alone
-//!   wisp --export md|html|pdf [P] export the current note (or SAMPLE) (M7)
-//!
-//! The windowed and headless paths share one page painter (`page`), so what
-//! the PNG shows is what the window shows.
+//! CLI entry point. Argument parsing lives in [`cli`]; this file dispatches
+//! to the windowed app ([`window::run`]) or one of the headless render
+//! paths. Usage details: `wisp --help`.
 
 mod chrome;
+mod cli;
 mod export;
 mod headless;
 mod page;
 mod syntax;
+mod toasts;
 mod window;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use wisp_core::{Editor, Note, Store};
 use wisp_render::flux;
 
 fn main() {
-    let mut args = std::env::args().skip(1);
-    match args.next().as_deref() {
-        Some("--png") => {
-            let out = args
-                .next()
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("scratch/wisp-note.png"));
-            let editor = Editor::new(Note::from_markdown(page::SAMPLE));
-            if let Err(e) = headless::render_to_png(&editor, &[], &out) {
-                eprintln!("wisp render failed: {e}");
+    // One-time logger install. `RUST_LOG=wisp=info` (or =debug, =warn)
+    // controls verbosity; default is warn+error to stderr.
+    let _ =
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("wisp=warn"))
+            .format_timestamp(None)
+            .try_init();
+
+    match cli::parse() {
+        cli::Command::Run => {
+            if let Err(e) = window::run() {
+                log::error!("windowed run failed: {e}");
                 std::process::exit(1);
             }
-            println!(
-                "wisp: rendered note {:?} -> {}",
+        }
+        cli::Command::PngSample(out) => {
+            let editor = Editor::new(Note::from_markdown(page::SAMPLE));
+            if let Err(e) = headless::render_to_png(&editor, &[], &out) {
+                log::error!("render failed: {e}");
+                std::process::exit(1);
+            }
+            log::info!(
+                "rendered note {:?} -> {}",
                 editor.note().title(),
                 out.display()
             );
         }
-        Some("--png-media") => {
-            let out = args
-                .next()
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("scratch/wisp-media.png"));
+        cli::Command::PngMedia(out) => {
             if let Err(e) = render_media_demo(&out) {
-                eprintln!("wisp media demo failed: {e}");
+                log::error!("media demo failed: {e}");
                 std::process::exit(1);
             }
-            println!(
-                "wisp: rendered note with embedded image -> {}",
-                out.display()
-            );
+            log::info!("rendered note with embedded image -> {}", out.display());
         }
-        Some("--export") => {
-            let fmt_name = match args.next() {
-                Some(s) => s,
-                None => {
-                    eprintln!("wisp: --export needs a format (md|html|pdf)");
-                    std::process::exit(2);
-                }
-            };
-            let fmt = match export::Format::parse(&fmt_name) {
-                Some(f) => f,
-                None => {
-                    eprintln!("wisp: unknown export format '{fmt_name}' (use md|html|pdf)");
-                    std::process::exit(2);
-                }
-            };
-            let out = args
-                .next()
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(format!("wisp-note.{}", fmt.extension())));
-            // Export the most recent note from the user's store; fall back to
-            // the bundled SAMPLE when there's no store or no notes yet.
-            let note = Store::open_default()
-                .ok()
-                .and_then(|s| {
-                    s.list()
-                        .ok()
-                        .and_then(|m| m.into_iter().next())
-                        .and_then(|meta| s.load(meta.id).ok())
-                });
-            if let Some(n) = note.as_ref() {
-                println!("wisp: exporting note {:?} as {}", n.title(), fmt.extension());
-            } else {
-                println!("wisp: no store; exporting bundled sample as {}", fmt.extension());
-            }
-            match export::render_to_file(note.as_ref(), fmt, &out) {
-                Ok(n) => println!("wisp: wrote {} bytes -> {}", n, out.display()),
-                Err(e) => {
-                    eprintln!("wisp: {e}");
-                    std::process::exit(1);
-                }
-            }
-        }
-        Some("--png-chrome") => {
-            let out = args
-                .next()
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("scratch/wisp-chrome.png"));
+        cli::Command::PngChrome(out) => {
             if let Err(e) = headless::render_chrome_to_png(&out) {
-                eprintln!("wisp chrome render failed: {e}");
+                log::error!("chrome render failed: {e}");
                 std::process::exit(1);
             }
-            println!("wisp: rendered chrome -> {}", out.display());
+            log::info!("rendered chrome -> {}", out.display());
         }
-        Some("--png-sel") => {
-            // Diagnostic render: paint the SAMPLE with a fixed selection so
-            // the highlight is visible without running the window.
-            let out = args
-                .next()
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("scratch/wisp-sel.png"));
+        cli::Command::PngSelection(out) => {
             let body = page::SAMPLE;
             // Select the word "Markdown" (the most prominent token in the
             // intro paragraph) by computing its byte range.
             let sel = body.find("Markdown").map(|i| (i, i + "Markdown".len()));
             if let Err(e) = render_sel_png(body, sel, &out) {
-                eprintln!("wisp sel render failed: {e}");
+                log::error!("selection render failed: {e}");
                 std::process::exit(1);
             }
-            println!("wisp: rendered selection -> {}", out.display());
+            log::info!("rendered selection -> {}", out.display());
         }
-        Some(other) => {
-            eprintln!("wisp: unknown argument {other:?}\nusage: wisp [--png [PATH]]");
-            std::process::exit(2);
-        }
-        None => {
-            if let Err(e) = window::run() {
-                eprintln!("wisp: {e}");
-                std::process::exit(1);
+        cli::Command::Export { fmt, out } => {
+            let format = match export::Format::parse(&fmt) {
+                Some(f) => f,
+                None => {
+                    log::error!("unknown export format '{fmt}' (use md|html|pdf)");
+                    std::process::exit(2);
+                }
+            };
+            // Export the most recent note from the user's store; fall back to
+            // the bundled SAMPLE when there's no store or no notes yet.
+            let note = Store::open_default().ok().and_then(|s| {
+                s.list(&wisp_core::Aliases::new())
+                    .ok()
+                    .and_then(|m| m.into_iter().next())
+                    .and_then(|meta| s.load(meta.id).ok())
+            });
+            if let Some(n) = note.as_ref() {
+                log::info!("exporting note {:?} as {}", n.title(), format.extension());
+            } else {
+                log::info!(
+                    "no store; exporting bundled sample as {}",
+                    format.extension()
+                );
+            }
+            match export::render_to_file(note.as_ref(), format, &out) {
+                Ok(n) => log::info!("wrote {} bytes -> {}", n, out.display()),
+                Err(e) => {
+                    log::error!("export failed: {e}");
+                    std::process::exit(1);
+                }
             }
         }
     }
@@ -204,6 +171,7 @@ fn render_sel_png(
         None,
         selection,
         None,
+        &[],
         &images,
         1000.0,
         0.0,

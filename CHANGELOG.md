@@ -7,6 +7,94 @@ pre-1.0, minor versions may include breaking changes.
 
 ### Added
 
+- **Status bar**: a thin strip at the bottom of the editor shows the save
+  state ("Saved" / "• Modified" / "In memory (no store)"), live word and
+  character counts, and a static hint of the most useful keyboard
+  shortcuts. The editor viewport shrinks to fit so the last line is
+  never hidden behind it.
+- **Wikilinks between notes.** Type `[[Note Title]]` in any note and it
+  renders as an accent-coloured link. `Ctrl`-click (or `Cmd`-click on
+  macOS) jumps to the target note, resolved case-insensitively by alias
+  first, then derived title, then title prefix. A dangling link warns via
+  toast so you know to create the target. Plain click still places the
+  caret so the link text stays editable.
+- **In-note find and replace**: `Ctrl+F` opens a find bar at the top of
+  the editor. Matches highlight live as you type (case-insensitive,
+  substring), the current match is emphasised, and `Enter` / `Shift+Enter`
+  cycle forward/backward. `Ctrl+H` reveals the replace row; `Ctrl+Enter`
+  replaces the current match, `Replace all` replaces every match.
+  `Ctrl+G` / `Ctrl+Shift+G` jump to the next/previous match even when the
+  bar is closed. Selecting text before `Ctrl+F` seeds the query.
+- **Crash recovery via autosaved drafts.** While a note has unsaved edits,
+  wisp writes a shadow copy to `drafts/<id>.md` every ~2.5 s. If wisp or
+  the system exits before you save, the next launch silently loads the
+  draft body, marks the note dirty, and shows a recovery banner — Ctrl+S
+  to keep, Ctrl+Z to discard. An explicit save deletes its draft.
+- **Window title reflects the current note**: `<title> — wisp`, prefixed
+  with `•` while there are unsaved edits. Updates live as you type, save,
+  rename, or switch notes.
+- **Visible error surfaces**: save failures, clipboard errors, dropped-file
+  rejections, and similar now appear as transient toasts in the bottom-
+  right corner instead of going to stderr where users never see them.
+  Three severities (info · warn · ✕ error) auto-expire; capacity-bounded so
+  a chatty failure can't fill the screen.
+- **Proper CLI**: `wisp --help` / `-h` prints full usage to stdout (exit 0);
+  unknown arguments print a usage error + help to stderr (exit 2). All
+  subcommands (`--png`, `--png-media`, `--png-chrome`, `--png-sel`,
+  `--export`) are documented in one place.
+- **Structured logging**: `wisp-core` logs through the `log` facade;
+  `wisp-app` installs `env_logger`, so `RUST_LOG=wisp=info` surfaces
+  diagnostic output (default: warn + error to stderr).
+- Right-click a note row in the sidebar (Working or History) for a context
+  menu with **Alias…** (set a custom display title that overrides the
+  derived first-line title) and **Delete** (permanently removes the note).
+  Aliases are persisted in a sidecar `aliases` file at the store root and
+  show up in the sidebar, the `Ctrl+P` palette (which also matches against
+  them), and search. Type to edit, `Enter` to save, `Esc` to cancel.
+
+### Changed
+
+- **IME composition is no longer interrupted by editing keys.** Previously,
+  arrow keys, Backspace, and other movement keys during an active IME
+  pre-edit moved the editor's body caret, leaving the pre-edit text
+  rendered at the wrong position and the editor/IME state out of sync.
+  Now, while composing, all non-shortcut key events are swallowed (the
+  IME handles them through its own platform path), so the caret navigates
+  *within* the pre-edit text rather than in the document body. Ctrl/Cmd
+  shortcuts still work; Escape cancels the composition.
+- **Pre-edit caret rendering fixed.** The regular caret bar was drawn
+  unconditionally — even during IME composition — producing a static blue
+  bar at the pre-edit start that looked "stuck." Now it's suppressed while
+  composing, and the IME's own caret indicator (the highlighted range
+  within the pre-edit) is the only visible caret, so it visibly moves as
+  the IME updates its composition cursor.
+
+- **Bounded image cache.** `wisp_render::ImageCache` now caps at 64
+  uploaded textures and evicts the oldest entry on overflow (the dropped
+  `flux::Image` releases its GPU memory). Keeps image-heavy notes from
+  growing memory unbounded across a long session.
+- **Block parse cache.** The image-reference scan in the redraw loop now
+  memoizes `wisp_core::parse(body)` across frames, so redraws that don't
+  change the body (mouse moves, hover, toast expiry) skip re-parsing the
+  whole document.
+- `NoteId::to_string` (inherent) renamed to `NoteId::encode_base32` to fix
+  the long-standing `clippy::inherent_to_string_shadow_display` lint; the
+  `Display` impl is now the canonical `to_string()` and no longer recurses
+  through `ToString`. `cargo clippy --workspace` now passes cleanly.
+
+- `wisp_core::Store::list` and `Store::search` now take an `&Aliases`
+  argument so listings and searches can populate `NoteMeta.alias`. Callers
+  that don't care about aliases pass `&Aliases::new()`.
+
+### Infrastructure
+
+- **Continuous integration** (GitHub Actions): a fast `core` track runs
+  `cargo fmt --check`, `cargo clippy -p wisp-core`, `cargo test -p
+  wisp-core`, and `cargo doc` on every push and pull request — no flux or
+  Vulkan needed, so feedback is sub-minute. A `full` track builds the
+  whole workspace against a sibling flux checkout using Clang 19 and
+  lavapipe (software Vulkan), runs the full test suite, and renders
+  headless smoke-test PNGs.
 - Text selection in the editor: drag with the mouse to select a range,
   double-click to select a word, triple-click to select a line, and
   `Ctrl+Left`/`Ctrl+Right` to jump the caret one word at a time. The selected

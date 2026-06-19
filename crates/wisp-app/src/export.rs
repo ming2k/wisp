@@ -52,8 +52,9 @@ impl Format {
 pub fn render_to_file(note: Option<&Note>, format: Format, out: &Path) -> Result<u64, String> {
     let body = note.map(|n| n.body.as_str()).unwrap_or(page::SAMPLE);
     match format {
-        Format::Markdown => write_bytes(out, body.as_bytes())
-            .map_err(|e| format!("markdown export failed: {e}")),
+        Format::Markdown => {
+            write_bytes(out, body.as_bytes()).map_err(|e| format!("markdown export failed: {e}"))
+        }
         Format::Html => {
             let html = wisp_core::to_html(body);
             write_bytes(out, html.as_bytes()).map_err(|e| format!("html export failed: {e}"))
@@ -93,6 +94,7 @@ fn render_note_png(note: Option<&Note>) -> Result<Vec<u8>, Box<dyn std::error::E
         None, // no caret in export
         None, // no selection
         None, // no preedit
+        &[],  // no find highlights
         &images,
         PDF_W as f32,
         0.0,
@@ -113,7 +115,12 @@ fn render_note_png(note: Option<&Note>) -> Result<Vec<u8>, Box<dyn std::error::E
 const PDF_W: u32 = 1600;
 const PDF_H: u32 = 2200;
 
-fn write_pdf(out: &Path, png_bytes: &[u8], w: u32, h: u32) -> Result<u64, Box<dyn std::error::Error>> {
+fn write_pdf(
+    out: &Path,
+    png_bytes: &[u8],
+    w: u32,
+    h: u32,
+) -> Result<u64, Box<dyn std::error::Error>> {
     // Decode the PNG via printpdf's bundled `image` crate (it is a different
     // version from the `image` wisp uses elsewhere, so we round-trip through
     // the encoded PNG to avoid a type mismatch between the two).
@@ -161,12 +168,7 @@ fn write_pdf(out: &Path, png_bytes: &[u8], w: u32, h: u32) -> Result<u64, Box<dy
 }
 
 /// PNG-encode RGBA pixels using the `png` crate.
-fn encode_png(
-    rgba: &[u8],
-    w: u32,
-    h: u32,
-    out: &mut Vec<u8>,
-) -> Result<(), png::EncodingError> {
+fn encode_png(rgba: &[u8], w: u32, h: u32, out: &mut Vec<u8>) -> Result<(), png::EncodingError> {
     let mut encoder = png::Encoder::new(out, w, h);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);

@@ -35,7 +35,12 @@ impl NoteId {
     }
 
     /// The 26-character Crockford-base32 form (the on-disk / display name).
-    pub fn to_string(&self) -> String {
+    ///
+    /// This is the same string [`Self::Display`] produces, so callers should
+    /// use `id.to_string()` (via the `Display` impl) or `format!("{id}")`.
+    /// The encoder is kept as a named method so non-Display call sites read
+    /// explicitly.
+    pub fn encode_base32(&self) -> String {
         let mut out = [0u8; 26];
         let mut v = self.0;
         for slot in out.iter_mut().rev() {
@@ -68,7 +73,7 @@ impl Default for NoteId {
 
 impl std::fmt::Display for NoteId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.to_string())
+        f.write_str(&self.encode_base32())
     }
 }
 

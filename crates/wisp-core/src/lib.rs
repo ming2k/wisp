@@ -5,10 +5,11 @@
 //!
 //! Modules: [`id`] (note identity), [`note`] (the note), [`doc`] (Markdown
 //! parsing into blocks and inline spans), [`edit`] (the caret/editor model),
-//! [`settings`] (persisted preferences), and [`store`] (the auto-managed note
-//! + media store). See `docs/explanation/architecture.md` and
-//! `docs/dev/roadmap.md`.
+//! [`settings`] (persisted preferences), [`aliases`] (user-set note titles),
+//! and [`store`] (the auto-managed note + media store). See
+//! `docs/explanation/architecture.md` and `docs/dev/roadmap.md`.
 
+pub mod aliases;
 pub mod doc;
 pub mod edit;
 pub mod export;
@@ -17,7 +18,8 @@ pub mod note;
 pub mod settings;
 pub mod store;
 
-pub use doc::{inline_spans, parse, Block, Span};
+pub use aliases::Aliases;
+pub use doc::{inline_spans, parse, wikilink_at, Block, Span};
 pub use edit::Editor;
 pub use export::to_html;
 pub use id::NoteId;

@@ -99,14 +99,41 @@ return `std::io::Result`.
 | `Store::save` | `fn(&self, &mut Note) -> io::Result<()>` | Atomic write; saving an empty note removes it |
 | `Store::load` | `fn(&self, NoteId) -> io::Result<Note>` | Reads a note by id |
 | `Store::delete` | `fn(&self, NoteId) -> io::Result<()>` | Idempotent |
-| `Store::list` | `fn(&self) -> io::Result<Vec<NoteMeta>>` | Most-recently-modified first |
-| `Store::search` | `fn(&self, &str) -> io::Result<Vec<NoteMeta>>` | Case-insensitive title + body; empty query lists all |
+| `Store::list` | `fn(&self, &Aliases) -> io::Result<Vec<NoteMeta>>` | Most-recently-modified first; `NoteMeta.alias` populated from the map |
+| `Store::search` | `fn(&self, &str, &Aliases) -> io::Result<Vec<NoteMeta>>` | Case-insensitive alias + title + body; empty query lists all |
+| `Store::load_aliases` | `fn(&self) -> Aliases` | Loads the alias map (empty if absent) |
+| `Store::save_aliases` | `fn(&self, &Aliases) -> io::Result<()>` | Atomic write |
+| `Store::set_alias` | `fn(&self, NoteId, &str, &mut Aliases) -> io::Result<()>` | Set/replace; empty `alias` clears the entry; persists |
+| `Store::clear_alias` | `fn(&self, NoteId, &mut Aliases) -> io::Result<()>` | Remove the alias if any; persists |
+| `Store::aliases_path` | `fn(&self) -> PathBuf` | `<root>/aliases` |
 | `Store::add_media` | `fn(&self, &[u8], &str) -> io::Result<String>` | Stores a blob, returns `media/<hash>.<ext>` |
 | `Store::media_path` | `fn(&self, &str) -> PathBuf` | Resolves a media reference to an absolute path |
 | `Store::read_media` | `fn(&self, &str) -> io::Result<Vec<u8>>` | Reads a media blob |
 
-`NoteMeta` fields: `id: NoteId`, `title: String`, `created_ms: u64`,
-`modified_ms: u64`.
+`NoteMeta` fields: `id: NoteId`, `title: String` (derived from the body),
+`alias: Option<String>` (user-set, takes precedence over `title`),
+`created_ms: u64`, `modified_ms: u64`. Use `NoteMeta::display_title` to get
+the UI-facing title (`alias` if set, otherwise `title`).
+
+### `Aliases`
+
+User-set note titles, persisted in a `<root>/aliases` sidecar file (one
+`<id>=<alias>` per line). See [ADR-0005](../adr/0005-aliases-sidecar.md).
+The map is forgiving: missing files and malformed lines are skipped on load,
+and empty/whitespace aliases clear the entry on insert.
+
+| Item | Signature | Notes |
+|------|-----------|-------|
+| `Aliases::new` | `fn() -> Aliases` | Empty map |
+| `Aliases::load` | `fn(impl AsRef<Path>) -> Aliases` | Empty if missing/unreadable; malformed lines skipped |
+| `Aliases::save` | `fn(&self, impl AsRef<Path>) -> io::Result<()>` | Atomic write; embedded newlines stripped |
+| `Aliases::get` | `fn(&self, NoteId) -> Option<&str>` | The alias for `id`, if any |
+| `Aliases::set` | `fn(&mut self, NoteId, &str)` | Set/replace; empty `alias` clears |
+| `Aliases::clear` | `fn(&mut self, NoteId)` | Remove the alias for `id` |
+| `Aliases::len` / `is_empty` | `fn(&self) -> usize` / `fn(&self) -> bool` | Size of the map |
+| `Aliases::iter` | `fn(&self) -> impl Iterator<Item = (NoteId, &str)>` | Borrow the entries |
+
+Implements `Clone`, `Default`, and `PartialEq`.
 
 The store also persists user preferences via [`Settings`](#settings):
 `Store::settings_path`, `Store::load_settings` (defaults if absent), and

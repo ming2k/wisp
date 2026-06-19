@@ -45,6 +45,7 @@ pub fn render_to_png(
         Some(editor.caret()),
         None,
         None,
+        &[],
         &images,
         WIDTH as f32,
         0.0,
@@ -90,6 +91,7 @@ pub fn render_chrome_to_png(out: &Path) -> Result<(), Box<dyn std::error::Error>
     let working_notes = vec![chrome::NoteRow {
         id: current,
         title: "Current note".to_string(),
+        alias: None,
         dirty: true,
     }];
     let mut settings = Settings::default();
@@ -102,6 +104,10 @@ pub fn render_chrome_to_png(out: &Path) -> Result<(), Box<dyn std::error::Error>
     // Two frames: the first establishes prev_rects, the second settles
     // hover/active animation so the steady state is what we capture.
     let mut palette = chrome::PaletteState::new();
+    let mut context_menu = chrome::ContextMenuState::new();
+    let mut find = chrome::FindState::new();
+    let mut toasts = crate::toasts::Toasts::new();
+    toasts.info("Sample toast");
     for _ in 0..2 {
         ui.frame(&input, |f| {
             let mut st = chrome::ChromeState {
@@ -113,7 +119,14 @@ pub fn render_chrome_to_png(out: &Path) -> Result<(), Box<dyn std::error::Error>
                 working_current: Some(current),
                 history_current: None,
                 data_dir: "/tmp/wisp",
+                display_size: (W as f32, H as f32),
+                save_state: chrome::SaveState::Saved,
+                word_count: 42,
+                char_count: 318,
                 palette: &mut palette,
+                context_menu: &mut context_menu,
+                find: &mut find,
+                toasts: &mut toasts,
                 actions: &mut actions,
             };
             chrome::build(f, &mut st);

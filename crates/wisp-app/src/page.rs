@@ -13,7 +13,7 @@ use wisp_render::{flux, style, ImageCache, Rgba, Style, TextEngine, Theme};
 
 /// An IME pre-edit string and the byte range of the caret within it
 /// (`None` = hidden caret). Rendered at the caret position with an underline.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct Preedit<'a> {
     pub text: &'a str,
     pub caret: Option<(usize, usize)>,
@@ -69,11 +69,24 @@ pub struct PageMetrics {
     pub caret_h: f32,
 }
 
+/// A coloured byte-range to paint behind the text on a line — used for find
+/// matches (current vs. others). The page painter treats these as decoration
+/// layered *under* the selection: a highlight at the same range as the
+/// selection still shows the selection on top.
+#[derive(Debug, Clone, Copy)]
+pub struct Highlight {
+    pub lo: usize,
+    pub hi: usize,
+    pub color: u32,
+}
+
 /// Paint a note body, scrolled up by `scroll_y` pixels. If `caret` is
 /// `Some(byte_offset)`, an insertion bar is drawn there. If `selection` is
 /// `Some((lo, hi))`, the byte range `[lo, hi)` is highlighted. If `preedit`
-/// is `Some`, its text is drawn at the caret with an underline. Returns page
-/// geometry (in absolute coordinates) for scroll clamping and caret-tracking.
+/// is `Some`, its text is drawn at the caret with an underline. `highlights`
+/// are additional byte ranges drawn behind the text in their own colour —
+/// find matches, currently. Returns page geometry (in absolute coordinates)
+/// for scroll clamping and caret-tracking.
 #[allow(clippy::too_many_arguments)]
 pub fn paint_note(
     canvas: &flux::Canvas,
@@ -83,6 +96,7 @@ pub fn paint_note(
     caret: Option<usize>,
     selection: Option<(usize, usize)>,
     preedit: Option<Preedit<'_>>,
+    highlights: &[Highlight],
     images: &ImageCache,
     page_w: f32,
     scroll_y: f32,
@@ -224,6 +238,38 @@ pub fn paint_note(
             }
         }
 
+        // Find highlights: painted *before* the selection so the selection
+        // (and current-match emphasis) sits on top. Same per-line mapping
+        // as the selection.
+        if !highlights.is_empty() {
+            let line_end = start + raw.len();
+            let (hl_draw, hl_x, hl_marker_len) = if reveal_markers {
+                (raw, MARGIN, 0)
+            } else {
+                (sl.display, x, sl.marker_len)
+            };
+            for hl in highlights
+                .iter()
+                .filter(|h| h.lo < line_end && h.hi > start)
+            {
+                paint_line_selection(
+                    canvas,
+                    engine,
+                    raw,
+                    start,
+                    hl_x,
+                    y,
+                    lh,
+                    hl_marker_len,
+                    hl_draw,
+                    &sl.style,
+                    hl.color,
+                    hl.lo.max(start),
+                    hl.hi.min(line_end),
+                );
+            }
+        }
+
         // Selection highlight for the part of [sel_lo, sel_hi) on this line.
         // Drawn before the text so glyphs sit on top of the fill.
         if let Some((sel_lo, sel_hi)) = selection {
@@ -321,14 +367,21 @@ pub fn paint_note(
         }
     }
 
+    // Regular caret bar — suppressed while the IME is composing so the
+    // IME's own caret indicator inside the preedit (drawn below) is the
+    // only caret visible. Without this, a static blue bar sits at the
+    // preedit start and looks "stuck" when the IME caret moves within
+    // the composition.
     if let Some((cx, cy, ch)) = caret_box {
-        let caret = Rgba::hex(0x3B82F6);
-        canvas.fill_rect(cx, cy - 1.0, 2.0, ch + 2.0, caret.to_flux());
+        let preedit_active = preedit.map_or(false, |p| !p.text.is_empty());
+        if !preedit_active {
+            let caret = Rgba::hex(0x3B82F6);
+            canvas.fill_rect(cx, cy - 1.0, 2.0, ch + 2.0, caret.to_flux());
+        }
     }
 
-    // IME pre-edit text drawn at the caret with an underline. The caret bar
-    // itself is suppressed while preedit is active so the IME's own caret
-    // indicator inside the preedit takes precedence.
+    // IME pre-edit text drawn at the caret with an underline and the IME's
+    // own caret indicator at the composition cursor position.
     if let (Some(preedit), Some((cx, cy, ch))) = (preedit, caret_box) {
         if !preedit.text.is_empty() {
             let st = style(body_px.max(8.0), theme.text);
@@ -336,12 +389,21 @@ pub fn paint_note(
             // Underline one pixel thick, just under the baseline.
             let underline_y = cy + ch - 2.0;
             canvas.fill_rect(cx, underline_y, m.width, 1.0, theme.text.to_flux());
-            // A short bar at the IME caret position within the preedit, if any.
+            // A short bar at the IME caret position within the preedit, if
+            // the IME reported one. This is what moves when the user presses
+            // arrow keys inside the composition (the IME updates the caret
+            // range and sends a new Preedit event).
             if let Some((lo, hi)) = preedit.caret {
                 let x_lo = engine.shaper().x_for_byte(preedit.text, lo, &st);
                 let x_hi = engine.shaper().x_for_byte(preedit.text, hi, &st);
                 let w = (x_hi - x_lo).max(2.0);
-                canvas.fill_rect(cx + x_lo, underline_y - 1.0, w, 2.0, theme.accent.to_flux());
+                canvas.fill_rect(
+                    cx + x_lo,
+                    cy - 1.0,
+                    w,
+                    ch + 2.0,
+                    Rgba::hex(0x3B82F6).to_flux(),
+                );
             }
             engine.draw(canvas, cx, cy, preedit.text, &st);
         }
@@ -376,7 +438,9 @@ fn paint_line_selection(
     // Map source bytes to display bytes: drop the `start` offset and any
     // stripped marker prefix, then clamp to the displayed run.
     let to_disp = |b: usize| -> usize {
-        b.saturating_sub(start).saturating_sub(marker_len).min(display.len())
+        b.saturating_sub(start)
+            .saturating_sub(marker_len)
+            .min(display.len())
     };
     let disp_lo = to_disp(lo);
     let disp_hi = to_disp(hi).max(disp_lo);
@@ -388,7 +452,10 @@ fn paint_line_selection(
         canvas.fill_rect(x + pen_x, y, 2.0, lh, color);
         return;
     }
-    for r in engine.shaper().selection_rects(display, disp_lo, disp_hi, st) {
+    for r in engine
+        .shaper()
+        .selection_rects(display, disp_lo, disp_hi, st)
+    {
         if r.x1 > r.x0 {
             canvas.fill_rect(x + r.x0, y, r.x1 - r.x0, lh, color);
         }
@@ -576,7 +643,10 @@ fn classify<'a>(raw: &'a str, in_code: bool, theme: Theme, body_px: f32) -> Styl
     {
         let indent = BULLET_INDENT + indent_levels * NEST_INDENT;
         // Task list marker: `[ ]` or `[x]`/`[X]` followed by a space.
-        if let Some(after) = rest.strip_prefix("[ ] ").or_else(|| rest.strip_prefix("[ ]\t")) {
+        if let Some(after) = rest
+            .strip_prefix("[ ] ")
+            .or_else(|| rest.strip_prefix("[ ]\t"))
+        {
             let display = after.trim_start();
             return Styled {
                 display,
@@ -656,6 +726,12 @@ fn draw_inline(
         if span.code {
             st.color = theme.muted.to_flux();
         }
+        // Wikilinks render in the accent colour so they read as clickable.
+        // (flux-text's `Style` doesn't expose underline yet — once it does,
+        // we'll add one here for clearer link affordance.)
+        if span.link.is_some() {
+            st.color = theme.accent.to_flux();
+        }
         engine.draw(canvas, x, y, &span.text, &st);
         x += engine.measure(&span.text, &st).width;
     }
@@ -719,8 +795,8 @@ fn paint_table(
         let raw_style = style(body_px, theme.text);
         for (offset, row) in block.rows.iter().enumerate() {
             let line_idx = block.first_line + offset * 1; // rows are contiguous
-            // Re-emit each row as `| a | b |` so the caret maps cleanly to the
-            // raw source bytes.
+                                                          // Re-emit each row as `| a | b |` so the caret maps cleanly to the
+                                                          // raw source bytes.
             let line = reconstruct_table_line(row);
             let lh = line_height(engine, &raw_style);
             if let Some((cl, _cc)) = caret_lc {
@@ -765,13 +841,7 @@ fn paint_table(
                 break;
             }
             let w = block.widths[col_i];
-            engine.draw(
-                canvas,
-                x + TABLE_CELL_PAD,
-                y,
-                cell,
-                &st,
-            );
+            engine.draw(canvas, x + TABLE_CELL_PAD, y, cell, &st);
             // Vertical separator between cells.
             if col_i + 1 < row.len() {
                 canvas.fill_rect(
@@ -871,12 +941,7 @@ fn parse_table_row(line: &str) -> Option<Vec<String>> {
     if !inner.contains('|') && inner.trim().is_empty() {
         return None;
     }
-    Some(
-        inner
-            .split('|')
-            .map(|c| c.trim().to_string())
-            .collect(),
-    )
+    Some(inner.split('|').map(|c| c.trim().to_string()).collect())
 }
 
 /// A table separator row: `| --- | :--: | ---: |` etc. Each cell is `-`* with

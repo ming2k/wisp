@@ -8,15 +8,43 @@
 //! [`crate::page`]). The split is by fixed widths so the app knows the editor's
 //! origin without querying flux-ui's layout: [`sidebar_width`].
 
-use flux_ui::{Frame, Icon, Theme};
+use flux_ui::{Frame, Icon, LayoutOpts, OverlayOpts, Rect, Theme};
 
 use wisp_core::settings::{MAX_FONT_SIZE, MIN_FONT_SIZE};
 use wisp_core::{NoteId, Settings};
+
+use crate::page::Highlight;
+use crate::toasts::{Level, Toasts};
 
 /// Width of the always-visible activity strip, logical pixels.
 pub const STRIP_W: f32 = 48.0;
 /// Width of the note-list panel shown when the sidebar is expanded.
 pub const PANEL_W: f32 = 210.0;
+/// Height of the bottom status bar in the editor view. The editor's
+/// viewport is shortened by this so the bar never overlaps the page.
+pub const STATUS_BAR_H: f32 = 22.0;
+
+/// How the editor's state reads in the status bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SaveState {
+    /// Note matches the saved body (or it's a brand-new empty note).
+    #[default]
+    Saved,
+    /// Note has unsaved edits.
+    Modified,
+    /// No store on this run — edits live in memory only and won't persist.
+    InMemory,
+}
+
+impl SaveState {
+    fn label(self) -> &'static str {
+        match self {
+            SaveState::Saved => "Saved",
+            SaveState::Modified => "• Modified",
+            SaveState::InMemory => "In memory (no store)",
+        }
+    }
+}
 
 /// Which screen the main region shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,17 +67,39 @@ pub fn chrome_theme(dark: bool) -> Theme {
 }
 
 /// A request from the chrome to be applied by the app after the frame (kept
-/// out of the build closure so it doesn't need the store/editor).
+/// out of the build closure so it doesn't need the store/editor). The chrome
+/// owns the overlay's open/close lifecycle (via [`Frame::overlay_open`] /
+/// [`Frame::overlay_close`]); these actions are the semantic consequences.
 pub enum Action {
     OpenNote(NoteId),
     ToggleSidebar,
+    /// Commit the in-progress alias text for `id`. An empty string clears it.
+    CommitAlias(NoteId, String),
+    /// Permanently delete `id` from the store.
+    DeleteNote(NoteId),
+    /// Find bar: advance to the next match.
+    FindNext,
+    /// Find bar: advance to the previous match.
+    FindPrevious,
+    /// Find bar: replace the focused match with the current `replace` text.
+    ReplaceOne,
+    /// Find bar: replace every match with the current `replace` text.
+    ReplaceAll,
 }
 
-/// One note row rendered by the sidebar.
+/// One note row rendered by the sidebar. `alias` overrides `title` when shown.
 pub struct NoteRow {
     pub id: NoteId,
     pub title: String,
+    pub alias: Option<String>,
     pub dirty: bool,
+}
+
+impl NoteRow {
+    /// The text the sidebar should render: alias if set, otherwise title.
+    pub fn display_title(&self) -> &str {
+        self.alias.as_deref().unwrap_or(&self.title)
+    }
 }
 
 /// Note-search palette state. Lives on `ChromeState` so the build closure can
@@ -80,6 +130,307 @@ impl Default for PaletteState {
     }
 }
 
+/// Right-click context menu for a sidebar note row.
+///
+/// State machine:
+/// - **closed**: `target` is `None`, no menu shown.
+/// - **menu**:   `target` is `Some(_)` and `editing` is false; the overlay
+///   shows Alias / Delete.
+/// - **editing**: `editing` is true; the overlay shows an inline text field
+///   bound to `buf`, pre-filled with the existing alias (or the derived
+///   title as a starting point).
+///
+/// The host ([`crate::window::App`]) owns keyboard input while `editing`:
+/// printable characters extend `buf`, `Backspace` pops, `Enter` commits
+/// (pushing [`Action::CommitAlias`] then closing), `Escape` cancels back to
+/// the menu.
+pub struct ContextMenuState {
+    /// The note the menu targets. `None` ⇒ menu closed.
+    pub target: Option<NoteId>,
+    /// Anchor rect (last-frame geometry of the right-clicked row), in UI
+    /// logical pixels. Used to position the overlay.
+    pub anchor: Rect,
+    /// When `true`, the menu shows the alias text editor instead of the
+    /// action list.
+    pub editing: bool,
+    /// The in-progress alias text. Owned by the host because keystrokes are
+    /// dispatched there (matching how the palette handles its query).
+    pub buf: String,
+}
+
+impl ContextMenuState {
+    pub fn new() -> Self {
+        ContextMenuState {
+            target: None,
+            anchor: Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 0.0,
+                h: 0.0,
+            },
+            editing: false,
+            buf: String::new(),
+        }
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.target.is_some()
+    }
+
+    /// Open the menu for `id`, anchored at `rect`, in action-list mode.
+    pub fn open(&mut self, id: NoteId, rect: Rect) {
+        self.target = Some(id);
+        self.anchor = rect;
+        self.editing = false;
+        self.buf.clear();
+    }
+
+    /// Tear down everything (after Delete, click-outside, or Escape-while-
+    /// not-editing).
+    pub fn close(&mut self) {
+        self.target = None;
+        self.editing = false;
+        self.buf.clear();
+    }
+
+    /// Switch to alias-editing mode, pre-filling the buffer with `initial`
+    /// (typically the existing alias or the derived title).
+    pub fn begin_editing(&mut self, initial: &str) {
+        self.editing = true;
+        self.buf.clear();
+        self.buf.push_str(initial);
+    }
+
+    /// Leave editing mode back to the action list, discarding the buffer.
+    pub fn cancel_editing(&mut self) {
+        self.editing = false;
+        self.buf.clear();
+    }
+}
+
+impl Default for ContextMenuState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// In-note find/replace state. Owned by the host (which routes keyboard
+/// input and computes matches against the editor body) and rendered by
+/// chrome as an inline panel at the top of the main region.
+///
+/// `matches` holds byte ranges against the *current* editor body — the host
+/// recomputes them whenever the query or the body changes. `current` is the
+/// 0-based index into `matches` of the focused match (the one Enter jumps
+/// to); clamped to `matches.len() - 1`.
+pub struct FindState {
+    pub open: bool,
+    pub query: String,
+    pub replace: String,
+    /// Whether the replace row is visible. Toggled from the UI (the `≡`
+    /// button) or by `Ctrl+H`.
+    pub show_replace: bool,
+    /// Byte ranges of matches in the editor body.
+    pub matches: Vec<(usize, usize)>,
+    /// Index of the focused match. -1 when there are no matches.
+    pub current: i32,
+}
+
+/// Which field a keystroke should target while the find bar is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FindField {
+    Query,
+    Replace,
+}
+
+impl FindState {
+    pub fn new() -> Self {
+        FindState {
+            open: false,
+            query: String::new(),
+            replace: String::new(),
+            show_replace: false,
+            matches: Vec::new(),
+            current: -1,
+        }
+    }
+
+    pub fn open(&mut self) {
+        self.open = true;
+        // Don't clear query: typical flow is Ctrl+F → glance → Escape →
+        // Ctrl+F again to refine; preserving the last query is friendlier.
+        self.matches.clear();
+        self.current = -1;
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+        self.matches.clear();
+        self.current = -1;
+    }
+
+    /// Recompute matches for `body` using the current `query`. Case-
+    /// insensitive, plain substring (no regex). The focused index is
+    /// clamped into range so the user doesn't lose their rough position
+    /// across edits to the body.
+    pub fn recompute(&mut self, body: &str) {
+        let needle = self.query.trim().to_lowercase();
+        if needle.is_empty() {
+            self.matches.clear();
+            self.current = -1;
+            return;
+        }
+        let mut new_matches = Vec::new();
+        let body_lower = body.to_lowercase();
+        let mut from = 0;
+        while let Some(idx) = body_lower[from..].find(&needle) {
+            let lo = from + idx;
+            let hi = lo + needle.len();
+            new_matches.push((lo, hi));
+            from = hi;
+        }
+        let max = (new_matches.len() as i32 - 1).max(0);
+        if self.current > max {
+            self.current = if new_matches.is_empty() { -1 } else { 0 };
+        }
+        self.matches = new_matches;
+        if self.matches.is_empty() {
+            self.current = -1;
+        } else if self.current < 0 {
+            self.current = 0;
+        }
+    }
+
+    /// Cycle to the next match (wraps). Returns the new focused range, if
+    /// any. No-op when there are no matches.
+    pub fn next(&mut self) -> Option<(usize, usize)> {
+        if self.matches.is_empty() {
+            return None;
+        }
+        let n = self.matches.len() as i32;
+        self.current = (self.current + 1).rem_euclid(n);
+        self.matches.get(self.current as usize).copied()
+    }
+
+    /// Cycle to the previous match (wraps).
+    pub fn previous(&mut self) -> Option<(usize, usize)> {
+        if self.matches.is_empty() {
+            return None;
+        }
+        let n = self.matches.len() as i32;
+        // rem_euclid handles the initial `-1 → n-1` jump.
+        self.current = (self.current - 1).rem_euclid(n);
+        self.matches.get(self.current as usize).copied()
+    }
+
+    /// Build the highlight list for the page painter. The focused match is
+    /// painted in a stronger accent so the user sees where Enter will land.
+    pub fn highlights_for(&self, theme: wisp_render::Theme) -> Vec<Highlight> {
+        let normal = theme.accent.with_alpha(60).to_flux();
+        let focused = theme.accent.with_alpha(160).to_flux();
+        self.matches
+            .iter()
+            .enumerate()
+            .map(|(i, &(lo, hi))| Highlight {
+                lo,
+                hi,
+                color: if i as i32 == self.current {
+                    focused
+                } else {
+                    normal
+                },
+            })
+            .collect()
+    }
+
+    /// `current + 1` for display (`0` shown as `-` when no matches).
+    pub fn display_current(&self) -> String {
+        if self.matches.is_empty() {
+            "0/0".to_string()
+        } else {
+            format!("{}/{}", self.current.max(0) + 1, self.matches.len())
+        }
+    }
+}
+
+impl Default for FindState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod find_tests {
+    use super::*;
+
+    fn state_with(query: &str) -> FindState {
+        let mut s = FindState::new();
+        s.query = query.to_string();
+        s
+    }
+
+    #[test]
+    fn recompute_finds_case_insensitive_substrings() {
+        let mut s = state_with("the");
+        s.recompute("The cat then sat on THE mat.");
+        // "The", "the" (inside "then"), "THE" = 3 matches.
+        assert_eq!(s.matches.len(), 3);
+        assert_eq!(s.current, 0);
+    }
+
+    #[test]
+    fn empty_query_clears_matches() {
+        let mut s = state_with("the");
+        s.recompute("the the the");
+        assert_eq!(s.matches.len(), 3);
+        s.query.clear();
+        s.recompute("the the the");
+        assert!(s.matches.is_empty());
+        assert_eq!(s.current, -1);
+    }
+
+    #[test]
+    fn next_and_previous_wrap_around() {
+        let mut s = state_with("a");
+        s.recompute("a a a");
+        assert_eq!(s.matches.len(), 3);
+        // Each next advances and wraps.
+        assert_eq!(s.next(), Some(s.matches[1]));
+        assert_eq!(s.next(), Some(s.matches[2]));
+        assert_eq!(s.next(), Some(s.matches[0]));
+        // Previous goes backwards.
+        assert_eq!(s.previous(), Some(s.matches[2]));
+        assert_eq!(s.previous(), Some(s.matches[1]));
+    }
+
+    #[test]
+    fn next_on_empty_is_noop() {
+        let mut s = state_with("zzz");
+        s.recompute("hello world");
+        assert!(s.matches.is_empty());
+        assert!(s.next().is_none());
+        assert!(s.previous().is_none());
+    }
+
+    #[test]
+    fn display_current_handles_zero_matches() {
+        let mut s = state_with("zzz");
+        s.recompute("hello");
+        assert_eq!(s.display_current(), "0/0");
+        s.query = "l".into();
+        s.recompute("hello");
+        assert_eq!(s.display_current(), "1/2");
+    }
+
+    #[test]
+    fn recompute_clamps_current_into_range() {
+        let mut s = state_with("a");
+        s.recompute("a a a a a");
+        s.current = 4; // last of 5
+        s.recompute("a a"); // now only 2 — should clamp to 0 (out of range).
+        assert_eq!(s.current, 0);
+    }
+}
+
 /// Everything the chrome reads or mutates for one frame.
 pub struct ChromeState<'a> {
     pub view: &'a mut View,
@@ -92,7 +443,21 @@ pub struct ChromeState<'a> {
     /// Saved note currently open in the editor, highlighted in History.
     pub history_current: Option<NoteId>,
     pub data_dir: &'a str,
+    /// Current window logical size `(w, h)` — used to anchor overlays
+    /// (toasts, menus) to window corners when no widget rect is available.
+    pub display_size: (f32, f32),
+    /// Editor state surfaced in the status bar. Computed by the host from
+    /// the live editor + store.
+    pub save_state: SaveState,
+    /// Word count of the current editor body, surfaced in the status bar.
+    pub word_count: usize,
+    /// Character count of the current editor body (excluding the trailing
+    /// newline), surfaced in the status bar.
+    pub char_count: usize,
     pub palette: &'a mut PaletteState,
+    pub context_menu: &'a mut ContextMenuState,
+    pub find: &'a mut FindState,
+    pub toasts: &'a mut Toasts,
     pub actions: &'a mut Vec<Action>,
 }
 
@@ -142,8 +507,14 @@ pub fn build(f: &mut Frame, st: &mut ChromeState<'_>) {
                             sidebar_child_label(f, "No active notes");
                         }
                         for note in st.working_notes {
-                            let label = note_label(&note.title, note.dirty);
-                            if sidebar_note_row(f, &label, st.working_current == Some(note.id)) {
+                            let label = note_label(note.display_title(), note.dirty);
+                            if sidebar_note_row(
+                                f,
+                                st,
+                                note.id,
+                                &label,
+                                st.working_current == Some(note.id),
+                            ) {
                                 st.actions.push(Action::OpenNote(note.id));
                             }
                         }
@@ -163,7 +534,8 @@ pub fn build(f: &mut Frame, st: &mut ChromeState<'_>) {
                             // Borderless, full-width nav rows (VS Code-style):
                             // the open note stays highlighted, the rest are
                             // flat.
-                            if sidebar_note_row(f, label, st.history_current == Some(*id)) {
+                            if sidebar_note_row(f, st, *id, label, st.history_current == Some(*id))
+                            {
                                 st.actions.push(Action::OpenNote(*id));
                             }
                         }
@@ -179,11 +551,33 @@ pub fn build(f: &mut Frame, st: &mut ChromeState<'_>) {
                 build_palette(f, st);
                 f.separator();
             }
+            if st.find.open {
+                build_find_bar(f, st);
+                f.separator();
+            }
             if *st.view == View::Settings {
                 settings_page(f, st);
             }
-            // View::Editor: left empty; wisp's page painter draws here.
+            // View::Editor: the page painter draws here. The area below is
+            // reserved by the status bar so the painter's viewport is
+            // shortened by [`STATUS_BAR_H`] (see `App::redraw`).
+            f.flex(1.0);
+            f.spacer(0.0);
+            // Status bar pinned to the bottom of the main region. Only
+            // relevant in the editor view, but harmless elsewhere.
+            build_status_bar(f, st);
         });
+
+        // --- context menu overlay (drawn last so it sits on top) -----------
+        // `build_context_menu` gates itself on `overlay_is_open`, so calling
+        // it unconditionally lets it resync chrome state when flux-ui
+        // auto-dismissed the overlay (click-outside).
+        build_context_menu(f, st);
+
+        // --- toasts (drawn absolutely last, on top of everything) ---------
+        // Drop expired toasts for this frame, then render what's left.
+        st.toasts.tick();
+        build_toasts(f, st);
     });
 }
 
@@ -206,7 +600,7 @@ fn build_palette(f: &mut Frame, st: &mut ChromeState<'_>) {
             f.label("No matches");
         }
         for (i, row) in st.palette.results.iter().enumerate() {
-            let label = note_label(&row.title, row.dirty);
+            let label = note_label(row.display_title(), row.dirty);
             let selected = i as i32 == st.palette.selected;
             if f.selectable(&label, selected) {
                 st.actions.push(Action::OpenNote(row.id));
@@ -220,11 +614,134 @@ fn build_palette(f: &mut Frame, st: &mut ChromeState<'_>) {
     );
 }
 
-fn sidebar_note_row(f: &mut Frame, label: &str, selected: bool) -> bool {
+/// The bottom-of-editor status bar: a thin strip showing the save state
+/// and word/character counts. Drawn as a row at the bottom of the main
+/// region column so the chrome's layout naturally reserves space for it;
+/// the page painter's viewport is shortened by [`STATUS_BAR_H`] to match.
+///
+/// The text is intentionally short: a single row in flux-ui overflows
+/// instead of truncating when its content exceeds the column width, so we
+/// keep the left and right labels each well under half a typical window
+/// and let the flex spacer absorb the slack.
+fn build_status_bar(f: &mut Frame, st: &mut ChromeState<'_>) {
+    let bg = f.theme().bg().with_alpha(20);
+    let words = st.word_count;
+    let chars = st.char_count;
+    let word_plural = if words == 1 { "word" } else { "words" };
+    let left = format!(
+        "{}    {words} {word_plural} · {chars} chars",
+        st.save_state.label()
+    );
+    // Right side: stable, brief cue. Keep it short enough that left + right
+    // never exceeds a 480px-wide window (the smallest we expect wisp to
+    // run in). Detailed shortcuts live in docs/how-to and the README.
+    let right = match *st.view {
+        View::Editor => "Ctrl+S save · Ctrl+F find",
+        View::Settings => "Esc back to editor",
+    };
+    f.separator();
+    f.size_next(0.0, STATUS_BAR_H);
+    f.row_ex(
+        &LayoutOpts {
+            gap: 8.0,
+            pad: 8.0,
+            cross: flux_ui::Align::Center,
+            bg,
+            ..Default::default()
+        },
+        |f| {
+            f.label_sized(&left, 11.0);
+            // Flex spacer absorbs any slack between the two labels so
+            // they sit at the window edges without overflowing.
+            f.flex(1.0);
+            f.spacer(0.0);
+            f.label_sized(right, 11.0);
+        },
+    );
+}
+
+/// The in-note find/replace bar. Mirrors the palette's inline-panel pattern
+/// (a modal-like floating layer needs overlay plumbing; inline keeps the
+/// keyboard model in wisp's hands). The host owns keystrokes: typing edits
+/// `query`/`replace`, Enter/`Ctrl+Enter` trigger actions surfaced through
+/// [`Action::FindNext`] etc.
+fn build_find_bar(f: &mut Frame, st: &mut ChromeState<'_>) {
+    f.title("Find");
+    let query_label = if st.find.query.is_empty() {
+        "Type to search…".to_string()
+    } else {
+        format!("> {}", st.find.query)
+    };
+    f.row(|f| {
+        f.label(&query_label);
+        f.spacer(8.0);
+        f.label_sized(&st.find.display_current(), 12.0);
+    });
+    if st.find.show_replace {
+        let replace_label = if st.find.replace.is_empty() {
+            "Replace with…".to_string()
+        } else {
+            format!(">> {}", st.find.replace)
+        };
+        f.label(&replace_label);
+    }
+    f.separator();
+    f.row(|f| {
+        if f.button("Prev") {
+            st.actions.push(Action::FindPrevious);
+        }
+        if f.button("Next") {
+            st.actions.push(Action::FindNext);
+        }
+        if f.button(if st.find.show_replace {
+            "Hide replace"
+        } else {
+            "Replace…"
+        }) {
+            st.find.show_replace = !st.find.show_replace;
+        }
+        if st.find.show_replace {
+            if f.button("Replace") {
+                st.actions.push(Action::ReplaceOne);
+            }
+            if f.button("All") {
+                st.actions.push(Action::ReplaceAll);
+            }
+        }
+    });
+    f.label_sized(
+        "Enter=next · Shift+Enter=prev · Ctrl+Enter=replace · Esc=close · Ctrl+H=toggle replace",
+        11.0,
+    );
+}
+
+/// Render one borderless selectable row. Returns `true` on left-click (so the
+/// caller can open the note). Right-click opens the context menu overlay in
+/// place: chrome owns the overlay lifecycle (open via [`Frame::overlay_open`],
+/// dismissed by flux-ui's click-outside / the host's Escape handler).
+fn sidebar_note_row(
+    f: &mut Frame,
+    st: &mut ChromeState<'_>,
+    id: NoteId,
+    label: &str,
+    selected: bool,
+) -> bool {
     let mut clicked = false;
     f.row(|f| {
         f.spacer(22.0);
         clicked = f.selectable(label, selected);
+        // `f.response()` carries the *just-built* selectable's interaction
+        // flags, including `right_clicked`. flux-ui fires it on the release
+        // edge inside the row's prev-frame rect.
+        let r = f.response();
+        if r.right_clicked {
+            // Open the overlay immediately so its body renders on this same
+            // frame (see `build_context_menu`). The host doesn't need an
+            // action for this — the targeted id and anchor live on
+            // `st.context_menu`, which the host owns across frames.
+            f.overlay_open(CTX_MENU_ID);
+            st.context_menu.open(id, r.rect);
+        }
     });
     clicked
 }
@@ -243,6 +760,172 @@ fn note_label(title: &str, dirty: bool) -> String {
     } else {
         title.to_string()
     }
+}
+
+/// Stable overlay id for the sidebar context menu. Single-instance — only one
+/// note is ever targeted at a time. Exposed so the host (`window.rs`) can
+/// close the overlay outside the frame (e.g. on `Enter` in the alias editor).
+pub const CTX_MENU_ID: &str = "note-context-menu";
+
+/// Render the right-click context menu as a flux-ui overlay. The overlay is
+/// anchored at `context_menu.anchor` (the row's rect) and shows either:
+/// - the action list (Alias… / Delete), or
+/// - the alias text editor, when `context_menu.editing` is true.
+///
+/// Open/close is owned by chrome via [`Frame::overlay_open`] /
+/// [`Frame::overlay_close`]; flux-ui dismisses the overlay automatically on
+/// click-outside, which we detect here to resync `context_menu`. The host
+/// handles `Escape` (closing the overlay) and the editing keystrokes (since
+/// wisp routes keyboard input itself, not through flux-ui's textfield).
+fn build_context_menu(f: &mut Frame, st: &mut ChromeState<'_>) {
+    let overlay_open = f.overlay_is_open(CTX_MENU_ID);
+
+    // If flux-ui dismissed the overlay (click-outside) but our state still
+    // thinks it's open, resync so the next right-click starts clean.
+    if !overlay_open {
+        if st.context_menu.is_open() {
+            st.context_menu.close();
+        }
+        return;
+    }
+    // Overlay is open in flux-ui — make sure our state matches. (Can happen
+    // if `context_menu.close()` ran on this frame but the overlay was still
+    // open from a prior frame.)
+    if !st.context_menu.is_open() {
+        f.overlay_close(CTX_MENU_ID);
+        return;
+    }
+
+    // Sensible min width for the menu regardless of anchor size.
+    let opts = OverlayOpts {
+        gap: 2.0,
+        pad: 4.0,
+        cross: flux_ui::Align::Stretch,
+        bg: f.theme().bg(),
+        border: f.theme().border(),
+        border_width: 1.0,
+        radius: 4.0,
+        min_width: 180.0,
+    };
+    f.overlay(CTX_MENU_ID, st.context_menu.anchor, &opts, |f| {
+        if st.context_menu.editing {
+            let prompt = if st.context_menu.buf.is_empty() {
+                "Alias…".to_string()
+            } else {
+                format!("> {}", st.context_menu.buf)
+            };
+            f.label(&prompt);
+            f.row(|f| {
+                if f.button("Save") {
+                    let id = st
+                        .context_menu
+                        .target
+                        .expect("editing requires a target note");
+                    let text = std::mem::take(&mut st.context_menu.buf);
+                    st.actions.push(Action::CommitAlias(id, text));
+                    // Tear down both the chrome state and the flux-ui overlay
+                    // now; the host runs the action after the frame.
+                    st.context_menu.close();
+                    f.overlay_close(CTX_MENU_ID);
+                }
+                if f.button("Cancel") {
+                    st.context_menu.cancel_editing();
+                }
+            });
+            f.label_sized("Enter to save · Esc to cancel", 11.0);
+        } else {
+            // Action list. Use LayoutOpts on the row so the buttons aren't
+            // jammed against the overlay edges.
+            let row_opts = LayoutOpts {
+                gap: 4.0,
+                pad: 0.0,
+                cross: flux_ui::Align::Stretch,
+                ..Default::default()
+            };
+            f.row_ex(&row_opts, |f| {
+                if f.button("Alias…") {
+                    // Pre-fill with the existing alias (or the row's derived
+                    // title) so the user starts from something recognizable.
+                    let id = st.context_menu.target.expect("menu requires a target note");
+                    let initial = note_title_for(st, id).unwrap_or_default();
+                    st.context_menu.begin_editing(&initial);
+                }
+                if f.button("Delete") {
+                    let id = st.context_menu.target.expect("menu requires a target note");
+                    st.actions.push(Action::DeleteNote(id));
+                    st.context_menu.close();
+                    f.overlay_close(CTX_MENU_ID);
+                }
+            });
+        }
+    });
+}
+
+/// Best-effort lookup of a note's display title from the chrome's current
+/// frame state — used to pre-fill the alias editor. Returns the derived title
+/// when no alias is set.
+fn note_title_for(st: &ChromeState<'_>, id: NoteId) -> Option<String> {
+    for row in st.working_notes {
+        if row.id == id {
+            return Some(row.display_title().to_string());
+        }
+    }
+    for (nid, title) in st.history_notes {
+        if *nid == id {
+            return Some(title.clone());
+        }
+    }
+    None
+}
+
+/// Render pending toasts as an overlay at the bottom-right of the window.
+/// Drawn last so they sit above all other chrome. Uses the overlay layer so
+/// flux-ui clips them properly and so they don't push the main layout around.
+const TOASTS_ID: &str = "wisp-toasts";
+
+fn build_toasts(f: &mut Frame, st: &mut ChromeState<'_>) {
+    if st.toasts.is_empty() {
+        // If a previous frame left the overlay open while we had toasts, close
+        // it so it doesn't linger as an invisible eclipse region.
+        if f.overlay_is_open(TOASTS_ID) {
+            f.overlay_close(TOASTS_ID);
+        }
+        return;
+    }
+    // Anchor at the bottom-right corner of the display. The overlay flips
+    // above the anchor when there's no room below, so a 0-height anchor at
+    // the bottom edge lands the panel just inside the window.
+    let (dw, dh) = st.display_size;
+    let anchor = Rect {
+        x: dw - 220.0,
+        y: dh - 8.0,
+        w: 200.0,
+        h: 0.0,
+    };
+    if !f.overlay_is_open(TOASTS_ID) {
+        f.overlay_open(TOASTS_ID);
+    }
+    let opts = OverlayOpts {
+        gap: 4.0,
+        pad: 6.0,
+        cross: flux_ui::Align::Stretch,
+        bg: f.theme().bg(),
+        border: f.theme().border(),
+        border_width: 1.0,
+        radius: 6.0,
+        min_width: 200.0,
+    };
+    f.overlay(TOASTS_ID, anchor, &opts, |f| {
+        for toast in st.toasts.active().iter().rev() {
+            let prefix = match toast.level {
+                Level::Info => "·",
+                Level::Warn => "!",
+                Level::Error => "✕",
+            };
+            let label = format!("{prefix}  {}", toast.text);
+            f.label_sized(&label, 12.0);
+        }
+    });
 }
 
 fn settings_page(f: &mut Frame, st: &mut ChromeState<'_>) {

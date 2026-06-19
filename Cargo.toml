@@ -13,6 +13,11 @@ rust-version = "1.80"
 flux = { path = "../flux/core/bindings/rust/flux" }
 flux-text = { path = "../flux/text/bindings/rust/flux-text" }
 
+# Cross-crate logging facade. wisp-core logs through `log`; wisp-app installs
+# `env_logger` so `RUST_LOG=wisp=info` (or `=debug`) surfaces everything.
+log = "0.4"
+env_logger = "0.11"
+
 # Release profile: full LTO + strip for a small, fast-starting binary.
 # `debug = "line-tables-only"` keeps backtraces useful without bloating the
 # binary with full debuginfo.

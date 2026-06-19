@@ -38,6 +38,19 @@ cargo run -p wisp-app -- --png scratch/note.png
 cargo run -p wisp-app -- --png-media scratch/media.png
 ```
 
+## Continuous Integration
+
+GitHub Actions runs two tracks on every push and pull request (see
+`.github/workflows/ci.yml`):
+
+| Track | Coverage | Needs |
+|-------|----------|-------|
+| `core` | `cargo fmt --check`, `cargo clippy -p wisp-core`, `cargo test -p wisp-core`, `cargo doc -p wisp-core` | Rust toolchain only — no flux, no Vulkan. Fast feedback for model/store/editor changes. |
+| `full` | `cargo build/clippy/test --workspace` plus the headless render smoke test | The full flux + Vulkan + FreeType / HarfBuzz / Wayland stack. Built against a sibling flux checkout via Clang 19. Software Vulkan via lavapipe so no GPU is required. `continue-on-error: true` while the flux pin stabilises. |
+
+The `full` track uses lavapipe (Mesa's software Vulkan) so it can run on
+CI runners without a discrete GPU.
+
 ## Coverage
 
 | Area | Where | When to run |

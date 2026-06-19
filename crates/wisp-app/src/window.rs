@@ -24,11 +24,12 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Window, WindowId};
 
 use flux_ui::{Input, MouseButton};
-use wisp_core::{Editor, Note, NoteId, Settings, Store};
+use wisp_core::{Aliases, Editor, Note, NoteId, Settings, Store};
 use wisp_render::{flux, ImageCache, TextEngine, Theme};
 
-use crate::chrome::{self, PaletteState, View};
+use crate::chrome::{self, ContextMenuState, FindField, FindState, PaletteState, View};
 use crate::page;
+use crate::toasts::Toasts;
 
 #[derive(Clone)]
 struct WorkingNote {
@@ -84,9 +85,57 @@ pub struct App {
     scroll_thumb: Option<(f32, f32, f32, f32)>,
     /// Note-switcher overlay state.
     palette: PaletteState,
+    /// Right-click context menu state (sidebar note rows). Owns the in-progress
+    /// alias buffer and the targeted note id.
+    context_menu: ContextMenuState,
+    /// Cached alias map, mirrored to `<store>/aliases`. Looked up when
+    /// populating sidebar/palette rows so they show user-set titles.
+    aliases: Aliases,
+    /// Right mouse button state, tracked so flux-ui receives proper
+    /// `mouse_pressed`/`mouse_released` edges for context-menu interactions.
+    right_mouse_down: bool,
+    pending_right_press: bool,
+    pending_right_release: bool,
+    /// In-note find/replace state. Owned here because the host computes
+    /// matches against the editor body and routes keystrokes itself.
+    find: FindState,
+    /// Which find-bar field receives keystrokes this frame. Toggled with
+    /// Tab inside the find bar.
+    find_field: FindField,
+    /// User-visible transient messages (save failures, paste errors, …).
+    /// Drawn over the chrome each frame; auto-expire.
+    toasts: Toasts,
+    /// Last window-title bar string we set. `set_title` is cheap but the OS
+    /// may still repaint its frame; we dedupe so a typing burst doesn't
+    /// spam it dozens of times per second.
+    last_title: String,
+    /// When the editor body last changed (typing, paste, undo, …). Used by
+    /// the autosave timer: once [`AUTOSAVE_DELAY`] elapses with no further
+    /// edits, the dirty note(s) get written to `drafts/<id>.md` so a crash
+    /// never costs more than a few seconds of work.
+    last_edit_at: Option<Instant>,
+    /// When the previous frame's autosave pass already wrote drafts for
+    /// the current dirty state. Resets to `false` on any new edit so the
+    /// timer debounce restarts.
+    autosave_done_since_last_edit: bool,
+    /// Cached `wisp_core::parse(body)` for the image-reference scan, kept
+    /// across frames so a redraw without body changes (mouse move, hover,
+    /// toast expiry) doesn't re-parse the whole document. Invalidated
+    /// whenever the editor body changes.
+    parsed_blocks: Vec<wisp_core::Block>,
+    /// The body string the [`parsed_blocks`] cache was built from. When
+    /// this differs from `self.editor.body()`, the cache is rebuilt.
+    parsed_for_body: String,
     /// Active IME pre-edit: `(text, optional caret byte range within the text)`.
     /// `None` means no composition is in progress.
     ime_preedit: Option<(String, Option<(usize, usize)>)>,
+    /// Guard against double-commit: when the user presses a key during
+    /// composition and we manually commit the preedit text (because the
+    /// IME let the key through — common on Linux Wayland), we store the
+    /// committed text here so a subsequent [`Ime::Commit`] from the IME
+    /// for the same text can be skipped. Cleared after one Commit, or
+    /// when a new Preedit arrives.
+    ime_manual_commit: Option<String>,
     /// Lazily-opened system clipboard. Re-opening per keystroke was slow on
     /// Wayland (each call forks wl-copy/wl-paste), so we keep the handle.
     clipboard: Option<arboard::Clipboard>,
@@ -109,6 +158,22 @@ const SCROLLBAR_W: f32 = 10.0;
 const SCROLLBAR_THUMB_MIN_H: f32 = 28.0;
 const SCROLLBAR_MARGIN: f32 = 3.0;
 
+/// How long after the last edit the autosave timer waits before writing
+/// crash-recovery drafts. Long enough that a fast typist doesn't trigger a
+/// disk write per keystroke; short enough that a crash loses at most a
+/// few seconds of work.
+const AUTOSAVE_DELAY: std::time::Duration = std::time::Duration::from_millis(2_500);
+
+/// Count the words and non-newline characters in a note body, used in the
+/// status bar. Words are Unicode-aware runs of non-whitespace; characters
+/// exclude newlines (so a "5 line, 100 char" feel matches what the user
+/// sees, not the storage byte count).
+fn count_words_and_chars(body: &str) -> (usize, usize) {
+    let words = body.split_whitespace().count();
+    let chars = body.chars().filter(|c| *c != '\n' && *c != '\r').count();
+    (words, chars)
+}
+
 /// Paint the scrollbar on the right edge of the editor region. Returns the
 /// thumb rect `(x, y, w, h)` if the thumb was drawn, or `None` when the
 /// content fits the viewport (no scrollbar shown).
@@ -129,8 +194,7 @@ fn paint_scrollbar(
     let thumb_h = ((viewport_h / content_height.max(viewport_h)) * track_h)
         .max(SCROLLBAR_THUMB_MIN_H)
         .min(track_h);
-    let thumb_y =
-        SCROLLBAR_MARGIN + (scroll_y / max_scroll) * (track_h - thumb_h).max(0.0);
+    let thumb_y = SCROLLBAR_MARGIN + (scroll_y / max_scroll) * (track_h - thumb_h).max(0.0);
     let thumb_x = editor_w - SCROLLBAR_W - SCROLLBAR_MARGIN;
 
     // Track (faint).
@@ -154,29 +218,47 @@ fn paint_scrollbar(
 
 impl App {
     /// Open the user's store and the note they should land in: their most
-    /// recent note, or a fresh blank one. No SAMPLE is injected — this is the
-    /// real product surface.
+    /// recent note, or a fresh blank one. If a crash-recovery draft exists
+    /// for a note, prefer it over the saved body and mark the editor dirty
+    /// so the user can review (Ctrl+S to keep, Ctrl+Z to discard). No
+    /// SAMPLE is injected — this is the real product surface.
     pub fn from_store() -> Self {
-        let (store, editor) = match Store::open_default() {
+        let (store, editor, recovered) = match Store::open_default() {
             Ok(store) => {
-                let editor = match store.list() {
-                    Ok(list) if !list.is_empty() => store
-                        .load(list[0].id)
-                        .map(Editor::new)
-                        .unwrap_or_else(|_| Editor::empty()),
-                    _ => Editor::empty(),
+                let aliases = store.load_aliases();
+                let list = store.list(&aliases).unwrap_or_default();
+                // Pick the most-recent note id that has either a saved body
+                // OR a pending draft — drafts sort first because they imply
+                // recent edits.
+                let pick = list.first().map(|m| m.id);
+                let mut recovered = false;
+                let editor = match pick {
+                    Some(id) => {
+                        // Prefer the crash-recovery draft if one exists: its
+                        // body is at least as new as the saved note's.
+                        let mut note = store.load(id).unwrap_or_else(|_| Note::new());
+                        if let Some(draft_body) = store.load_draft(id) {
+                            if draft_body != note.body {
+                                note.body = draft_body;
+                                recovered = true;
+                            }
+                        }
+                        Editor::new(note)
+                    }
+                    None => Editor::empty(),
                 };
-                (Some(store), editor)
+                (Some(store), editor, recovered)
             }
             Err(e) => {
-                eprintln!("wisp: no store ({e}); editing in memory only");
-                (None, Editor::empty())
+                log::warn!("no store ({e}); editing in memory only");
+                (None, Editor::empty(), false)
             }
         };
         let settings = store
             .as_ref()
             .map(|s| s.load_settings())
             .unwrap_or_default();
+        let aliases = store.as_ref().map(|s| s.load_aliases()).unwrap_or_default();
         let data_dir = store
             .as_ref()
             .map(|s| s.root().display().to_string())
@@ -187,7 +269,6 @@ impl App {
             gfx: None,
             store,
             editor,
-            dirty: false,
             working_notes: Vec::new(),
             settings,
             view: View::Editor,
@@ -201,8 +282,28 @@ impl App {
             scroll_drag: None,
             scroll_thumb: None,
             palette: PaletteState::new(),
+            context_menu: ContextMenuState::new(),
+            aliases,
+            right_mouse_down: false,
+            pending_right_press: false,
+            pending_right_release: false,
+            find: FindState::new(),
+            find_field: FindField::Query,
+            toasts: Toasts::new(),
+            last_title: String::new(),
+            last_edit_at: None,
+            autosave_done_since_last_edit: false,
+            parsed_blocks: Vec::new(),
+            parsed_for_body: String::new(),
+            // If we recovered edits from a crash-recovery draft, the editor
+            // is dirty from frame zero; mark it so the title bar shows •
+            // and the user knows to review. We don't kick the autosave
+            // timer (no `note_edit`) because the draft is already on disk.
+            dirty: recovered,
             ime_preedit: None,
+            ime_manual_commit: None,
             clipboard: None,
+            // Input accumulated between frames and fed to flux-ui.
             cursor: (0.0, 0.0),
             mouse_down: false,
             pending_press: false,
@@ -215,6 +316,10 @@ impl App {
         };
         app.refresh_notes();
         app.sync_current_working_note();
+        if recovered {
+            app.toasts
+                .warn("Recovered unsaved edits from last session — Ctrl+S to keep");
+        }
         app
     }
 
@@ -271,12 +376,18 @@ impl App {
     }
 
     /// Rebuild the sidebar's note list from the store (most-recent first).
+    /// The stored title is the *display* title: alias if set, otherwise the
+    /// title derived from the note's first non-empty line.
     fn refresh_notes(&mut self) {
         self.notes = self
             .store
             .as_ref()
-            .and_then(|s| s.list().ok())
-            .map(|list| list.into_iter().map(|m| (m.id, m.title)).collect())
+            .and_then(|s| s.list(&self.aliases).ok())
+            .map(|list| {
+                list.into_iter()
+                    .map(|m| (m.id, m.display_title().to_string()))
+                    .collect()
+            })
             .unwrap_or_default();
     }
 
@@ -284,6 +395,8 @@ impl App {
         if !self.dirty {
             self.working_notes
                 .retain(|entry| entry.note.id != self.editor.note().id);
+            // Title may still change (e.g. save flipped dirty to false).
+            self.update_window_title();
             return;
         }
         let current = WorkingNote {
@@ -298,6 +411,7 @@ impl App {
             Some(index) => self.working_notes[index] = current,
             None => self.working_notes.insert(0, current),
         }
+        self.update_window_title();
     }
 
     fn stash_current_working_note(&mut self) {
@@ -312,6 +426,33 @@ impl App {
         self.scroll_y = 0.0;
         self.view = View::Editor;
         self.sync_current_working_note();
+        self.update_window_title();
+    }
+
+    /// The OS window title reflects the current note: `<title> — wisp`, with
+    /// a leading `•` while there are unsaved edits. Called whenever the
+    /// current note, dirty flag, or alias changes — so the title bar matches
+    /// what the user just did. Dedupes against the last set string so a
+    /// typing burst doesn't spam the window system.
+    fn update_window_title(&mut self) {
+        let Some(window) = self.window.as_ref() else {
+            return;
+        };
+        let title = self
+            .aliases
+            .get(self.editor.note().id)
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| self.editor.note().title().to_string());
+        let bar = if self.dirty {
+            format!("• {title} — wisp")
+        } else {
+            format!("{title} — wisp")
+        };
+        if bar == self.last_title {
+            return;
+        }
+        window.set_title(&bar);
+        self.last_title = bar;
     }
 
     fn open_note(&mut self, id: NoteId) {
@@ -328,10 +469,69 @@ impl App {
             return;
         }
         if let Some(store) = self.store.as_ref() {
-            if let Ok(note) = store.load(id) {
-                self.set_editor(note, false);
+            if let Ok(mut note) = store.load(id) {
+                // Prefer a crash-recovery draft over the saved body. If the
+                // draft differs, treat the editor as dirty so the user can
+                // review before overwriting the saved note.
+                let mut dirty = false;
+                if let Some(draft_body) = store.load_draft(id) {
+                    if draft_body != note.body {
+                        note.body = draft_body;
+                        dirty = true;
+                    }
+                }
+                self.set_editor(note, dirty);
+                if dirty {
+                    self.toasts
+                        .info("Loaded with unsaved recovery edits — review before saving");
+                }
             }
         }
+    }
+
+    /// Resolve a wikilink target (case-insensitive) to a note by alias
+    /// first, then derived title, then first-line body match. Opens it if
+    /// found; otherwise surfaces a toast so the user knows the link is
+    /// dangling and can fix it. Called from Ctrl/Cmd-click on `[[target]]`.
+    fn open_note_by_name(&mut self, target: &str) {
+        let needle = target.trim().to_lowercase();
+        if needle.is_empty() {
+            return;
+        }
+        // Alias is the strongest signal: the user explicitly named the note.
+        let alias_hit = self
+            .aliases
+            .iter()
+            .find(|(_, a)| a.to_lowercase() == needle)
+            .map(|(id, _)| id);
+        if let Some(id) = alias_hit {
+            self.open_note(id);
+            return;
+        }
+        // Fall back to derived titles from the cached note list.
+        let title_hit = self
+            .notes
+            .iter()
+            .find(|(_, t)| t.to_lowercase() == needle)
+            .map(|(id, _)| *id);
+        if let Some(id) = title_hit {
+            self.open_note(id);
+            return;
+        }
+        // Last resort: prefix match on the title (so "[[Proj]]" finds
+        // "Project X") — common note-app behaviour.
+        let prefix_hit = self
+            .notes
+            .iter()
+            .find(|(_, t)| t.to_lowercase().starts_with(&needle))
+            .map(|(id, _)| *id);
+        if let Some(id) = prefix_hit {
+            self.open_note(id);
+            return;
+        }
+        self.toasts.warn(format!(
+            "No note matches {target:?} — create it by typing that title and Ctrl+S"
+        ));
     }
 
     fn new_note(&mut self) {
@@ -349,6 +549,10 @@ impl App {
             rows.push(chrome::NoteRow {
                 id: self.editor.note().id,
                 title: self.editor.note().title().to_string(),
+                alias: self
+                    .aliases
+                    .get(self.editor.note().id)
+                    .map(|s| s.to_string()),
                 dirty: true,
             });
         }
@@ -362,6 +566,7 @@ impl App {
             rows.push(chrome::NoteRow {
                 id: entry.note.id,
                 title: entry.note.title().to_string(),
+                alias: self.aliases.get(entry.note.id).map(|s| s.to_string()),
                 dirty: true,
             });
         }
@@ -469,21 +674,120 @@ impl App {
     }
 
     fn save(&mut self) {
-        if let Some(store) = self.store.as_ref() {
-            if let Err(e) = store.save(self.editor.note_mut()) {
-                eprintln!("wisp: save failed: {e}");
-                return;
+        let Some(store) = self.store.as_ref() else {
+            // No store ⇒ in-memory only; silently succeed (no I/O to fail).
+            self.dirty = false;
+            self.sync_current_working_note();
+            return;
+        };
+        // Run the store-side work first so the immutable `store` borrow ends
+        // before we touch `self` again (refresh_notes / toasts / etc.).
+        let id = self.editor.note().id;
+        let saved = store.save(self.editor.note_mut());
+        let discarded_draft = match &saved {
+            Ok(()) => match store.discard_draft(id) {
+                Ok(()) => true,
+                Err(e) => {
+                    log::warn!("could not discard draft for {id}: {e}");
+                    false
+                }
+            },
+            Err(_) => false,
+        };
+        match saved {
+            Ok(()) => {
+                self.dirty = false;
+                self.sync_current_working_note();
+                self.refresh_notes();
+                self.toasts.info("Saved");
+                self.update_window_title();
+                if !discarded_draft {
+                    // Already logged; nothing else to do.
+                }
+            }
+            Err(e) => {
+                log::error!("save failed: {e}");
+                self.toasts
+                    .error(format!("Save failed: {e}").trim_end_matches('\n'));
             }
         }
-        self.dirty = false;
+    }
+
+    /// Mark the editor as having just changed. Resets the autosave debounce
+    /// timer and the "we already autosaved this revision" flag, so the next
+    /// quiet window will write a fresh draft. Called from every code path
+    /// that mutates the editor body (typing, paste, undo, IME commit, etc.)
+    /// instead of sprinkling the same bookkeeping at each call site.
+    fn note_edit(&mut self) {
+        self.dirty = true;
+        self.last_edit_at = Some(Instant::now());
+        self.autosave_done_since_last_edit = false;
         self.sync_current_working_note();
-        self.refresh_notes();
+        self.update_window_title();
+        // If find is open, recompute matches so highlights track the live
+        // body. Cheap (one substring scan); the focused index is clamped.
+        if self.find.open {
+            self.find.recompute(self.editor.body());
+            self.snap_find_to_caret();
+        }
+    }
+
+    /// Drive the crash-recovery autosave. Once [`AUTOSAVE_DELAY`] has
+    /// elapsed since the last edit (and we haven't already saved a draft
+    /// for this revision), write drafts for the current note and every
+    /// dirty working note. Silent — no toast on success (too chatty), and
+    /// `dirty` stays `true` because the user hasn't explicitly saved.
+    fn tick_autosave(&mut self) {
+        if self.autosave_done_since_last_edit {
+            return;
+        }
+        let Some(last) = self.last_edit_at else {
+            return;
+        };
+        if last.elapsed() < AUTOSAVE_DELAY {
+            return;
+        }
+        let Some(store) = self.store.as_ref() else {
+            // No store ⇒ nothing to persist; mark done so we don't keep
+            // checking every frame.
+            self.autosave_done_since_last_edit = true;
+            return;
+        };
+        // Always include the current note if it has unsaved edits.
+        let mut saved_any = false;
+        if self.dirty {
+            let id = self.editor.note().id;
+            let body = self.editor.body();
+            if let Err(e) = store.save_draft(id, body) {
+                log::warn!("autosave draft for {id} failed: {e}");
+            } else {
+                saved_any = true;
+            }
+        }
+        // Also shadow every other dirty working note.
+        for entry in &self.working_notes {
+            if !entry.dirty {
+                continue;
+            }
+            if entry.note.id == self.editor.note().id {
+                continue;
+            }
+            if let Err(e) = store.save_draft(entry.note.id, &entry.note.body) {
+                log::warn!("autosave draft for {} failed: {e}", entry.note.id);
+            } else {
+                saved_any = true;
+            }
+        }
+        if saved_any {
+            log::debug!("autosave wrote drafts");
+        }
+        self.autosave_done_since_last_edit = true;
     }
 
     fn persist_settings(&self) {
         if let Some(store) = self.store.as_ref() {
             if let Err(e) = store.save_settings(&self.settings) {
-                eprintln!("wisp: could not save settings: {e}");
+                log::warn!("could not save settings: {e}");
             }
         }
     }
@@ -507,13 +811,14 @@ impl App {
         let results: Vec<chrome::NoteRow> = self
             .store
             .as_ref()
-            .and_then(|s| s.search(&self.palette.query).ok())
+            .and_then(|s| s.search(&self.palette.query, &self.aliases).ok())
             .map(|metas| {
                 metas
                     .into_iter()
                     .map(|m| chrome::NoteRow {
                         id: m.id,
                         title: m.title,
+                        alias: m.alias,
                         dirty: self
                             .working_notes
                             .iter()
@@ -577,17 +882,115 @@ impl App {
         }
     }
 
+    // ---- note context menu (alias / delete) -------------------------
+
+    /// Permanently delete a note from the store, refresh the sidebar, and
+    /// switch the editor to another note (or a fresh blank one) when the
+    /// active note was deleted. No-op without a store.
+    fn delete_note(&mut self, id: NoteId) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        if let Err(e) = store.delete(id) {
+            log::error!("could not delete note {id}: {e}");
+            self.toasts
+                .error(format!("Delete failed: {e}").trim_end_matches('\n'));
+            return;
+        }
+        // Drop it from the working set too, so the sidebar updates.
+        self.working_notes.retain(|w| w.note.id != id);
+        self.aliases.clear(id);
+        if let Err(e) = store.save_aliases(&self.aliases) {
+            log::warn!("could not save aliases after delete: {e}");
+        }
+        // Clean up any orphaned crash-recovery draft for the deleted note.
+        if let Err(e) = store.discard_draft(id) {
+            log::warn!("could not discard draft for deleted {id}: {e}");
+        }
+        // If we deleted the note currently in the editor, switch away.
+        if self.editor.note().id == id {
+            // Prefer the most-recent remaining note, else a fresh blank.
+            let next = self
+                .store
+                .as_ref()
+                .and_then(|s| s.list(&self.aliases).ok())
+                .and_then(|list| list.first().map(|m| m.id));
+            match next {
+                Some(nid) => self.open_note(nid),
+                None => self.new_note(),
+            }
+        }
+        self.refresh_notes();
+    }
+
+    /// Set (or clear, on empty `text`) the alias for `id`, persist it, and
+    /// refresh any cached titles. The editor stays on whatever note it was
+    /// on; only the sidebar/palette lists and the alias cache change.
+    fn commit_alias(&mut self, id: NoteId, text: String) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        if let Err(e) = store.set_alias(id, &text, &mut self.aliases) {
+            log::error!("could not save alias for {id}: {e}");
+            self.toasts
+                .error(format!("Could not save alias: {e}").trim_end_matches('\n'));
+            return;
+        }
+        self.refresh_notes();
+        if self.palette.open {
+            self.refresh_palette();
+        }
+        self.update_window_title();
+    }
+
+    /// Handle a keystroke while the context menu's alias editor is active.
+    /// Printable characters extend the buffer, `Backspace` pops, `Enter`
+    /// commits via [`Self::commit_alias`] and closes the menu, `Escape`
+    /// cancels back to the action list (without closing the whole menu).
+    fn handle_context_menu_key(&mut self, key: &Key, text: Option<&str>) {
+        match key {
+            Key::Named(NamedKey::Enter) => {
+                let id = self.context_menu.target;
+                let buf = std::mem::take(&mut self.context_menu.buf);
+                self.context_menu.close();
+                if let Some(ui) = self.ui.as_mut() {
+                    ui.overlay_close(chrome::CTX_MENU_ID);
+                }
+                if let Some(id) = id {
+                    self.commit_alias(id, buf);
+                }
+            }
+            Key::Named(NamedKey::Escape) => {
+                // Escape in the editor cancels the edit, keeps the menu open.
+                self.context_menu.cancel_editing();
+            }
+            Key::Named(NamedKey::Backspace) => {
+                self.context_menu.buf.pop();
+            }
+            _ => {
+                if let Some(t) = text {
+                    if !t.is_empty() && !t.chars().all(|c| c.is_control()) {
+                        self.context_menu.buf.push_str(t);
+                    }
+                }
+            }
+        }
+    }
+
     /// Store `bytes` as a media blob and insert a Markdown image reference at
     /// the caret. Returns `true` on success.
     fn insert_media_bytes(&mut self, bytes: Vec<u8>, ext: &str) -> bool {
         let Some(store) = self.store.as_ref() else {
-            eprintln!("wisp: cannot ingest media without a store");
+            log::warn!("cannot ingest media without a store");
+            self.toasts.warn("No store — image discarded");
             return false;
         };
         let ext = ext.trim_start_matches('.').to_ascii_lowercase();
         // Only accept formats the renderer can decode.
         if !matches!(ext.as_str(), "png" | "jpg" | "jpeg") {
-            eprintln!("wisp: unsupported media extension '{ext}' (png/jpg only)");
+            log::warn!("unsupported media extension '{ext}' (png/jpg only)");
+            self.toasts
+                .warn(format!("Unsupported image type: {ext} (PNG/JPG only)"));
             return false;
         }
         let ext = if ext == "jpeg" { "jpg" } else { ext.as_str() };
@@ -595,12 +998,13 @@ impl App {
             Ok(reference) => {
                 let snippet = format!("![]({reference})");
                 self.editor.insert(&snippet);
-                self.dirty = true;
-                self.sync_current_working_note();
+                self.note_edit();
                 true
             }
             Err(e) => {
-                eprintln!("wisp: could not store media: {e}");
+                log::error!("could not store media: {e}");
+                self.toasts
+                    .error(format!("Could not store image: {e}").trim_end_matches('\n'));
                 false
             }
         }
@@ -617,7 +1021,11 @@ impl App {
                     .to_string();
                 self.insert_media_bytes(bytes, &ext);
             }
-            Err(e) => eprintln!("wisp: could not read dropped file {}: {e}", path.display()),
+            Err(e) => {
+                log::warn!("could not read dropped file {}: {e}", path.display());
+                self.toasts
+                    .warn(format!("Could not read {}: {e}", path.display()));
+            }
         }
     }
 
@@ -629,7 +1037,8 @@ impl App {
             match arboard::Clipboard::new() {
                 Ok(c) => self.clipboard = Some(c),
                 Err(e) => {
-                    eprintln!("wisp: clipboard not available: {e}");
+                    log::warn!("clipboard not available: {e}");
+                    self.toasts.warn("Clipboard unavailable");
                     return None;
                 }
             }
@@ -652,7 +1061,9 @@ impl App {
         let text = body[lo..hi].to_string();
         let _ = self.with_clipboard(|c| match c.set_text(text) {
             Ok(()) => (),
-            Err(e) => eprintln!("wisp: could not copy to clipboard: {e}"),
+            Err(e) => {
+                log::warn!("could not copy to clipboard: {e}");
+            }
         });
     }
 
@@ -665,8 +1076,7 @@ impl App {
             // `backspace` consumes the active selection and records an undo
             // step tagged as a delete.
             if self.editor.backspace() {
-                self.dirty = true;
-                self.sync_current_working_note();
+                self.note_edit();
             }
         }
     }
@@ -679,8 +1089,7 @@ impl App {
             .flatten();
         if let Some(text) = pasted_text {
             self.editor.insert(&text);
-            self.dirty = true;
-            self.sync_current_working_note();
+            self.note_edit();
             return;
         }
         // No text on the clipboard — try an image. We have to take the
@@ -691,7 +1100,8 @@ impl App {
             None => match arboard::Clipboard::new() {
                 Ok(c) => c,
                 Err(e) => {
-                    eprintln!("wisp: clipboard not available: {e}");
+                    log::warn!("clipboard not available: {e}");
+                    self.toasts.warn("Clipboard unavailable");
                     return;
                 }
             },
@@ -716,7 +1126,8 @@ impl App {
             image.height as u32,
             image::ExtendedColorType::Rgba8,
         ) {
-            eprintln!("wisp: clipboard image encode failed: {e}");
+            log::error!("clipboard image encode failed: {e}");
+            self.toasts.error("Could not encode clipboard image");
             return;
         }
         let _ = self.insert_media_bytes(png_bytes, "png");
@@ -793,6 +1204,205 @@ impl App {
                 self.open_note(id);
                 self.close_palette();
             }
+            chrome::Action::CommitAlias(id, text) => {
+                self.commit_alias(id, text);
+            }
+            chrome::Action::DeleteNote(id) => {
+                self.delete_note(id);
+            }
+            chrome::Action::FindNext => {
+                self.find_next(false);
+            }
+            chrome::Action::FindPrevious => {
+                self.find_next(true);
+            }
+            chrome::Action::ReplaceOne => {
+                self.replace_one();
+            }
+            chrome::Action::ReplaceAll => {
+                self.replace_all();
+            }
+        }
+    }
+
+    // ---- in-note find/replace ---------------------------------------
+
+    /// Open the find bar with the query focused. Preserves the previous
+    /// query (handy for the common "glance, escape, refine" flow). If a
+    /// non-empty selection is in the editor, seed the query with it — the
+    /// natural "I just selected this, now find all of them" gesture.
+    fn open_find(&mut self) {
+        if self.find.open {
+            return;
+        }
+        self.find.open();
+        if let Some((lo, hi)) = self.editor.selection() {
+            let body = self.editor.body();
+            let lo = lo.min(body.len());
+            let hi = hi.min(body.len());
+            if hi > lo {
+                let selected = body[lo..hi].to_string();
+                // Only seed from single-line selections (no newlines), so an
+                // accidental select-all doesn't dump the whole note in.
+                if !selected.contains('\n') && selected.len() <= 64 {
+                    self.find.query = selected;
+                }
+            }
+        }
+        self.find_field = FindField::Query;
+        self.find.recompute(self.editor.body());
+        // Snap onto the first match past the caret so Enter starts moving.
+        self.snap_find_to_caret();
+    }
+
+    fn close_find(&mut self) {
+        self.find.close();
+        // Clear the selection if it was set by find navigation, so the user
+        // doesn't see a stale highlight. We can't perfectly tell whether the
+        // current selection was user-made or find-driven; conservative
+        // behavior is to leave it (the user might be mid-edit).
+    }
+
+    /// Advance the focused match. `reverse` flips direction. The focused
+    /// match becomes the editor selection so it's visibly emphasized, and
+    /// the scroll-follow code keeps it on screen.
+    fn find_next(&mut self, reverse: bool) {
+        let m = if reverse {
+            self.find.previous()
+        } else {
+            self.find.next()
+        };
+        if let Some((lo, hi)) = m {
+            self.editor.select_range(lo, hi);
+        }
+    }
+
+    /// Snap the focused match to the first one at or after the caret, so
+    /// opening find doesn't dump the user at match #1 when they're reading
+    /// midway through the document.
+    fn snap_find_to_caret(&mut self) {
+        let caret = self.editor.caret();
+        let idx = self
+            .find
+            .matches
+            .iter()
+            .position(|(lo, _)| *lo >= caret)
+            .or_else(|| {
+                // Wrap: if nothing's after the caret, the first match is
+                // closest.
+                if !self.find.matches.is_empty() {
+                    Some(0)
+                } else {
+                    None
+                }
+            });
+        self.find.current = idx.map(|i| i as i32).unwrap_or(-1);
+    }
+
+    /// Replace the focused match with `find.replace` and advance to the
+    /// next match.
+    fn replace_one(&mut self) {
+        if !self.find.open || self.find.matches.is_empty() {
+            return;
+        }
+        let idx = self.find.current as usize;
+        let Some(&(lo, hi)) = self.find.matches.get(idx) else {
+            return;
+        };
+        // Replace [lo, hi) in the editor with `replace`. The Editor API
+        // doesn't have a direct "replace selection", so set the selection
+        // and backspace + insert.
+        self.editor.select_range(lo, hi);
+        let replacement = self.find.replace.clone();
+        // `backspace` deletes the active selection; then insert.
+        if self.editor.backspace() {
+            self.editor.insert(&replacement);
+            self.note_edit();
+        }
+        // Recompute matches (the body changed) and try to land on the
+        // same logical position (next match past the new caret).
+        self.find.recompute(self.editor.body());
+        self.snap_find_to_caret();
+    }
+
+    /// Replace every match in the document with `find.replace`. Runs from
+    /// the end of the document backward so byte offsets stay valid as we
+    /// mutate. Reports the count via a toast.
+    fn replace_all(&mut self) {
+        if !self.find.open || self.find.matches.is_empty() {
+            return;
+        }
+        let replacement = self.find.replace.clone();
+        let matches: Vec<(usize, usize)> = self.find.matches.clone();
+        let mut count = 0usize;
+        // Walk in reverse so earlier byte offsets don't shift.
+        for (lo, hi) in matches.into_iter().rev() {
+            self.editor.select_range(lo, hi);
+            if self.editor.backspace() {
+                self.editor.insert(&replacement);
+                count += 1;
+            }
+        }
+        if count > 0 {
+            self.note_edit();
+            self.toasts.info(format!(
+                "Replaced {count} match{}",
+                if count == 1 { "" } else { "es" }
+            ));
+        }
+        self.find.recompute(self.editor.body());
+        self.snap_find_to_caret();
+    }
+
+    /// Handle a keystroke while the find bar is open. `field` is which
+    /// text input is focused.
+    fn handle_find_key(&mut self, key: &Key, text: Option<&str>) {
+        let buf = match self.find_field {
+            FindField::Query => &mut self.find.query,
+            FindField::Replace => &mut self.find.replace,
+        };
+        match key {
+            Key::Named(NamedKey::Escape) => {
+                self.close_find();
+            }
+            Key::Named(NamedKey::Enter) => {
+                // Shift+Enter = previous; plain Enter = next.
+                if self.find_field == FindField::Query {
+                    self.find_next(self.modifiers.shift_key());
+                } else {
+                    // Ctrl+Enter in replace field = replace one.
+                    if self.modifiers.control_key() {
+                        self.replace_one();
+                    }
+                }
+            }
+            Key::Named(NamedKey::Tab) => {
+                // Tab toggles fields; Shift+Tab reverses.
+                self.find_field =
+                    if self.modifiers.shift_key() || self.find_field == FindField::Replace {
+                        FindField::Query
+                    } else {
+                        FindField::Replace
+                    };
+            }
+            Key::Named(NamedKey::Backspace) => {
+                buf.pop();
+                if self.find_field == FindField::Query {
+                    self.find.recompute(self.editor.body());
+                    self.snap_find_to_caret();
+                }
+            }
+            _ => {
+                if let Some(t) = text {
+                    if !t.is_empty() && !t.chars().all(|c| c.is_control()) {
+                        buf.push_str(t);
+                        if self.find_field == FindField::Query {
+                            self.find.recompute(self.editor.body());
+                            self.snap_find_to_caret();
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -820,6 +1430,11 @@ impl App {
             dt
         };
 
+        // Drive the crash-recovery autosave once per frame. Cheap when
+        // nothing's dirty; debounced when the user is actively typing so
+        // we don't hit the disk on every keystroke.
+        self.tick_autosave();
+
         // --- 1. Build the chrome frame ------------------------------------
         let mut input = Input::default();
         input.set_display_size(logical_w, logical_h);
@@ -831,6 +1446,16 @@ impl App {
         }
         if self.pending_release {
             input.set_mouse_released(MouseButton::Left, true);
+        }
+        // Right mouse button edges drive context-menu open/close in flux-ui's
+        // overlay layer (and feed `f.response().right_clicked` for sidebar
+        // rows).
+        input.set_mouse_down(MouseButton::Right, self.right_mouse_down);
+        if self.pending_right_press {
+            input.set_mouse_pressed(MouseButton::Right, true);
+        }
+        if self.pending_right_release {
+            input.set_mouse_released(MouseButton::Right, true);
         }
         if self.ui_scroll != 0.0 {
             input.set_scroll(0.0, self.ui_scroll);
@@ -854,7 +1479,19 @@ impl App {
             let working_current = self.dirty.then_some(self.editor.note().id);
             let history_current = (!self.dirty).then_some(self.editor.note().id);
             let data_dir = self.data_dir.as_str();
+            let display_size = (logical_w, logical_h);
+            let save_state = if self.store.is_none() {
+                chrome::SaveState::InMemory
+            } else if self.dirty {
+                chrome::SaveState::Modified
+            } else {
+                chrome::SaveState::Saved
+            };
+            let (word_count, char_count) = count_words_and_chars(self.editor.body());
             let mut palette = std::mem::take(&mut self.palette);
+            let mut context_menu = std::mem::take(&mut self.context_menu);
+            let mut find = std::mem::take(&mut self.find);
+            let mut toasts = std::mem::take(&mut self.toasts);
             ui.frame(&input, |f| {
                 let mut st = chrome::ChromeState {
                     view: &mut view,
@@ -865,17 +1502,29 @@ impl App {
                     working_current,
                     history_current,
                     data_dir,
+                    display_size,
+                    save_state,
+                    word_count,
+                    char_count,
                     palette: &mut palette,
+                    context_menu: &mut context_menu,
+                    find: &mut find,
+                    toasts: &mut toasts,
                     actions: &mut actions,
                 };
                 chrome::build(f, &mut st);
             });
             self.palette = palette;
+            self.context_menu = context_menu;
+            self.find = find;
+            self.toasts = toasts;
         }
         self.view = view;
         self.update_cursor_icon();
         self.pending_press = false;
         self.pending_release = false;
+        self.pending_right_press = false;
+        self.pending_right_release = false;
         self.ui_scroll = 0.0;
 
         // Persist a settings change (theme/font/sidebar default).
@@ -924,13 +1573,19 @@ impl App {
         };
 
         // Upload any newly-referenced images before drawing (cached).
+        // The block parse is memoized on the body so a redraw without body
+        // changes (mouse moves, toasts, hover) doesn't re-parse the doc.
         if render_view == View::Editor {
-            for block in wisp_core::parse(self.editor.body()) {
+            if self.parsed_for_body != self.editor.body() {
+                self.parsed_for_body = self.editor.body().to_string();
+                self.parsed_blocks = wisp_core::parse(&self.parsed_for_body);
+            }
+            for block in &self.parsed_blocks {
                 if let wisp_core::Block::Image { src, .. } = block {
-                    if !gfx.images.contains(&src) {
+                    if !gfx.images.contains(src) {
                         if let Some(store) = self.store.as_ref() {
-                            if let Ok(bytes) = store.read_media(&src) {
-                                let _ = gfx.images.load(&gfx.device, &src, &bytes);
+                            if let Ok(bytes) = store.read_media(src) {
+                                let _ = gfx.images.load(&gfx.device, src, &bytes);
                             }
                         }
                     }
@@ -950,13 +1605,21 @@ impl App {
                 // this region; flux-text reads the live transform scale so the
                 // glyphs stay crisp, and the canvas returns to identity for the
                 // flux-ui chrome, which applies its own scale.
-                let preedit = self
-                    .ime_preedit
-                    .as_ref()
-                    .map(|(t, c)| page::Preedit { text: t.as_str(), caret: *c });
+                let preedit = self.ime_preedit.as_ref().map(|(t, c)| page::Preedit {
+                    text: t.as_str(),
+                    caret: *c,
+                });
                 gfx.canvas.save();
                 gfx.canvas.scale(scale, scale);
                 gfx.canvas.translate(sidebar_w, 0.0);
+                // Build find highlights from the live find state: every
+                // match in a soft accent; the current match in a stronger
+                // shade so the user sees where Enter will land.
+                let highlights: Vec<page::Highlight> = if self.find.open {
+                    self.find.highlights_for(theme).iter().copied().collect()
+                } else {
+                    Vec::new()
+                };
                 metrics = Some(page::paint_note(
                     &gfx.canvas,
                     &gfx.engine,
@@ -965,6 +1628,7 @@ impl App {
                     Some(self.editor.caret()),
                     self.editor.selection(),
                     preedit,
+                    &highlights,
                     &gfx.images,
                     editor_w,
                     self.scroll_y,
@@ -979,7 +1643,9 @@ impl App {
                     &gfx.canvas,
                     theme,
                     editor_w,
-                    logical_h,
+                    // Reserve STATUS_BAR_H at the bottom so the scrollbar
+                    // ends at the status bar's top edge, not the window's.
+                    (logical_h - chrome::STATUS_BAR_H).max(1.0),
                     self.content_height,
                     self.scroll_y,
                 );
@@ -993,7 +1659,9 @@ impl App {
 
         // Clamp scroll and keep the caret in view; repaint if it moved.
         if let Some(m) = metrics {
-            let max_scroll = (m.content_height + page::MARGIN - logical_h).max(0.0);
+            // Effective editor viewport: window minus the status bar.
+            let editor_h = (logical_h - chrome::STATUS_BAR_H).max(1.0);
+            let max_scroll = (m.content_height + page::MARGIN - editor_h).max(0.0);
             let mut ns = self.scroll_y.clamp(0.0, max_scroll);
             // Only auto-scroll to keep the caret in view when the caret
             // actually moved since the last paint. Otherwise wheel/scrollbar
@@ -1004,8 +1672,8 @@ impl App {
                     let margin = page::MARGIN * 0.5;
                     if cy < ns + margin {
                         ns = (cy - margin).max(0.0);
-                    } else if cy + m.caret_h > ns + logical_h - margin {
-                        ns = cy + m.caret_h + margin - logical_h;
+                    } else if cy + m.caret_h > ns + editor_h - margin {
+                        ns = cy + m.caret_h + margin - editor_h;
                     }
                 }
             }
@@ -1037,8 +1705,10 @@ impl App {
             }
             // Cache the viewport + content heights so the wheel handler can
             // clamp scroll immediately, without waiting for the next paint.
+            // The viewport excludes the status bar so scroll-bottom never
+            // hides the last line behind it.
             self.content_height = m.content_height;
-            self.viewport_height = logical_h;
+            self.viewport_height = (logical_h - chrome::STATUS_BAR_H).max(1.0);
             self.last_caret = self.editor.caret();
         }
 
@@ -1058,7 +1728,7 @@ impl ApplicationHandler for App {
         let window = match event_loop.create_window(attrs) {
             Ok(w) => w,
             Err(e) => {
-                eprintln!("wisp: failed to create window: {e}");
+                log::error!("failed to create window: {e}");
                 event_loop.exit();
                 return;
             }
@@ -1066,7 +1736,7 @@ impl ApplicationHandler for App {
         match self.init_gfx(&window) {
             Ok(gfx) => self.gfx = Some(gfx),
             Err(e) => {
-                eprintln!("wisp: GPU init failed: {e}");
+                log::error!("GPU init failed: {e}");
                 event_loop.exit();
                 return;
             }
@@ -1129,12 +1799,9 @@ impl ApplicationHandler for App {
                             .min(track_h);
                         let span = (track_h - thumb_h).max(1.0);
                         let mouse_y_in_editor = self.cursor.1;
-                        let new_thumb_y = (mouse_y_in_editor - grab).clamp(
-                            SCROLLBAR_MARGIN,
-                            SCROLLBAR_MARGIN + span,
-                        );
-                        let new_scroll =
-                            ((new_thumb_y - SCROLLBAR_MARGIN) / span) * max_scroll;
+                        let new_thumb_y = (mouse_y_in_editor - grab)
+                            .clamp(SCROLLBAR_MARGIN, SCROLLBAR_MARGIN + span);
+                        let new_scroll = ((new_thumb_y - SCROLLBAR_MARGIN) / span) * max_scroll;
                         if (new_scroll - self.scroll_y).abs() > 0.5 {
                             self.scroll_y = new_scroll;
                             if let Some(w) = self.window.as_ref() {
@@ -1155,8 +1822,8 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
-                if button == WinitButton::Left {
-                    match state {
+                match button {
+                    WinitButton::Left => match state {
                         ElementState::Pressed => {
                             self.mouse_down = true;
                             self.pending_press = true;
@@ -1165,8 +1832,7 @@ impl ApplicationHandler for App {
                             // when the click lands on the empty track.
                             if self.cursor_on_scrollbar_track() {
                                 if let Some((tx, ty, tw, th)) = self.scroll_thumb {
-                                    let sidebar_w =
-                                        chrome::sidebar_width(self.sidebar_expanded);
+                                    let sidebar_w = chrome::sidebar_width(self.sidebar_expanded);
                                     let local_x = self.cursor.0 - sidebar_w;
                                     let local_y = self.cursor.1;
                                     let on_thumb = local_x >= tx - 2.0
@@ -1188,50 +1854,76 @@ impl ApplicationHandler for App {
                                         } else {
                                             viewport * 0.8
                                         };
-                                        let max_scroll = (self.content_height
-                                            + page::MARGIN
+                                        let max_scroll = (self.content_height + page::MARGIN
                                             - self.viewport_height)
                                             .max(0.0);
-                                        let proposed =
-                                            (self.scroll_y - dy).clamp(0.0, max_scroll);
+                                        let proposed = (self.scroll_y - dy).clamp(0.0, max_scroll);
                                         if (proposed - self.scroll_y).abs() > 0.5 {
                                             self.scroll_y = proposed;
                                         }
                                     }
                                 }
                             } else if self.cursor_over_editor() {
-                                if let Some(caret) = self.editor_click_caret() {
-                                    let now = Instant::now();
-                                    // Count consecutive clicks within 500ms
-                                    // and ~5px of the last one: 1 → 2 → 3 → 1…
-                                    let count = match self.last_click {
-                                        Some((t, p, n))
-                                            if now.duration_since(t).as_millis() < 500
-                                                && (p.0 - self.cursor.0).abs() < 5.0
-                                                && (p.1 - self.cursor.1).abs() < 5.0 =>
+                                // Finalize any active IME preedit before
+                                // placing the caret — clicking away from the
+                                // composition is an implicit commit.
+                                if let Some((preedit_text, _)) = self.ime_preedit.take() {
+                                    if !preedit_text.is_empty() {
+                                        self.editor.insert(&preedit_text);
+                                        self.note_edit();
+                                        self.ime_manual_commit = Some(preedit_text);
+                                    }
+                                }
+                                // Ctrl/Cmd-click on a [[wikilink]] jumps to the
+                                // target note (resolved by alias or derived
+                                // title). Plain click falls through to the
+                                // normal caret-placement path so the user
+                                // can still edit the link text.
+                                let mut opened_link = false;
+                                if self.modifiers.control_key() || self.modifiers.super_key() {
+                                    if let Some(caret) = self.editor_click_caret() {
+                                        if let Some(target) =
+                                            wisp_core::wikilink_at(self.editor.body(), caret)
                                         {
-                                            (n % 3) + 1
-                                        }
-                                        _ => 1,
-                                    };
-                                    match count {
-                                        2 => {
-                                            // Double-click: select word; allow
-                                            // further drag to extend.
-                                            self.editor.select_word_at(caret);
-                                            self.drag_selecting = true;
-                                        }
-                                        3 => {
-                                            // Triple-click: select line.
-                                            self.editor.select_line_at(caret);
-                                            self.drag_selecting = true;
-                                        }
-                                        _ => {
-                                            self.editor.set_caret(caret);
-                                            self.drag_selecting = true;
+                                            self.open_note_by_name(&target);
+                                            opened_link = true;
                                         }
                                     }
-                                    self.last_click = Some((now, self.cursor, count));
+                                }
+                                if !opened_link {
+                                    if let Some(caret) = self.editor_click_caret() {
+                                        let now = Instant::now();
+                                        // Count consecutive clicks within 500ms
+                                        // and ~5px of the last one: 1 → 2 → 3 → 1…
+                                        let count = match self.last_click {
+                                            Some((t, p, n))
+                                                if now.duration_since(t).as_millis() < 500
+                                                    && (p.0 - self.cursor.0).abs() < 5.0
+                                                    && (p.1 - self.cursor.1).abs() < 5.0 =>
+                                            {
+                                                (n % 3) + 1
+                                            }
+                                            _ => 1,
+                                        };
+                                        match count {
+                                            2 => {
+                                                // Double-click: select word; allow
+                                                // further drag to extend.
+                                                self.editor.select_word_at(caret);
+                                                self.drag_selecting = true;
+                                            }
+                                            3 => {
+                                                // Triple-click: select line.
+                                                self.editor.select_line_at(caret);
+                                                self.drag_selecting = true;
+                                            }
+                                            _ => {
+                                                self.editor.set_caret(caret);
+                                                self.drag_selecting = true;
+                                            }
+                                        }
+                                        self.last_click = Some((now, self.cursor, count));
+                                    }
                                 }
                             } else {
                                 self.drag_selecting = false;
@@ -1243,10 +1935,21 @@ impl ApplicationHandler for App {
                             self.drag_selecting = false;
                             self.scroll_drag = None;
                         }
-                    }
-                    if let Some(w) = self.window.as_ref() {
-                        w.request_redraw();
-                    }
+                    },
+                    WinitButton::Right => match state {
+                        ElementState::Pressed => {
+                            self.right_mouse_down = true;
+                            self.pending_right_press = true;
+                        }
+                        ElementState::Released => {
+                            self.right_mouse_down = false;
+                            self.pending_right_release = true;
+                        }
+                    },
+                    _ => {}
+                }
+                if let Some(w) = self.window.as_ref() {
+                    w.request_redraw();
                 }
             }
             WindowEvent::Ime(ime) => {
@@ -1258,8 +1961,13 @@ impl ApplicationHandler for App {
                 match ime {
                     Ime::Enabled | Ime::Disabled => {
                         self.ime_preedit = None;
+                        self.ime_manual_commit = None;
                     }
                     Ime::Preedit(text, caret) => {
+                        // A new Preedit means the IME started (or continues)
+                        // a composition — clear any pending manual-commit
+                        // guard so we don't drop a legitimate future Commit.
+                        self.ime_manual_commit = None;
                         if text.is_empty() {
                             self.ime_preedit = None;
                         } else {
@@ -1268,10 +1976,22 @@ impl ApplicationHandler for App {
                     }
                     Ime::Commit(s) => {
                         self.ime_preedit = None;
-                        if !s.is_empty() {
+                        // If we manually committed the preedit text earlier
+                        // (because the user pressed a key the IME didn't
+                        // consume), skip the IME's own Commit for the same
+                        // text to avoid double-insertion. If the text
+                        // differs, the IME committed a real candidate —
+                        // insert it.
+                        if let Some(expected) = self.ime_manual_commit.take() {
+                            if expected == s {
+                                // Same text we already inserted — done.
+                            } else if !s.is_empty() {
+                                self.editor.insert(&s);
+                                self.note_edit();
+                            }
+                        } else if !s.is_empty() {
                             self.editor.insert(&s);
-                            self.dirty = true;
-                            self.sync_current_working_note();
+                            self.note_edit();
                         }
                     }
                 }
@@ -1281,11 +2001,96 @@ impl ApplicationHandler for App {
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.state == ElementState::Pressed {
+                    // While the IME is composing (preedit active), swallow
+                    // non-shortcut key events so they don't reach the
+                    // editor. This is critical for arrow keys, Backspace,
+                    // and other movement/editing keys: the user expects
+                    // them to navigate *within* the preedit (the IME's
+                    // internal caret), not to move the editor's body
+                    // caret. The IME receives these keys through its own
+                    // platform path (Wayland text-input-v3, XIM, etc.)
+                    // and responds with updated Preedit events carrying
+                    // the new caret position within the composition.
+                    //
+                    // Ctrl/Cmd shortcuts (Ctrl+S, Ctrl+F, …) and bare
+                    // modifier presses are exempt — they don't interfere
+                    // with the composition and the user expects them to
+                    // work normally. Escape cancels the preedit.
+                    if self.ime_preedit.is_some() {
+                        let is_shortcut =
+                            self.modifiers.control_key() || self.modifiers.super_key();
+                        let is_modifier_only = matches!(
+                            event.logical_key,
+                            Key::Named(
+                                NamedKey::Shift
+                                    | NamedKey::Control
+                                    | NamedKey::Alt
+                                    | NamedKey::Super
+                            )
+                        );
+                        if is_shortcut || is_modifier_only {
+                            // Fall through to normal handling below.
+                        } else if matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
+                            // Cancel the composition. The IME will send
+                            // Preedit("") to confirm.
+                            self.ime_preedit = None;
+                            self.ime_manual_commit = None;
+                            if let Some(w) = self.window.as_ref() {
+                                w.request_redraw();
+                            }
+                            return;
+                        } else {
+                            // Swallow the key — the IME handles it. Don't
+                            // move the editor caret, don't commit, don't
+                            // insert. The preedit stays as-is until the
+                            // IME sends an update.
+                            if let Some(w) = self.window.as_ref() {
+                                w.request_redraw();
+                            }
+                            return;
+                        }
+                    }
                     // The note-switcher palette takes over all keystrokes
                     // while open: arrows + Enter navigate, Escape closes,
                     // printable text extends the query, Backspace edits.
                     if self.palette.open {
                         self.handle_palette_key(&event.logical_key, event.text.as_deref());
+                        if let Some(w) = self.window.as_ref() {
+                            w.request_redraw();
+                        }
+                        return;
+                    }
+                    // The in-note find bar captures most keystrokes while
+                    // open: printable text and Backspace edit the focused
+                    // field (query or replace), Enter/Shift+Enter jump
+                    // between matches, Escape closes. Global shortcuts like
+                    // Ctrl+S still need to work, so we only swallow non-Ctrl
+                    // keys here and let Ctrl-prefixed keys fall through to
+                    // the regular handler.
+                    if self.find.open && !self.modifiers.control_key() {
+                        self.handle_find_key(&event.logical_key, event.text.as_deref());
+                        if let Some(w) = self.window.as_ref() {
+                            w.request_redraw();
+                        }
+                        return;
+                    }
+                    // The context menu's alias editor captures keystrokes
+                    // while the menu is in editing mode: printable text and
+                    // Backspace edit the buffer, Enter commits, Escape
+                    // cancels. When the menu is open but not editing, let
+                    // Escape dismiss it (matching the overlay layer's own
+                    // dismissal, but as a fallback when the focus model
+                    // misses the key) and swallow all other keys so they
+                    // don't leak into the editor underneath.
+                    if self.context_menu.is_open() {
+                        if self.context_menu.editing {
+                            self.handle_context_menu_key(&event.logical_key, event.text.as_deref());
+                        } else if matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
+                            self.context_menu.close();
+                            if let Some(ui) = self.ui.as_mut() {
+                                ui.overlay_close(chrome::CTX_MENU_ID);
+                            }
+                        }
                         if let Some(w) = self.window.as_ref() {
                             w.request_redraw();
                         }
@@ -1304,9 +2109,47 @@ impl ApplicationHandler for App {
                         } else {
                             self.open_palette();
                         }
-                    } else if self.is_ctrl_shortcut(&event.logical_key, "a")
+                    } else if self.is_ctrl_shortcut(&event.logical_key, "f")
                         && self.view == View::Editor
                     {
+                        // Ctrl+F opens the in-note find bar; if already open,
+                        // focus the query field.
+                        if self.find.open {
+                            self.find_field = FindField::Query;
+                        } else {
+                            self.open_find();
+                        }
+                    } else if self.is_ctrl_shortcut(&event.logical_key, "h")
+                        && self.view == View::Editor
+                    {
+                        // Ctrl+H toggles the replace row (and opens find if
+                        // closed, since replace without find is meaningless).
+                        if !self.find.open {
+                            self.open_find();
+                        }
+                        self.find.show_replace = !self.find.show_replace;
+                        if self.find.show_replace {
+                            self.find_field = FindField::Replace;
+                        }
+                    } else if self.is_ctrl_shortcut(&event.logical_key, "g")
+                        && self.view == View::Editor
+                    {
+                        // Ctrl+G / Ctrl+Shift+G: next/prev find match (works
+                        // whether or not the bar is open, using the last
+                        // query).
+                        if !self.find.open {
+                            self.open_find();
+                        }
+                        self.find_next(self.modifiers.shift_key());
+                    } else if self.is_ctrl_shortcut(&event.logical_key, "a")
+                        && self.view == View::Editor
+                        && !self.find.open
+                    {
+                        // Disable Ctrl+A select-all while the find bar is
+                        // open so the user can select-all inside the query
+                        // field instead. (Our find input is hand-rolled; the
+                        // pragmatic compromise is to just route Ctrl+A to
+                        // the editor only when find is closed.)
                         self.editor.select_all();
                     } else if self.is_ctrl_shortcut(&event.logical_key, "c")
                         && self.view == View::Editor
@@ -1331,16 +2174,14 @@ impl ApplicationHandler for App {
                                 )))
                     {
                         if self.editor.redo() {
-                            self.dirty = true;
-                            self.sync_current_working_note();
+                            self.note_edit();
                         }
                     } else if self.is_ctrl_shortcut(&event.logical_key, "z")
                         && self.view == View::Editor
                         && !self.modifiers.shift_key()
                     {
                         if self.editor.undo() {
-                            self.dirty = true;
-                            self.sync_current_working_note();
+                            self.note_edit();
                         }
                     } else if matches!(event.logical_key, Key::Named(NamedKey::Escape))
                         && self.view == View::Settings
@@ -1349,8 +2190,7 @@ impl ApplicationHandler for App {
                     } else if self.view == View::Editor {
                         let changed = self.handle_key(&event.logical_key, event.text.as_deref());
                         if changed {
-                            self.dirty = true;
-                            self.sync_current_working_note();
+                            self.note_edit();
                         }
                     }
                     if let Some(w) = self.window.as_ref() {
@@ -1401,14 +2241,49 @@ impl ApplicationHandler for App {
                         w.request_redraw();
                     }
                 } else {
-                    eprintln!(
-                        "wisp: ignored dropped file {} (not a png/jpg image)",
+                    log::warn!(
+                        "ignored dropped file {} (not a png/jpg image)",
                         path.display()
                     );
+                    self.toasts
+                        .warn("Only PNG/JPG images can be dropped into a note");
                 }
             }
             WindowEvent::RedrawRequested => self.redraw(),
             _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // While the editor has pending autosave work, schedule a wake-up at
+        // the debounce deadline so the draft actually gets written. Without
+        // this, `ControlFlow::Wait` would sleep until the next input event
+        // and a user who steps away mid-edit could lose up to that long.
+        use std::time::{Duration, Instant};
+        let next = self.last_edit_at.and_then(|last| {
+            if self.autosave_done_since_last_edit {
+                None
+            } else {
+                let deadline = last + AUTOSAVE_DELAY;
+                // Add a tiny grace so we don't tight-loop on the boundary.
+                Some(deadline + Duration::from_millis(50))
+            }
+        });
+        // Also wake periodically to let toasts expire (so their final frame
+        // is dropped on time even without input). 1s is plenty.
+        let toast_deadline = if !self.toasts.is_empty() {
+            Some(Instant::now() + Duration::from_secs(1))
+        } else {
+            None
+        };
+        let deadline = match (next, toast_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        if let Some(deadline) = deadline {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+        } else {
+            event_loop.set_control_flow(ControlFlow::Wait);
         }
     }
 }
@@ -1416,6 +2291,10 @@ impl ApplicationHandler for App {
 /// Open the window and run until the user closes it.
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let event_loop = EventLoop::new()?;
+    // `Wait` (the default) sleeps until input arrives; we upgrade to
+    // `WaitUntil` while the editor has pending autosave work so the
+    // debounce timer can fire even without user interaction. See
+    // [`App::about_to_wait`] for the per-frame deadline computation.
     event_loop.set_control_flow(ControlFlow::Wait);
     let mut app = App::from_store();
     event_loop.run_app(&mut app)?;

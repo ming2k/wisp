@@ -96,17 +96,37 @@ pub fn parse(body: &str) -> Vec<Block> {
 
 /// An inline run of text with its active styling. Produced by
 /// [`inline_spans`]; the renderer draws these left-to-right and applies bold /
-/// code styling, hiding the `**` / `` ` `` markers.
+/// code styling, hiding the `**` / `` ` `` markers. A wikilink
+/// (`[[target]]`) becomes a span with `link = Some(target)`, drawn as a
+/// clickable link.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Span {
     pub text: String,
     pub bold: bool,
     pub code: bool,
+    /// When set, this span is a wikilink (`[[target]]`) and the renderer
+    /// should draw it as a link (accent colour + underline). `text` is the
+    /// visible label (currently equal to the target — aliases-as-label come
+    /// later).
+    pub link: Option<String>,
+}
+
+impl Span {
+    /// Plain-text span with no styling.
+    pub fn plain(text: impl Into<String>) -> Self {
+        Span {
+            text: text.into(),
+            bold: false,
+            code: false,
+            link: None,
+        }
+    }
 }
 
 /// Split a line into styled inline spans, hiding `**bold**` and `` `code` ``
-/// markers. Unmatched markers are treated as literal text, so partial input
-/// while typing never corrupts the line.
+/// markers and recognising `[[wikilink]]` targets. Unmatched markers are
+/// treated as literal text, so partial input while typing never corrupts the
+/// line.
 pub fn inline_spans(line: &str) -> Vec<Span> {
     let bytes = line.as_bytes();
     let mut spans: Vec<Span> = Vec::new();
@@ -121,6 +141,7 @@ pub fn inline_spans(line: &str) -> Vec<Span> {
                 text: std::mem::take(buf),
                 bold,
                 code,
+                link: None,
             });
         }
     };
@@ -139,6 +160,27 @@ pub fn inline_spans(line: &str) -> Vec<Span> {
                 push(&mut spans, &mut buf, false, true);
                 i = close + 1;
                 continue;
+            }
+        }
+        // Wikilink: `[[target]]`. Matches when not inside bold or code so
+        // `**[[x]]**` etc. work naturally. Emit a single link span; the
+        // visible text equals the target.
+        if !code && bytes[i] == b'[' && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            if let Some(close) = find_double_close(bytes, i + 2) {
+                let target = &line[i + 2..close];
+                // Reject empty targets and targets with newlines (wikilinks
+                // are single-line by construction).
+                if !target.is_empty() && !target.contains('\n') {
+                    push(&mut spans, &mut buf, bold, code);
+                    spans.push(Span {
+                        text: target.to_string(),
+                        bold,
+                        code: false,
+                        link: Some(target.to_string()),
+                    });
+                    i = close + 2;
+                    continue;
+                }
             }
         }
         if !code && i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'*' {
@@ -161,6 +203,67 @@ pub fn inline_spans(line: &str) -> Vec<Span> {
     }
     push(&mut spans, &mut buf, bold, code);
     spans
+}
+
+/// Find the position of `]]` in `bytes`, starting at `from`. Used to close
+/// a `[[wikilink]]`.
+fn find_double_close(bytes: &[u8], from: usize) -> Option<usize> {
+    let mut j = from;
+    while j + 1 < bytes.len() {
+        if bytes[j] == b']' && bytes[j + 1] == b']' {
+            return Some(j);
+        }
+        j += 1;
+    }
+    None
+}
+
+/// If `byte_offset` sits inside a `[[target]]` in `body`, return the target.
+/// Used by the editor's click handler to turn Ctrl/Cmd-click on a wikilink
+/// into a note jump. The offset is interpreted in **source** byte
+/// coordinates (matching `Editor::caret` / `hit_test_note`'s click mapping).
+/// Wikilinks don't span newlines, so the scan is per-line.
+pub fn wikilink_at(body: &str, byte_offset: usize) -> Option<String> {
+    let bytes = body.as_bytes();
+    if byte_offset > bytes.len() {
+        return None;
+    }
+    // Find the line bounds containing byte_offset.
+    let mut line_start = 0;
+    for line in body.split_inclusive('\n') {
+        let line_end = line_start + line.len();
+        if byte_offset <= line_end {
+            // Scan this line's source bytes for `[[ ... ]]`.
+            let mut i = line_start;
+            while i + 1 < line_end.min(bytes.len()) {
+                if bytes[i] == b'[' && bytes[i + 1] == b'[' {
+                    // Look for `]]` after position i+2.
+                    let mut j = i + 2;
+                    while j + 1 < line_end.min(bytes.len()) {
+                        if bytes[j] == b']' && bytes[j + 1] == b']' {
+                            // Found a `[[ ... ]]` spanning [i, j+2).
+                            let target_bytes = &body[i + 2..j];
+                            if !target_bytes.is_empty() && byte_offset > i && byte_offset <= j + 2 {
+                                return Some(target_bytes.to_string());
+                            }
+                            // Move past this match to keep scanning.
+                            i = j + 2;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if i <= j {
+                        i = j + 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            return None;
+        }
+        line_start = line_end;
+    }
+    None
 }
 
 fn find_byte(bytes: &[u8], from: usize, b: u8) -> Option<usize> {
@@ -326,6 +429,16 @@ mod tests {
             text: text.into(),
             bold,
             code,
+            link: None,
+        }
+    }
+
+    fn link(target: &str) -> Span {
+        Span {
+            text: target.into(),
+            bold: false,
+            code: false,
+            link: Some(target.into()),
         }
     }
 
@@ -357,6 +470,56 @@ mod tests {
             inline_spans("just text"),
             vec![span("just text", false, false)]
         );
+    }
+
+    #[test]
+    fn inline_wikilink_emits_link_span() {
+        assert_eq!(
+            inline_spans("see [[Project X]] for more"),
+            vec![
+                span("see ", false, false),
+                link("Project X"),
+                span(" for more", false, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn unmatched_brackets_are_literal() {
+        // Lone `[[` with no closing `]]` stays text.
+        assert_eq!(
+            inline_spans("hello [[world"),
+            vec![span("hello [[world", false, false)]
+        );
+        // Empty target isn't a link.
+        assert_eq!(
+            inline_spans("see [[]] now"),
+            vec![span("see [[]] now", false, false)]
+        );
+    }
+
+    #[test]
+    fn wikilinks_do_not_trigger_inside_code() {
+        // Inside an inline code span, `[[x]]` is literal.
+        let spans = inline_spans("`[[not a link]]`");
+        assert_eq!(spans.len(), 1);
+        assert!(spans[0].code);
+        assert!(spans[0].link.is_none());
+    }
+
+    #[test]
+    fn wikilink_at_finds_target_under_caret() {
+        let body = "intro\nsee [[Project X]] for [[Y]]\nafter";
+        // Caret inside "Project X" — its line starts at byte 6 ("intro\n"),
+        // and "see " is 4 bytes, "[[" is 2, so "Project X" spans bytes
+        // 12..=21.
+        assert_eq!(wikilink_at(body, 15), Some("Project X".into()));
+        // Inside the second link on the same line.
+        assert_eq!(wikilink_at(body, 30), Some("Y".into()));
+        // Caret on plain text.
+        assert_eq!(wikilink_at(body, 2), None);
+        // Caret on another line entirely.
+        assert_eq!(wikilink_at(body, 100), None);
     }
 
     #[test]

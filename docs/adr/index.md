@@ -10,3 +10,4 @@ supersedes the old one. New ADRs start from [the template](template.md).
 | [0002](0002-plain-markdown-managed-store.md) | Notes are plain Markdown in an auto-managed store | Accepted |
 | [0003](0003-active-line-reveals-markup.md) | The caret's line reveals raw Markdown | Accepted |
 | [0004](0004-own-flux-text-bindings.md) | wisp owns the flux-text Rust bindings | Accepted |
+| [0005](0005-aliases-sidecar.md) | Aliases are a sidecar file at the store root | Accepted |
