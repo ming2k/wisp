@@ -7,7 +7,7 @@
     <key>CFBundleExecutable</key>
     <string>wisp</string>
     <key>CFBundleIdentifier</key>
-    <string>app.wisp.wisp</string>
+    <string>com.hihusky.wisp</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>

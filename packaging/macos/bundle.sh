@@ -33,7 +33,7 @@ echo "wisp bundle: building ${APP_DIR}"
 mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
 cp "${BIN_PATH}" "${APP_DIR}/Contents/MacOS/${APP_NAME}"
 cp packaging/macos/Info.plist "${APP_DIR}/Contents/Info.plist"
-cp packaging/linux/wisp.svg "${APP_DIR}/Contents/Resources/${APP_NAME}.svg"
+cp packaging/linux/com.hihusky.wisp.svg "${APP_DIR}/Contents/Resources/${APP_NAME}.svg"
 
 # Validate the plist (catches typos before the OS rejects it).
 plutil -lint "${APP_DIR}/Contents/Info.plist" >/dev/null

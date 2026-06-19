@@ -5,7 +5,7 @@
 //! [`TextEngine::frame_reset`] once per frame, then [`TextEngine::draw`] for
 //! each run; [`TextEngine::measure`] is available for layout without painting.
 
-pub use flux_text::{Metrics, Style, XRange};
+pub use flux_text::{Family, Metrics, Style, XRange};
 
 use crate::color::Rgba;
 
@@ -30,6 +30,13 @@ impl TextEngine {
     /// Set the device-pixel scale (HiDPI). Call when the surface scale changes.
     pub fn set_scale(&self, scale: f32) {
         self.text.set_scale(scale);
+    }
+
+    /// Set the family that `Family::FLUX_TEXT_FAMILY_DEFAULT` resolves to.
+    /// Applied engine-wide; every style that does not pin a family itself
+    /// (i.e. all body text) picks this up.
+    pub fn set_default_family(&self, family: Family) {
+        self.text.set_default_family(family);
     }
 
     /// Reclaim the glyph-quad scratch. Call once at the top of each frame,

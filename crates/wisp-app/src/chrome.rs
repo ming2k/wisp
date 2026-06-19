@@ -10,8 +10,13 @@
 
 use flux_ui::{Align, Color, Frame, Icon, LayoutOpts, OverlayOpts, Rect, TextBuf, Theme};
 
-use wisp_core::settings::{MAX_FONT_SIZE, MIN_FONT_SIZE};
-use wisp_core::{NoteId, Settings};
+use std::collections::HashMap;
+
+use wisp_core::settings::{
+    MAX_FONT_SIZE, MAX_LINE_HEIGHT, MAX_PAGE_WIDTH, MAX_TAB_WIDTH, MIN_FONT_SIZE,
+    MIN_LINE_HEIGHT, MIN_PAGE_WIDTH, MIN_TAB_WIDTH,
+};
+use wisp_core::{FontFamily, NoteId, Settings, StartupMode, ThemeMode};
 
 use crate::page::Highlight;
 use crate::toasts::{Level, Toasts};
@@ -112,6 +117,13 @@ pub enum Action {
     ToggleSidebar,
     /// Remove `id` from this window's Working set.
     CloseWorkingNote(NoteId),
+    /// Confirm-dialog result: save `id` then close it from Working.
+    ConfirmCloseSave(NoteId),
+    /// Confirm-dialog result: close `id` from Working without saving
+    /// (discards the in-memory edits and any crash-recovery draft).
+    ConfirmCloseDiscard(NoteId),
+    /// Confirm-dialog result: dismiss the dialog, keep the note open.
+    ConfirmCloseCancel,
     /// Move `id` from active notes into the store trash.
     TrashNote(NoteId),
     /// Find bar: advance to the next match.
@@ -122,6 +134,15 @@ pub enum Action {
     ReplaceOne,
     /// Find bar: replace every match with the current `replace` text.
     ReplaceAll,
+    /// Settings page: commit the in-progress draft to live settings + disk,
+    /// then leave the page.
+    SettingsSave,
+    /// Settings page: discard the draft (revert to the saved values) and
+    /// leave the page.
+    SettingsCancel,
+    /// Settings page: reset the draft to `Settings::default()` without
+    /// leaving the page (Save/Cancel still decide whether it sticks).
+    SettingsReset,
 }
 
 /// One note row rendered by the sidebar. `alias` overrides `title` when shown.
@@ -181,7 +202,6 @@ impl Default for PaletteState {
 pub struct SidebarSearch {
     pub open: bool,
     pub query: String,
-    preedit: String,
     focused: bool,
 }
 
@@ -190,7 +210,6 @@ impl SidebarSearch {
         SidebarSearch {
             open: false,
             query: String::new(),
-            preedit: String::new(),
             focused: false,
         }
     }
@@ -198,7 +217,6 @@ impl SidebarSearch {
     pub fn close(&mut self) {
         self.open = false;
         self.query.clear();
-        self.preedit.clear();
         self.focused = false;
     }
 
@@ -208,34 +226,10 @@ impl SidebarSearch {
 
     pub fn blur(&mut self) {
         self.focused = false;
-        self.clear_preedit();
     }
 
     pub fn is_focused(&self) -> bool {
         self.focused
-    }
-
-    pub fn is_composing(&self) -> bool {
-        !self.preedit.is_empty()
-    }
-
-    pub fn set_preedit(&mut self, text: String) {
-        self.preedit = text;
-    }
-
-    pub fn clear_preedit(&mut self) {
-        self.preedit.clear();
-    }
-
-    pub fn commit_preedit(&mut self, text: &str) {
-        self.query.push_str(text);
-        self.clear_preedit();
-    }
-
-    fn display_query(&self) -> String {
-        let mut text = self.query.clone();
-        text.push_str(&self.preedit);
-        text
     }
 }
 
@@ -285,26 +279,10 @@ mod sidebar_search_tests {
         let mut s = SidebarSearch::new();
         s.open = true;
         s.query = "abc".into();
-        s.set_preedit("临".into());
         s.close();
         assert!(!s.open);
         assert!(s.query.is_empty());
-        assert!(!s.is_composing());
         assert!(!s.is_focused());
-    }
-
-    #[test]
-    fn preedit_displays_until_commit() {
-        let mut s = SidebarSearch::new();
-        s.query = "foo".into();
-        s.set_preedit("临".into());
-        assert_eq!(s.display_query(), "foo临");
-        assert!(s.is_composing());
-
-        s.commit_preedit("时");
-        assert_eq!(s.query, "foo时");
-        assert_eq!(s.display_query(), "foo时");
-        assert!(!s.is_composing());
     }
 
     #[test]
@@ -314,11 +292,9 @@ mod sidebar_search_tests {
         assert!(!s.is_focused());
         s.focus();
         assert!(s.is_focused());
-        s.set_preedit("临".into());
         s.blur();
         assert!(s.open);
         assert!(!s.is_focused());
-        assert!(!s.is_composing());
     }
 }
 
@@ -449,6 +425,65 @@ impl ContextMenuState {
 }
 
 impl Default for ContextMenuState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// "Save changes before closing?" confirm dialog state. Rendered by chrome as
+/// a centred modal overlay ([`build_confirm_dialog`]); the host opens it from
+/// `apply_action(CloseWorkingNote)` when the targeted Working note is dirty.
+///
+/// The dialog is a true modal: the overlay layer is sized to the whole window
+/// (see `build_confirm_dialog`) so flux-ui eclipses all base widgets and there
+/// is no click-outside dismissal — the user must pick a button (or press Esc,
+/// handled by the host, which cancels).
+pub struct ConfirmCloseState {
+    /// `Some(id)` while the dialog is asking what to do with note `id`.
+    pub pending_id: Option<NoteId>,
+    /// Display title of the pending note, shown in the message. Captured when
+    /// the dialog opens so chrome doesn't need to look it up.
+    pub title: String,
+    /// Set when the host opens the dialog; chrome consumes it to call
+    /// `overlay_open` from the same scope that renders the overlay (so the
+    /// hashed overlay id matches — same model as [`ContextMenuState`]).
+    pub open_overlay: bool,
+    /// Set by a dialog button to tear the overlay down this frame.
+    pub close_overlay: bool,
+}
+
+impl ConfirmCloseState {
+    pub fn new() -> Self {
+        ConfirmCloseState {
+            pending_id: None,
+            title: String::new(),
+            open_overlay: false,
+            close_overlay: false,
+        }
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.pending_id.is_some()
+    }
+
+    /// Open the dialog for `id` (showing `title` in the message).
+    pub fn open(&mut self, id: NoteId, title: String) {
+        self.pending_id = Some(id);
+        self.title = title;
+        self.open_overlay = true;
+        self.close_overlay = false;
+    }
+
+    /// Clear all state (after a choice is made or the host cancels).
+    pub fn close(&mut self) {
+        self.pending_id = None;
+        self.title.clear();
+        self.open_overlay = false;
+        self.close_overlay = false;
+    }
+}
+
+impl Default for ConfirmCloseState {
     fn default() -> Self {
         Self::new()
     }
@@ -679,6 +714,10 @@ pub struct ChromeState<'a> {
     pub working_notes: &'a [NoteRow],
     pub history_notes: &'a [(NoteId, String)],
     pub trash_notes: &'a [(NoteId, String)],
+    /// Note bodies keyed by id, for full-text sidebar search (title/alias is
+    /// matched separately via the row). Covers Working and History notes; the
+    /// host keeps it fresh (current note on every edit, history on load).
+    pub note_bodies: &'a HashMap<NoteId, String>,
     /// Dirty note currently open in the editor, highlighted in Working.
     pub working_current: Option<NoteId>,
     /// Saved note currently open in the editor, highlighted in History.
@@ -697,7 +736,12 @@ pub struct ChromeState<'a> {
     pub char_count: usize,
     pub palette: &'a mut PaletteState,
     pub sidebar_search: &'a mut SidebarSearch,
+    /// Persistent edit buffer for the sidebar search field. flux-ui's
+    /// textfield owns the cursor/selection and edits this in place across
+    /// frames; the host feeds keystrokes/IME via the per-frame `Input`.
+    pub sidebar_search_buf: &'a mut TextBuf,
     pub context_menu: &'a mut ContextMenuState,
+    pub confirm_close: &'a mut ConfirmCloseState,
     pub find: &'a mut FindState,
     pub toasts: &'a mut Toasts,
     pub actions: &'a mut Vec<Action>,
@@ -851,6 +895,11 @@ pub fn build(f: &mut Frame, st: &mut ChromeState<'_>) {
         // auto-dismissed the overlay (click-outside).
         build_context_menu(f, st);
 
+        // --- confirm dialog (modal, above the context menu) ---------------
+        // Only open while the host is asking what to do with a dirty Working
+        // note the user tried to close. Gates itself like the context menu.
+        build_confirm_dialog(f, st);
+
         // --- toasts (drawn absolutely last, on top of everything) ---------
         // Drop expired toasts for this frame, then render what's left.
         st.toasts.tick();
@@ -940,8 +989,9 @@ fn build_notes_panel(f: &mut Frame, st: &mut ChromeState<'_>) {
 /// on dirty rows; History notes follow, deduped against Working so a note in
 /// the window's working set doesn't appear twice.
 ///
-/// The host owns keystrokes while this view is open (printable text and
-/// Backspace edit `query`, Escape closes); chrome just paints the result.
+/// flux-ui's textfield owns the editing (cursor, selection, IME preedit); the
+/// host forwards keystrokes/IME to it each frame via the `Input`. Chrome reads
+/// the buffer back to filter the list.
 fn build_search_panel(f: &mut Frame, st: &mut ChromeState<'_>) {
     panel_title(f, "SEARCH");
     f.column_ex(
@@ -953,16 +1003,13 @@ fn build_search_panel(f: &mut Frame, st: &mut ChromeState<'_>) {
             ..Default::default()
         },
         |f| {
-            // The host owns sidebar-search text input, but a real textfield
-            // gives the panel the expected search-box affordance.
             f.row(|f| {
-                let display_query = st.sidebar_search.display_query();
-                let mut query_buf = TextBuf::new(256, &display_query);
                 f.size_next(SEARCH_FIELD_W, 0.0);
-                if f.textfield("Search", &mut query_buf) {
-                    st.sidebar_search.query = query_buf.as_str().into_owned();
-                    st.sidebar_search.clear_preedit();
-                }
+                f.textfield("Search", st.sidebar_search_buf);
+                // Mirror the live buffer into `query` for filtering. The
+                // textfield edits the persistent buffer in place; this is
+                // cheap and keeps the host's filter in sync every frame.
+                st.sidebar_search.query = st.sidebar_search_buf.as_str().to_string();
                 // Flag the host that the cursor is over a text input so it
                 // shows the I-beam cursor (matching the editor's affordance).
                 if f.response().hovered {
@@ -983,13 +1030,24 @@ fn build_search_panel(f: &mut Frame, st: &mut ChromeState<'_>) {
                     return;
                 }
 
-                let matches = |title: &str| matches_query(title, &query);
+                // A note matches when its title/alias OR its body contains
+                // the query. Title/alias comes from the row's display title;
+                // bodies live in the host-owned `note_bodies` map (kept fresh
+                // for the current note on every edit, history on load).
+                let matches = |title: &str, id: NoteId| {
+                    matches_query(title, &query)
+                        || st
+                            .note_bodies
+                            .get(&id)
+                            .map(|body| matches_query(body, &query))
+                            .unwrap_or(false)
+                };
 
                 // Working notes first — keep the window's active context on top.
                 let visible_working: Vec<&NoteRow> = st
                     .working_notes
                     .iter()
-                    .filter(|n| matches(n.display_title()))
+                    .filter(|n| matches(n.display_title(), n.id))
                     .collect();
                 let working_ids: Vec<NoteId> = visible_working.iter().map(|n| n.id).collect();
 
@@ -1006,7 +1064,7 @@ fn build_search_panel(f: &mut Frame, st: &mut ChromeState<'_>) {
                         } else {
                             title.as_str()
                         };
-                        matches(t)
+                        matches(t, *id)
                     })
                     .collect();
 
@@ -1110,10 +1168,14 @@ fn build_status_bar(f: &mut Frame, st: &mut ChromeState<'_>) {
     let words = st.word_count;
     let chars = st.char_count;
     let word_plural = if words == 1 { "word" } else { "words" };
-    let left = format!(
-        "{}    {words} {word_plural} · {chars} chars",
-        st.save_state.label()
-    );
+    let left = if st.settings.show_word_count {
+        format!(
+            "{}    {words} {word_plural} · {chars} chars",
+            st.save_state.label()
+        )
+    } else {
+        st.save_state.label().to_string()
+    };
     // Right side: stable, brief cue. Keep it short enough that left + right
     // never exceeds a 480px-wide window (the smallest we expect wisp to
     // run in). Detailed shortcuts live in docs/how-to and the README.
@@ -1317,6 +1379,10 @@ fn prev_char_boundary(s: &str, mut idx: usize) -> usize {
 /// close the overlay outside the frame (e.g. on `Enter` in the alias editor).
 pub const CTX_MENU_ID: &str = "note-context-menu";
 
+/// Stable overlay id for the "save changes before closing?" confirm dialog.
+/// Single-instance. Exposed so the host can close it outside the frame.
+pub const CONFIRM_DIALOG_ID: &str = "wisp-confirm-close";
+
 /// Render the right-click context menu as a flux-ui overlay. The overlay is
 /// anchored at `context_menu.anchor` (the row's rect) and shows Alias / Trash.
 ///
@@ -1409,6 +1475,130 @@ fn build_context_menu(f: &mut Frame, st: &mut ChromeState<'_>) {
     }
 }
 
+/// Render the "save changes before closing?" confirm dialog as a centred modal
+/// overlay. The overlay layer is forced to the full window size (a transparent
+/// dimming backdrop) so flux-ui eclipses every base widget: the user can't
+/// interact with the sidebar/editor while the dialog is up, and there's no
+/// click-outside dismissal — only the three buttons (or Esc on the host, which
+/// cancels) close it.
+fn build_confirm_dialog(f: &mut Frame, st: &mut ChromeState<'_>) {
+    if st.confirm_close.open_overlay {
+        if st.confirm_close.is_open() && !f.overlay_is_open(CONFIRM_DIALOG_ID) {
+            f.overlay_open(CONFIRM_DIALOG_ID);
+        }
+        st.confirm_close.open_overlay = false;
+    }
+
+    // If flux-ui closed the overlay (shouldn't happen for a full-window layer,
+    // but be defensive) but our state still thinks it's open, resync.
+    if !f.overlay_is_open(CONFIRM_DIALOG_ID) {
+        if st.confirm_close.is_open() {
+            st.confirm_close.close();
+        }
+        return;
+    }
+    if !st.confirm_close.is_open() {
+        f.overlay_close(CONFIRM_DIALOG_ID);
+        return;
+    }
+
+    let (dw, dh) = st.display_size;
+    // Anchor covers the whole window; the body's fixed-size inner column makes
+    // the overlay layer measure to the full window (modal eclipse + dim).
+    let anchor = Rect {
+        x: 0.0,
+        y: 0.0,
+        w: dw,
+        h: dh,
+    };
+    let opts = OverlayOpts {
+        gap: 0.0,
+        pad: 0.0,
+        cross: Align::Stretch,
+        // Semi-transparent backdrop dims the app behind the dialog.
+        bg: Color::rgba(0, 0, 0, 120),
+        border: Color::TRANSPARENT,
+        border_width: 0.0,
+        radius: 0.0,
+        min_width: 0.0,
+    };
+    let id = st
+        .confirm_close
+        .pending_id
+        .expect("confirm dialog open requires a pending note id");
+    let title = st.confirm_close.title.clone();
+    f.overlay(CONFIRM_DIALOG_ID, anchor, &opts, |f| {
+        // Fixed full-window column so the layer measures to dw×dh (full
+        // eclipse). A centered card sits inside via flex spacers.
+        f.column_ex(
+            &LayoutOpts {
+                width: dw,
+                height: dh,
+                cross: Align::Center,
+                ..Default::default()
+            },
+            |f| {
+                f.flex(1.0);
+                f.spacer(0.0);
+                f.row_ex(
+                    &LayoutOpts {
+                        cross: Align::Center,
+                        ..Default::default()
+                    },
+                    |f| {
+                        f.flex(1.0);
+                        f.spacer(0.0);
+                        f.column_ex(
+                            &LayoutOpts {
+                                width: 320.0,
+                                gap: 10.0,
+                                pad: 16.0,
+                                bg: f.theme().bg(),
+                                radius: 8.0,
+                                cross: Align::Stretch,
+                                ..Default::default()
+                            },
+                            |f| {
+                                f.label(&format!("Save changes to “{title}” before closing?"));
+                                f.row_ex(
+                                    &LayoutOpts {
+                                        gap: 8.0,
+                                        cross: Align::Center,
+                                        ..Default::default()
+                                    },
+                                    |f| {
+                                        if f.button("Save") {
+                                            st.actions.push(Action::ConfirmCloseSave(id));
+                                            st.confirm_close.close_overlay = true;
+                                        }
+                                        if f.button("Don't Save") {
+                                            st.actions.push(Action::ConfirmCloseDiscard(id));
+                                            st.confirm_close.close_overlay = true;
+                                        }
+                                        if f.button("Cancel") {
+                                            st.actions.push(Action::ConfirmCloseCancel);
+                                            st.confirm_close.close_overlay = true;
+                                        }
+                                    },
+                                );
+                            },
+                        );
+                        f.flex(1.0);
+                        f.spacer(0.0);
+                    },
+                );
+                f.flex(1.0);
+                f.spacer(0.0);
+            },
+        );
+    });
+
+    if st.confirm_close.close_overlay {
+        st.confirm_close.close_overlay = false;
+        f.overlay_close(CONFIRM_DIALOG_ID);
+    }
+}
+
 /// Best-effort lookup of a note's display title from the chrome's current
 /// frame state — used to pre-fill the alias editor. Returns the derived title
 /// when no alias is set.
@@ -1480,20 +1670,76 @@ fn settings_page(f: &mut Frame, st: &mut ChromeState<'_>) {
     f.title("Settings");
     f.separator();
 
+    // ---- Appearance -------------------------------------------------------
     f.label("Appearance");
-    let mut theme_sel = if st.settings.dark { 1 } else { 0 };
+    let mut theme_sel = match st.settings.theme {
+        ThemeMode::Light => 0,
+        ThemeMode::Dark => 1,
+        ThemeMode::Auto => 2,
+    };
     f.radio("Light", &mut theme_sel, 0);
     f.radio("Dark", &mut theme_sel, 1);
-    st.settings.dark = theme_sel == 1;
-
-    f.spacer(10.0);
-    f.label("Editor");
+    f.radio("Match system", &mut theme_sel, 2);
+    st.settings.theme = match theme_sel {
+        1 => ThemeMode::Dark,
+        2 => ThemeMode::Auto,
+        _ => ThemeMode::Light,
+    };
     f.slider(
         "Body text size",
         &mut st.settings.font_size,
         MIN_FONT_SIZE,
         MAX_FONT_SIZE,
     );
+    let mut fam_sel = match st.settings.font_family {
+        FontFamily::Sans => 0,
+        FontFamily::Serif => 1,
+        FontFamily::Mono => 2,
+    };
+    f.radio("Sans", &mut fam_sel, 0);
+    f.radio("Serif", &mut fam_sel, 1);
+    f.radio("Mono", &mut fam_sel, 2);
+    st.settings.font_family = match fam_sel {
+        1 => FontFamily::Serif,
+        2 => FontFamily::Mono,
+        _ => FontFamily::Sans,
+    };
+    f.slider(
+        "Line height",
+        &mut st.settings.line_height,
+        MIN_LINE_HEIGHT,
+        MAX_LINE_HEIGHT,
+    );
+    f.slider(
+        "Page width",
+        &mut st.settings.page_width,
+        MIN_PAGE_WIDTH,
+        MAX_PAGE_WIDTH,
+    );
+
+    f.spacer(10.0);
+    f.label("Editor");
+    f.slider(
+        "Tab width (spaces)",
+        &mut st.settings.tab_width,
+        MIN_TAB_WIDTH,
+        MAX_TAB_WIDTH,
+    );
+    f.checkbox("Code line numbers", &mut st.settings.code_line_numbers);
+    f.checkbox("Show invisible spaces", &mut st.settings.show_invisibles);
+    f.checkbox("Auto-pair brackets and quotes", &mut st.settings.auto_pair);
+    f.checkbox("Show word count", &mut st.settings.show_word_count);
+    let mut startup_sel = match st.settings.startup {
+        StartupMode::LastNote => 0,
+        StartupMode::NewNote => 1,
+    };
+    f.radio("Open last note on launch", &mut startup_sel, 0);
+    f.radio("Open a new note on launch", &mut startup_sel, 1);
+    st.settings.startup = if startup_sel == 1 {
+        StartupMode::NewNote
+    } else {
+        StartupMode::LastNote
+    };
 
     f.spacer(10.0);
     f.label("Sidebar");
@@ -1506,4 +1752,30 @@ fn settings_page(f: &mut Frame, st: &mut ChromeState<'_>) {
     f.label("Storage");
     f.label(st.data_dir);
     f.label("Notes are managed for you — no files to maintain.");
+
+    // While the Settings view is open, edits go to a host-owned draft
+    // snapshot rather than the live settings. These buttons commit, discard,
+    // or reset that draft. Reset stays on the page so the user can review
+    // the defaults before deciding.
+    f.spacer(14.0);
+    f.row_ex(
+        &LayoutOpts {
+            gap: 8.0,
+            cross: Align::Center,
+            ..Default::default()
+        },
+        |f| {
+            if f.button("Reset to defaults") {
+                st.actions.push(Action::SettingsReset);
+            }
+            f.flex(1.0);
+            f.spacer(0.0);
+            if f.button("Cancel") {
+                st.actions.push(Action::SettingsCancel);
+            }
+            if f.button("Save") {
+                st.actions.push(Action::SettingsSave);
+            }
+        },
+    );
 }

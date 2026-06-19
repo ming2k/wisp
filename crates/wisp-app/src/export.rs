@@ -98,7 +98,8 @@ fn render_note_png(note: Option<&Note>) -> Result<Vec<u8>, Box<dyn std::error::E
         &images,
         PDF_W as f32,
         0.0,
-        page::BODY_PX,
+        &page::Layout::DEFAULT,
+        false,
     );
     canvas.end();
     frame.submit()?;

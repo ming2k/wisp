@@ -145,20 +145,37 @@ The store also persists user preferences via [`Settings`](#settings):
 
 User preferences, persisted as a plain `key=value` file at the store root.
 No graphics dependency, so the model stays headless and testable. Unknown keys
-are ignored and missing keys fall back to defaults.
+are ignored and missing keys fall back to defaults. A legacy `dark=true|false`
+line is still honoured on load and maps onto `theme`.
 
 | Field | Type | Meaning |
 |-------|------|---------|
-| `dark` | `bool` | Use the dark theme (default `false`) |
+| `theme` | `ThemeMode` | Light / Dark / Auto (follow system); default `Light` |
 | `font_size` | `f32` | Editor body text size, logical px (default 17, clamped 12–28) |
+| `font_family` | `FontFamily` | Sans / Serif / Mono typeface (default `Sans`) |
+| `line_height` | `f32` | Line-height multiplier (default 1.5, clamped 1.0–2.0) |
+| `page_width` | `f32` | Max editor text-column width, logical px (default 720, clamped 480–1600) |
+| `tab_width` | `f32` | Spaces the Tab key inserts (default 4, clamped 1–8) |
+| `code_line_numbers` | `bool` | Show line numbers beside fenced code blocks (default `false`) |
+| `show_invisibles` | `bool` | Mark trailing whitespace (default `false`) |
+| `auto_pair` | `bool` | Auto-pair brackets, quotes, and backticks (default `true`) |
+| `show_word_count` | `bool` | Show word / char count in the status bar (default `true`) |
 | `sidebar_expanded` | `bool` | Whether the sidebar starts expanded (default `true`) |
+| `startup` | `StartupMode` | Open the last note or a fresh note on launch (default `LastNote`) |
 
 | Item | Signature | Notes |
 |------|-----------|-------|
 | `Settings::load` | `fn(impl AsRef<Path>) -> Settings` | Defaults if missing/unreadable |
 | `Settings::save` | `fn(&self, impl AsRef<Path>) -> io::Result<()>` | Atomic write |
+| `Settings::is_dark` | `fn(self, Option<bool>) -> bool` | Resolves `theme` given the system preference |
+| `ThemeMode::resolve` | `fn(self, Option<bool>) -> bool` | `Auto` follows the system; others are fixed |
 
-Implements `Copy`, `PartialEq`, and `Default`.
+Implements `Copy`, `PartialEq`, and `Default`. `ThemeMode`, `StartupMode`,
+and `FontFamily` implement `Copy`, `Default`, `PartialEq`, and `Eq`.
+
+The body family is mapped onto a flux-text family at the render seam
+(`wisp_render::Family`); fenced code always renders monospace regardless of
+the chosen body family.
 
 ## `wisp-render`
 

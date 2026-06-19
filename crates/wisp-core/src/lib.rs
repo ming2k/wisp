@@ -24,5 +24,5 @@ pub use edit::Editor;
 pub use export::to_html;
 pub use id::NoteId;
 pub use note::Note;
-pub use settings::Settings;
+pub use settings::{FontFamily, Settings, StartupMode, ThemeMode};
 pub use store::{NoteMeta, Store};

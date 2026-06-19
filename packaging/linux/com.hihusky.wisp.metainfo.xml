@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.hihusky.wisp</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <developer id="com.hihusky">
+    <name>hihusky</name>
+  </developer>
+  <name>wisp</name>
+  <summary>A WYSIWYG Markdown notebook</summary>
+  <summary xml:lang="zh-CN">所见即所得的 Markdown 笔记本</summary>
+  <description>
+    <p>
+      wisp is a note-taking editor for writing Markdown directly in a live
+      rendered document. Notes are stored and managed by the app so writing can
+      start without choosing files or folders.
+    </p>
+  </description>
+  <categories>
+    <category>Utility</category>
+    <category>TextEditor</category>
+  </categories>
+  <launchable type="desktop-id">com.hihusky.wisp.desktop</launchable>
+  <url type="homepage">https://hihusky.com</url>
+  <provides>
+    <binary>wisp</binary>
+    <mediatype>text/markdown</mediatype>
+    <mediatype>text/x-markdown</mediatype>
+  </provides>
+  <content_rating type="oars-1.1"/>
+</component>

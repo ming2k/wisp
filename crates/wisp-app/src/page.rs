@@ -9,7 +9,12 @@
 
 use std::collections::HashMap;
 
-use wisp_render::{flux, style, ImageCache, Rgba, Style, TextEngine, Theme};
+use wisp_render::{flux, style, Family, ImageCache, Rgba, Style, TextEngine, Theme};
+
+/// Mono family pinning for code runs. Body text inherits the engine-wide
+/// default family (see `TextEngine::set_default_family`); code always
+/// renders monospace regardless of the chosen body family.
+const MONO: Family = Family::FLUX_TEXT_FAMILY_MONO;
 
 /// An IME pre-edit string and the byte range of the caret within it
 /// (`None` = hidden caret). Rendered at the caret position with an underline.
@@ -37,6 +42,52 @@ const QUOTE_INSET: f32 = 12.0;
 const TABLE_CELL_PAD: f32 = 8.0;
 /// Spacing between a heading/separator and the table body.
 const TABLE_GAP: f32 = 4.0;
+/// Right edge of the code-block line-number gutter, logical pixels from the
+/// page margin. Numbers are right-aligned to this x.
+const CODE_GUTTER_X: f32 = MARGIN - 16.0;
+
+/// The per-frame layout knobs derived from [`Settings`](wisp_core::Settings).
+/// Threading this one struct through the painter keeps the paint / hit-test
+/// entry points stable as more layout-affecting preferences are added.
+#[derive(Debug, Clone, Copy)]
+pub struct Layout {
+    /// Body text size, logical pixels (headings/code scale from this).
+    pub body_px: f32,
+    /// Multiplier applied to every text line's advance.
+    pub line_mult: f32,
+    /// Show line numbers beside fenced code blocks.
+    pub code_line_numbers: bool,
+    /// Render markers for trailing whitespace.
+    pub show_invisibles: bool,
+}
+
+impl Layout {
+    /// A neutral default matching the historic hard-coded metrics; used by the
+    /// headless / diagnostic render paths that do not load user settings.
+    pub const DEFAULT: Layout = Layout {
+        body_px: BODY_PX,
+        line_mult: 1.5,
+        code_line_numbers: false,
+        show_invisibles: false,
+    };
+
+    /// The height of one text line in `style`, scaled by [`line_mult`].
+    pub fn lh(self, engine: &TextEngine, st: &Style) -> f32 {
+        self.text_h(engine, st) * self.line_mult
+    }
+
+    /// The font's natural line-box height for `style`, without extra
+    /// user-controlled line-height spacing.
+    pub fn text_h(self, engine: &TextEngine, st: &Style) -> f32 {
+        engine.measure("Ag", st).height
+    }
+}
+
+impl Default for Layout {
+    fn default() -> Self {
+        Layout::DEFAULT
+    }
+}
 
 /// One source line styled for display.
 struct Styled<'a> {
@@ -57,6 +108,9 @@ struct Styled<'a> {
     /// Render a checkbox glyph before the text (task list item). `true` =
     /// checked, `false` = unchecked.
     checkbox: Option<bool>,
+    /// Render a list bullet before the text. Kept separate from `indent`
+    /// because blockquotes also indent their text.
+    bullet: bool,
 }
 
 /// Geometry reported back from a paint, in absolute (unscrolled) coordinates.
@@ -186,12 +240,13 @@ fn code_line_status(body: &str, blocks: &[CodeBlock]) -> Vec<CodeLineStatus> {
 }
 
 /// Paint a note body, scrolled up by `scroll_y` pixels. If `caret` is
-/// `Some(byte_offset)`, an insertion bar is drawn there. If `selection` is
-/// `Some((lo, hi))`, the byte range `[lo, hi)` is highlighted. If `preedit`
-/// is `Some`, its text is drawn at the caret with an underline. `highlights`
-/// are additional byte ranges drawn behind the text in their own colour —
-/// find matches, currently. Returns page geometry (in absolute coordinates)
-/// for scroll clamping and caret-tracking.
+/// `Some(byte_offset)`, that position drives caret-line marker reveal and
+/// geometry; the insertion bar itself is only drawn when `caret_visible` is
+/// true. If `selection` is `Some((lo, hi))`, the byte range `[lo, hi)` is
+/// highlighted. If `preedit` is `Some`, its text is drawn at the caret with an
+/// underline. `highlights` are additional byte ranges drawn behind the text in
+/// their own colour — find matches, currently. Returns page geometry (in
+/// absolute coordinates) for scroll clamping and caret-tracking.
 #[allow(clippy::too_many_arguments)]
 pub fn paint_note(
     canvas: &flux::Canvas,
@@ -205,8 +260,10 @@ pub fn paint_note(
     images: &ImageCache,
     page_w: f32,
     scroll_y: f32,
-    body_px: f32,
+    layout: &Layout,
+    caret_visible: bool,
 ) -> PageMetrics {
+    let body_px = layout.body_px;
     let content_w = (page_w - MARGIN * 2.0).max(0.0);
     let code_px = (body_px - 2.0).max(8.0);
     let caret_lc = caret.map(|c| line_col(body, c));
@@ -239,7 +296,7 @@ pub fn paint_note(
     // Per-block syntect state. Held outside the loop so consecutive code
     // lines share parse state (multi-line comments, etc.).
     let mut highlighter: Option<crate::syntax::HighlightLines<'static>> = None;
-    let mut caret_box: Option<(f32, f32, f32)> = None; // x, y, height
+    let mut caret_box: Option<(f32, f32, f32)> = None; // x, y, text height
 
     for (line_idx, &(start, raw)) in source.iter().enumerate() {
         // Table rows are rendered as a block when the loop reaches the
@@ -257,7 +314,7 @@ pub fn paint_note(
                     theme,
                     block,
                     y,
-                    body_px,
+                    layout,
                     on_caret_table,
                     caret_lc,
                     selection,
@@ -292,7 +349,7 @@ pub fn paint_note(
                     &code_blocks[idx],
                     &source,
                     y,
-                    body_px,
+                    layout,
                     caret_lc,
                     selection,
                     highlights,
@@ -307,8 +364,8 @@ pub fn paint_note(
         // (see below) with a height that bridges the line gap, so consecutive
         // bars tile into a single uninterrupted surface.
         if raw.trim_start().starts_with("```") {
-            let st = style(code_px, theme.muted);
-            let lh = line_height(engine, &st);
+            let st = style(code_px, theme.muted).with_family(MONO);
+            let lh = layout.lh(engine, &st);
             match cs {
                 CodeLineStatus::Opening(_) => {
                     // Capture the language hint (the text after the three
@@ -329,14 +386,18 @@ pub fn paint_note(
                 _ => {}
             }
             if Some(line_idx) == caret_lc.map(|(l, _)| l) {
-                caret_box = Some((MARGIN, y, lh));
+                caret_box = Some((MARGIN, y, layout.text_h(engine, &st)));
             }
             y += lh + LINE_GAP * 0.5;
             continue;
         }
 
         // Content lines of an active block are in code mode.
-        let in_code = matches!(cs, CodeLineStatus::Content(_));
+        let code_content_idx = match cs {
+            CodeLineStatus::Content(i) => Some(i),
+            _ => None,
+        };
+        let in_code = code_content_idx.is_some();
 
         let on_caret_line = caret_lc.map(|(l, _)| l) == Some(line_idx);
 
@@ -356,7 +417,7 @@ pub fn paint_note(
         }
 
         let sl = classify(raw, in_code, theme, body_px);
-        let lh = line_height(engine, &sl.style);
+        let lh = layout.lh(engine, &sl.style);
         let x = MARGIN + sl.indent;
 
         // When the caret is on a marker-bearing line (heading, bullet, task
@@ -379,17 +440,30 @@ pub fn paint_note(
                 theme.code_bg.to_flux(),
             );
         }
+        if let Some(i) = code_content_idx {
+            if layout.code_line_numbers {
+                // Right-aligned line number in a narrow gutter to the left of
+                // the code background. Counting starts at 1 for the first
+                // content line of the block.
+                let ordinal = (line_idx - code_blocks[i].content_first() + 1) as u32;
+                let num = ordinal.to_string();
+                let gstyle = style((body_px - 2.0).max(8.0), theme.muted).with_family(MONO);
+                let w = engine.measure(&num, &gstyle).width;
+                engine.draw(canvas, CODE_GUTTER_X - w, y, &num, &gstyle);
+            }
+        }
         if sl.quote && !reveal_markers {
             // Blockquote: a tinted vertical bar at the page margin.
+            let quote_h = layout.text_h(engine, &sl.style);
             canvas.fill_rect(
                 MARGIN,
                 y - 1.0,
                 QUOTE_BAR_W,
-                lh + 2.0,
+                quote_h + 2.0,
                 theme.muted.with_alpha(80).to_flux(),
             );
         }
-        if sl.indent > 0.0 && sl.checkbox.is_none() && !reveal_markers {
+        if sl.bullet && !reveal_markers {
             // Bullet marker.
             let dot = style(body_px, theme.muted);
             engine.draw(canvas, MARGIN, y, "\u{2022}", &dot);
@@ -468,6 +542,11 @@ pub fn paint_note(
             }
         }
 
+        // Right edge of the drawn text on this line, when it is a trimmed
+        // prose line (used by the show-invisibles indicator). `None` for code
+        // and caret lines, where trailing whitespace is not the concern.
+        let mut prose_end_x: Option<f32> = None;
+
         if !sl.display.is_empty() || reveal_markers {
             if reveal_markers {
                 // Caret line on a marker-bearing block: paint the raw source
@@ -475,7 +554,8 @@ pub fn paint_note(
                 engine.draw(canvas, MARGIN, y, raw, &sl.style);
             } else if sl.inline && !on_caret_line {
                 // Inactive line: hide markers, apply bold / code styling.
-                draw_inline(canvas, engine, x, y, sl.display, &sl.style, theme);
+                let end_x = draw_inline(canvas, engine, x, y, sl.display, &sl.style, theme);
+                prose_end_x = Some(end_x);
             } else if in_code && !on_caret_line && highlighter.is_some() {
                 // Highlighted code line: tint each syntect run, falling back
                 // to the line style when the run has no colour of its own.
@@ -502,6 +582,32 @@ pub fn paint_note(
                 // Caret line on a marker-less block, or non-inline inactive
                 // line: stripped display text.
                 engine.draw(canvas, x, y, sl.display, &sl.style);
+                if !on_caret_line {
+                    prose_end_x =
+                        Some(x + engine.measure(sl.display, &sl.style).width);
+                }
+            }
+        }
+
+        // Trailing-whitespace indicator (show-invisibles). The displayed prose
+        // text is right-trimmed, so a dot per stripped whitespace char starts
+        // at the right edge of the drawn glyphs.
+        if layout.show_invisibles {
+            if let Some(end_x) = prose_end_x {
+                let trailing = raw
+                    .chars()
+                    .rev()
+                    .take_while(|c| c.is_whitespace())
+                    .count();
+                draw_trailing_ws(
+                    canvas,
+                    engine,
+                    end_x,
+                    y,
+                    trailing,
+                    &sl.style,
+                    theme.muted.with_alpha(120).to_flux(),
+                );
             }
         }
 
@@ -517,7 +623,7 @@ pub fn paint_note(
                     (sl.display, x, disp_col)
                 };
                 let offset = engine.shaper().x_for_byte(caret_text, caret_col, &sl.style);
-                caret_box = Some((caret_x_base + offset, y, lh));
+                caret_box = Some((caret_x_base + offset, y, layout.text_h(engine, &sl.style)));
             }
         }
 
@@ -539,20 +645,20 @@ pub fn paint_note(
     // the composition.
     if let Some((cx, cy, ch)) = caret_box {
         let preedit_active = preedit.map_or(false, |p| !p.text.is_empty());
-        if !preedit_active {
+        if !preedit_active && caret_visible {
             let caret = Rgba::hex(0x3B82F6);
-            canvas.fill_rect(cx, cy - 1.0, 2.0, ch + 2.0, caret.to_flux());
+            canvas.fill_rect(cx, cy, 2.0, ch, caret.to_flux());
         }
     }
 
     // IME pre-edit text drawn at the caret with an underline and the IME's
     // own caret indicator at the composition cursor position.
-    if let (Some(preedit), Some((cx, cy, ch))) = (preedit, caret_box) {
+    if let (Some(preedit), Some((cx, cy, _))) = (preedit, caret_box) {
         if !preedit.text.is_empty() {
             let st = style(body_px.max(8.0), theme.text);
             let m = engine.measure(preedit.text, &st);
             // Underline one pixel thick, just under the baseline.
-            let underline_y = cy + ch - 2.0;
+            let underline_y = cy + m.height - 2.0;
             canvas.fill_rect(cx, underline_y, m.width, 1.0, theme.text.to_flux());
             // A short bar at the IME caret position within the preedit, if
             // the IME reported one. This is what moves when the user presses
@@ -564,9 +670,9 @@ pub fn paint_note(
                 let w = (x_hi - x_lo).max(2.0);
                 canvas.fill_rect(
                     cx + x_lo,
-                    cy - 1.0,
+                    cy,
                     w,
-                    ch + 2.0,
+                    m.height,
                     Rgba::hex(0x3B82F6).to_flux(),
                 );
             }
@@ -641,8 +747,9 @@ pub fn hit_test_note(
     y: f32,
     page_w: f32,
     scroll_y: f32,
-    body_px: f32,
+    layout: &Layout,
 ) -> usize {
+    let body_px = layout.body_px;
     let content_w = (page_w - MARGIN * 2.0).max(0.0);
     let code_px = (body_px - 2.0).max(8.0);
     let target_y = y + scroll_y;
@@ -686,7 +793,7 @@ pub fn hit_test_note(
                     line_y,
                     target_y,
                     x,
-                    body_px,
+                    layout,
                 );
             }
             continue;
@@ -694,8 +801,8 @@ pub fn hit_test_note(
 
         // Active fence: advance past it; a click on the fence maps to raw.
         if raw.trim_start().starts_with("```") {
-            let st = style(code_px, theme.muted);
-            let lh = line_height(engine, &st);
+            let st = style(code_px, theme.muted).with_family(MONO);
+            let lh = layout.lh(engine, &st);
             let next_y = line_y + lh + LINE_GAP * 0.5;
             if target_y < next_y {
                 return line_hit_plain(engine, raw, start, x, MARGIN, 0, raw, &st);
@@ -723,7 +830,7 @@ pub fn hit_test_note(
         }
 
         let sl = classify(raw, in_code, theme, body_px);
-        let lh = line_height(engine, &sl.style);
+        let lh = layout.lh(engine, &sl.style);
         let line_x = MARGIN + sl.indent;
         let reveal_markers = on_caret_line && sl.marker_len > 0;
         let mut next_y = line_y + lh;
@@ -792,10 +899,11 @@ fn hit_test_code_block_raw(
     mut line_y: f32,
     target_y: f32,
     x: f32,
-    body_px: f32,
+    layout: &Layout,
 ) -> usize {
-    let st = style(body_px, theme.text);
-    let lh = line_height(engine, &st);
+    let body_px = layout.body_px;
+    let st = style(body_px, theme.text).with_family(MONO);
+    let lh = layout.lh(engine, &st);
     let last = block.last_line();
     for line_idx in block.open_line..=last {
         let (start, raw) = source.get(line_idx).copied().unwrap_or((0, ""));
@@ -914,11 +1022,12 @@ fn classify<'a>(raw: &'a str, in_code: bool, theme: Theme, body_px: f32) -> Styl
             display: raw,
             marker_len: 0,
             indent: 0.0,
-            style: style((body_px - 2.0).max(8.0), theme.muted),
+            style: style((body_px - 2.0).max(8.0), theme.muted).with_family(MONO),
             code_bg: true,
             inline: false,
             quote: false,
             checkbox: None,
+            bullet: false,
         };
     }
     let t = raw.trim_end();
@@ -935,6 +1044,7 @@ fn classify<'a>(raw: &'a str, in_code: bool, theme: Theme, body_px: f32) -> Styl
             inline: true,
             quote: true,
             checkbox: None,
+            bullet: false,
         };
     }
     if let Some(rest) = t.strip_prefix("> ") {
@@ -947,6 +1057,7 @@ fn classify<'a>(raw: &'a str, in_code: bool, theme: Theme, body_px: f32) -> Styl
             inline: true,
             quote: true,
             checkbox: None,
+            bullet: false,
         };
     }
 
@@ -969,6 +1080,7 @@ fn classify<'a>(raw: &'a str, in_code: bool, theme: Theme, body_px: f32) -> Styl
             inline: false,
             quote: false,
             checkbox: None,
+            bullet: false,
         };
     }
 
@@ -997,6 +1109,7 @@ fn classify<'a>(raw: &'a str, in_code: bool, theme: Theme, body_px: f32) -> Styl
                 inline: true,
                 quote: false,
                 checkbox: Some(false),
+                bullet: false,
             };
         }
         if let Some(after) = rest
@@ -1015,6 +1128,7 @@ fn classify<'a>(raw: &'a str, in_code: bool, theme: Theme, body_px: f32) -> Styl
                 inline: true,
                 quote: false,
                 checkbox: Some(true),
+                bullet: false,
             };
         }
         return Styled {
@@ -1026,6 +1140,7 @@ fn classify<'a>(raw: &'a str, in_code: bool, theme: Theme, body_px: f32) -> Styl
             inline: true,
             quote: false,
             checkbox: None,
+            bullet: true,
         };
     }
 
@@ -1039,12 +1154,14 @@ fn classify<'a>(raw: &'a str, in_code: bool, theme: Theme, body_px: f32) -> Styl
         inline: true,
         quote: false,
         checkbox: None,
+        bullet: false,
     }
 }
 
 /// Draw a body line as styled inline spans (markers hidden): `**bold**` in a
 /// heavier weight, `` `code` `` in the muted colour. Segments are laid out
-/// left-to-right by measured advance.
+/// left-to-right by measured advance. Returns the final pen x (the right edge
+/// of the last drawn span), used by the trailing-whitespace indicator.
 fn draw_inline(
     canvas: &flux::Canvas,
     engine: &TextEngine,
@@ -1053,7 +1170,7 @@ fn draw_inline(
     text: &str,
     base: &Style,
     theme: Theme,
-) {
+) -> f32 {
     let mut x = x0;
     for span in wisp_core::inline_spans(text) {
         if span.text.is_empty() {
@@ -1075,6 +1192,34 @@ fn draw_inline(
         engine.draw(canvas, x, y, &span.text, &st);
         x += engine.measure(&span.text, &st).width;
     }
+    x
+}
+
+/// Draw a faint `·` under each trailing whitespace character, starting at
+/// `start_x`. Used by the show-invisibles setting on prose lines (whose
+/// displayed text is already right-trimmed, so `start_x` is the right edge of
+/// the last visible glyph).
+fn draw_trailing_ws(
+    canvas: &flux::Canvas,
+    engine: &TextEngine,
+    start_x: f32,
+    y: f32,
+    count: usize,
+    base: &Style,
+    color: u32,
+) {
+    if count == 0 {
+        return;
+    }
+    let mut st = *base;
+    st.color = color;
+    let step = engine.measure(" ", base).width.max(2.0);
+    let glyph = "\u{00B7}"; // middot
+    let mut px = start_x;
+    for _ in 0..count {
+        engine.draw(canvas, px, y, glyph, &st);
+        px += step;
+    }
 }
 
 /// Match a standalone `![alt](src)` image line, returning `(alt, src)`.
@@ -1095,10 +1240,6 @@ fn is_heading(raw: &str) -> bool {
     let t = raw.trim_end();
     let h = t.bytes().take_while(|&b| b == b'#').count();
     (1..=6).contains(&h) && t.as_bytes().get(h) == Some(&b' ')
-}
-
-fn line_height(engine: &TextEngine, st: &Style) -> f32 {
-    engine.measure("Ag", st).height
 }
 
 /// A GFM pipe-table block: header row, optional separator, zero or more body
@@ -1124,12 +1265,13 @@ fn paint_table(
     theme: Theme,
     block: &TableBlock,
     mut y: f32,
-    body_px: f32,
+    layout: &Layout,
     caret_on_table: bool,
     caret_lc: Option<(usize, usize)>,
     selection: Option<(usize, usize)>,
     start_byte: usize,
 ) -> f32 {
+    let body_px = layout.body_px;
     if caret_on_table {
         // Fall back to per-line raw rendering (caret must map exactly).
         let raw_style = style(body_px, theme.text);
@@ -1138,7 +1280,7 @@ fn paint_table(
                                                           // Re-emit each row as `| a | b |` so the caret maps cleanly to the
                                                           // raw source bytes.
             let line = reconstruct_table_line(row);
-            let lh = line_height(engine, &raw_style);
+            let lh = layout.lh(engine, &raw_style);
             if let Some((cl, _cc)) = caret_lc {
                 if cl == line_idx {
                     // Caret column is in source-byte terms; the raw line maps
@@ -1163,7 +1305,7 @@ fn paint_table(
     };
     let body_style = style(body_px, theme.text);
     let total_w: f32 = block.widths.iter().sum();
-    let row_h = line_height(engine, &header_style).max(line_height(engine, &body_style));
+    let row_h = layout.lh(engine, &header_style).max(layout.lh(engine, &body_style));
 
     for (row_i, row) in block.rows.iter().enumerate() {
         let is_header = row_i == 0;
@@ -1217,14 +1359,15 @@ fn paint_code_block_raw(
     block: &CodeBlock,
     source: &[(usize, &str)],
     mut y: f32,
-    body_px: f32,
+    layout: &Layout,
     caret_lc: Option<(usize, usize)>,
     selection: Option<(usize, usize)>,
     highlights: &[Highlight],
     caret_box: &mut Option<(f32, f32, f32)>,
 ) -> f32 {
-    let st = style(body_px, theme.text);
-    let lh = line_height(engine, &st);
+    let body_px = layout.body_px;
+    let st = style(body_px, theme.text).with_family(MONO);
+    let lh = layout.lh(engine, &st);
     let last = block.last_line();
 
     for line_idx in block.open_line..=last {
@@ -1281,7 +1424,7 @@ fn paint_code_block_raw(
         if let Some((cl, cc)) = caret_lc {
             if cl == line_idx {
                 let offset = engine.shaper().x_for_byte(raw, cc, &st);
-                *caret_box = Some((MARGIN + offset, y, lh));
+                *caret_box = Some((MARGIN + offset, y, layout.text_h(engine, &st)));
             }
         }
 
@@ -1524,6 +1667,22 @@ mod tests {
         assert!(matches!(status[1], CodeLineStatus::Content(0)));
         assert!(matches!(status[2], CodeLineStatus::Closing(0)));
         assert!(matches!(status[3], CodeLineStatus::None));
+    }
+
+    #[test]
+    fn blockquote_indent_does_not_render_as_bullet() {
+        let st = classify("> zhege", false, Theme::light(), BODY_PX);
+        assert!(st.quote);
+        assert!(!st.bullet);
+        assert_eq!(st.display, "zhege");
+    }
+
+    #[test]
+    fn list_item_renders_bullet_marker() {
+        let st = classify("- zhege", false, Theme::light(), BODY_PX);
+        assert!(!st.quote);
+        assert!(st.bullet);
+        assert_eq!(st.display, "zhege");
     }
 
     #[test]

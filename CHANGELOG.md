@@ -7,6 +7,10 @@ pre-1.0, minor versions may include breaking changes.
 
 ### Added
 
+- **Linux desktop identity and resources.** Linux installs now use the
+  `com.hihusky.wisp` application id, matching the `.desktop`, icon, window
+  class, and AppStream metainfo resources. The app also has a redesigned
+  scalable SVG icon for desktop launchers.
 - **Sidebar panel title and calmer surfaces.** The expanded sidebar now has a
   compact `NOTES` / `SEARCH` title above the panel contents, with distinct
   strip and panel background layers so the activity strip, panel, and editor

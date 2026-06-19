@@ -714,15 +714,19 @@ mod tests {
         fs::write(data_root.join("settings"), "dark=true\n").unwrap();
 
         let loaded = store.load_settings();
-        assert!(loaded.dark);
+        assert_eq!(loaded.theme, crate::settings::ThemeMode::Dark);
 
         // After saving, the config root should hold the settings and the data
         // root copy is no longer consulted.
         store.save_settings(&loaded).unwrap();
         assert!(config_root.join("settings").exists());
-        fs::write(data_root.join("settings"), "dark=false\n").unwrap();
+        fs::write(data_root.join("settings"), "theme=light\n").unwrap();
         let reloaded = store.load_settings();
-        assert!(reloaded.dark, "config root takes precedence over legacy");
+        assert_eq!(
+            reloaded.theme,
+            crate::settings::ThemeMode::Dark,
+            "config root takes precedence over legacy"
+        );
 
         let _ = fs::remove_dir_all(&data_root);
         let _ = fs::remove_dir_all(&config_root);

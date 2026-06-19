@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bg" x1="18" y1="14" x2="110" y2="116" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#242A32"/>
+      <stop offset="1" stop-color="#11151A"/>
+    </linearGradient>
+    <linearGradient id="page" x1="28" y1="20" x2="100" y2="108" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFDF7"/>
+      <stop offset="1" stop-color="#ECE8DC"/>
+    </linearGradient>
+    <linearGradient id="wisp" x1="36" y1="36" x2="94" y2="92" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#64D2C8"/>
+      <stop offset="0.55" stop-color="#3E8BFF"/>
+      <stop offset="1" stop-color="#F06A4A"/>
+    </linearGradient>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="150%">
+      <feDropShadow dx="0" dy="8" stdDeviation="7" flood-color="#000000" flood-opacity="0.28"/>
+    </filter>
+  </defs>
+
+  <rect width="128" height="128" rx="24" fill="url(#bg)"/>
+  <path d="M30 18h50l18 18v72a8 8 0 0 1-8 8H30a8 8 0 0 1-8-8V26a8 8 0 0 1 8-8z" fill="url(#page)" filter="url(#shadow)"/>
+  <path d="M80 18v16a4 4 0 0 0 4 4h14z" fill="#D8D1C1"/>
+
+  <rect x="38" y="45" width="40" height="5" rx="2.5" fill="#2F343A" opacity="0.82"/>
+  <rect x="38" y="57" width="28" height="5" rx="2.5" fill="#2F343A" opacity="0.35"/>
+  <rect x="38" y="69" width="42" height="5" rx="2.5" fill="#2F343A" opacity="0.35"/>
+  <rect x="38" y="81" width="24" height="5" rx="2.5" fill="#2F343A" opacity="0.35"/>
+
+  <path d="M30 92c17-4 22-22 36-25 10-2 16 5 12 13-4 9-19 10-25 2-5-7-1-18 9-24 11-7 25-9 36-20" fill="none" stroke="url(#wisp)" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="28" y="37" width="4" height="54" rx="2" fill="#3E8BFF"/>
+</svg>

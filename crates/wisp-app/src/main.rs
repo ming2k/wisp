@@ -175,7 +175,8 @@ fn render_sel_png(
         &images,
         1000.0,
         0.0,
-        page::BODY_PX,
+        &page::Layout::DEFAULT,
+        true,
     );
     canvas.end();
     frame.submit()?;

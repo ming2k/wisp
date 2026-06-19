@@ -49,7 +49,8 @@ pub fn render_to_png(
         &images,
         WIDTH as f32,
         0.0,
-        page::BODY_PX,
+        &page::Layout::DEFAULT,
+        true,
     );
     canvas.end();
     frame.submit()?;
@@ -65,7 +66,7 @@ pub fn render_to_png(
 /// flux-ui, so the sidebar styling can be eyeballed without a window/display
 /// server. Builds one quiescent frame (no input) over a sample note list.
 pub fn render_chrome_to_png(out: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    use flux_ui::{Input, Ui};
+    use flux_ui::{Input, TextBuf, Ui};
     use wisp_core::{NoteId, Settings};
 
     use crate::chrome;
@@ -106,7 +107,10 @@ pub fn render_chrome_to_png(out: &Path) -> Result<(), Box<dyn std::error::Error>
     // hover/active animation so the steady state is what we capture.
     let mut palette = chrome::PaletteState::new();
     let mut sidebar_search = chrome::SidebarSearch::new();
+    let mut sidebar_search_buf = TextBuf::new(256, "");
     let mut context_menu = chrome::ContextMenuState::new();
+    let mut confirm_close = chrome::ConfirmCloseState::new();
+    let note_bodies = std::collections::HashMap::new();
     let mut find = chrome::FindState::new();
     let mut toasts = crate::toasts::Toasts::new();
     toasts.info("Sample toast");
@@ -120,6 +124,7 @@ pub fn render_chrome_to_png(out: &Path) -> Result<(), Box<dyn std::error::Error>
                 working_notes: &working_notes,
                 history_notes: &notes,
                 trash_notes: &trash_notes,
+                note_bodies: &note_bodies,
                 working_current: Some(current),
                 history_current: None,
                 data_dir: "/tmp/wisp",
@@ -129,7 +134,9 @@ pub fn render_chrome_to_png(out: &Path) -> Result<(), Box<dyn std::error::Error>
                 char_count: 318,
                 palette: &mut palette,
                 sidebar_search: &mut sidebar_search,
+                sidebar_search_buf: &mut sidebar_search_buf,
                 context_menu: &mut context_menu,
+                confirm_close: &mut confirm_close,
                 find: &mut find,
                 toasts: &mut toasts,
                 actions: &mut actions,

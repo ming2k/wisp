@@ -9,9 +9,10 @@
 //! `wisp_core::Editor`; Ctrl+S saves; the sidebar lists the window's Working
 //! set, saved History, and Trash.
 
+use std::collections::{HashMap, HashSet};
 use std::ffi::CStr;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ash::vk;
 use ash::vk::Handle;
@@ -21,10 +22,14 @@ use winit::application::ApplicationHandler;
 use winit::event::{ElementState, Ime, MouseButton as WinitButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
-use winit::window::{CursorIcon, Window, WindowId};
+#[cfg(target_os = "linux")]
+use winit::platform::wayland::WindowAttributesExtWayland;
+#[cfg(target_os = "linux")]
+use winit::window::WindowAttributes;
+use winit::window::{CursorIcon, Theme as SystemTheme, Window, WindowId};
 
-use flux_ui::{Input, MouseButton};
-use wisp_core::{Aliases, Editor, Note, NoteId, Settings, Store};
+use flux_ui::{key, mods, Input, MouseButton, TextBuf};
+use wisp_core::{Aliases, Editor, Note, NoteId, Settings, StartupMode, Store};
 use wisp_render::{flux, ImageCache, TextEngine, Theme};
 
 use crate::chrome::{self, ContextMenuState, FindField, FindState, PaletteState, View};
@@ -61,6 +66,12 @@ pub struct App {
     settings: Settings,
     view: View,
     sidebar_expanded: bool,
+    /// In-progress Settings edits, staged while the Settings page is open.
+    /// `None` while not on the Settings page. The chrome mutates the draft
+    /// instead of `settings` so changes aren't applied until the user clicks
+    /// Save (commit + persist), Cancel (discard), or navigates away (discard).
+    /// Reset swaps the draft for `Settings::default()` but keeps it staged.
+    settings_draft: Option<Settings>,
     notes: Vec<(NoteId, String)>,
     trash_notes: Vec<(NoteId, String)>,
     data_dir: String,
@@ -90,9 +101,39 @@ pub struct App {
     /// Owned here because keystrokes are routed by the host while the
     /// filter is open, matching how the palette and find bar work.
     sidebar_search: chrome::SidebarSearch,
+    /// Persistent edit buffer backing the sidebar search textfield. flux-ui's
+    /// textfield owns the cursor/selection and edits this in place; the host
+    /// feeds keystrokes/IME each frame via the per-frame `Input`. Kept here so
+    /// the buffer (and flux's retained cursor) survives across frames.
+    sidebar_search_buf: TextBuf,
+    /// Committed UTF-8 text accumulated for flux-ui since the last frame
+    /// (typed characters + IME commits), routed to whichever flux textfield
+    /// is focused. Cleared at the end of each `redraw`.
+    ui_text: String,
+    /// Key edges accumulated for flux-ui since the last frame (Backspace,
+    /// arrows, Home/End, …), as `(sentinel, pressed, repeat)`.
+    ui_keys: Vec<(i32, bool, bool)>,
+    /// Active IME preedit for the sidebar search field: `(text, caret byte
+    /// offset)`. `None` while no composition is in progress. Fed to flux-ui's
+    /// `Input` every frame while the field is focused so the preedit persists
+    /// between IME events (flux-ui's `Input` is reset each frame).
+    sidebar_preedit: Option<(String, u32)>,
+    /// Whether the sidebar search field is mid-IME-composition. While true the
+    /// host swallows non-shortcut key events so movement keys are handled by
+    /// the IME (its internal caret), not by flux-ui's textfield.
+    sidebar_composing: bool,
     /// Right-click context menu state (sidebar note rows). Owns the in-progress
     /// alias buffer and the targeted note id.
     context_menu: ContextMenuState,
+    /// "Save changes before closing?" confirm dialog state. Opened from
+    /// `apply_action(CloseWorkingNote)` when the targeted Working note is dirty.
+    confirm_close: chrome::ConfirmCloseState,
+    /// Note bodies keyed by id, powering the sidebar's full-text search
+    /// (title/alias is matched from the row; bodies from here). The current
+    /// note's body is mirrored on every edit; history bodies are loaded
+    /// incrementally in `refresh_notes` and reconciled against the live note
+    /// list. Kept on the host so chrome can search without per-frame clones.
+    note_bodies: HashMap<NoteId, String>,
     /// Cached alias map, mirrored to `<store>/aliases`. Looked up when
     /// populating sidebar/palette rows so they show user-set titles.
     aliases: Aliases,
@@ -159,6 +200,10 @@ pub struct App {
     chrome_cursor_over_text: bool,
     /// Last mouse press (time + position), for double/triple-click detection.
     last_click: Option<(Instant, (f32, f32), u32)>,
+    /// Whether the editor caret is currently in its visible blink phase.
+    caret_visible: bool,
+    /// Next time the caret blink phase should toggle.
+    caret_blink_next: Instant,
     last_frame: Instant,
 }
 
@@ -172,6 +217,16 @@ const SCROLLBAR_MARGIN: f32 = 3.0;
 /// disk write per keystroke; short enough that a crash loses at most a
 /// few seconds of work.
 const AUTOSAVE_DELAY: std::time::Duration = std::time::Duration::from_millis(2_500);
+const CARET_BLINK_PERIOD: Duration = Duration::from_millis(500);
+#[cfg(target_os = "linux")]
+const LINUX_APP_ID: &str = "com.hihusky.wisp";
+#[cfg(target_os = "linux")]
+const LINUX_APP_INSTANCE: &str = "wisp";
+
+#[cfg(target_os = "linux")]
+fn with_linux_desktop_id(attrs: WindowAttributes) -> WindowAttributes {
+    WindowAttributesExtWayland::with_name(attrs, LINUX_APP_ID, LINUX_APP_INSTANCE)
+}
 
 /// Count the words and non-newline characters in a note body, used in the
 /// status bar. Words are Unicode-aware runs of non-whitespace; characters
@@ -181,6 +236,26 @@ fn count_words_and_chars(body: &str) -> (usize, usize) {
     let words = body.split_whitespace().count();
     let chars = body.chars().filter(|c| *c != '\n' && *c != '\r').count();
     (words, chars)
+}
+
+/// Translate winit's modifier state into flux-ui's `FX_MOD_*` mask, fed to the
+/// per-frame `Input` so widgets (the textfield's shift-to-select, ctrl
+/// shortcuts) see the live modifiers.
+fn flux_mods(m: ModifiersState) -> u32 {
+    let mut mask = 0u32;
+    if m.shift_key() {
+        mask |= mods::SHIFT;
+    }
+    if m.control_key() {
+        mask |= mods::CTRL;
+    }
+    if m.alt_key() {
+        mask |= mods::ALT;
+    }
+    if m.super_key() {
+        mask |= mods::SUPER;
+    }
+    mask
 }
 
 /// Paint the scrollbar on the right edge of the editor region. Returns the
@@ -232,14 +307,26 @@ impl App {
     /// so the user can review (Ctrl+S to keep, Ctrl+Z to discard). No
     /// SAMPLE is injected — this is the real product surface.
     pub fn from_store() -> Self {
-        let (store, editor, recovered) = match Store::open_default() {
+        // Load settings before choosing the landing note: the startup mode
+        // decides whether we reopen the last note or start blank.
+        let opened = Store::open_default();
+        let settings = opened
+            .as_ref()
+            .ok()
+            .map(|s| s.load_settings())
+            .unwrap_or_default();
+        let (store, editor, recovered) = match opened {
             Ok(store) => {
                 let aliases = store.load_aliases();
                 let list = store.list(&aliases).unwrap_or_default();
                 // Pick the most-recent note id that has either a saved body
                 // OR a pending draft — drafts sort first because they imply
-                // recent edits.
-                let pick = list.first().map(|m| m.id);
+                // recent edits. NewNote startup always starts blank.
+                let pick = if matches!(settings.startup, StartupMode::NewNote) {
+                    None
+                } else {
+                    list.first().map(|m| m.id)
+                };
                 let mut recovered = false;
                 let editor = match pick {
                     Some(id) => {
@@ -263,15 +350,12 @@ impl App {
                 (None, Editor::empty(), false)
             }
         };
-        let settings = store
-            .as_ref()
-            .map(|s| s.load_settings())
-            .unwrap_or_default();
         let aliases = store.as_ref().map(|s| s.load_aliases()).unwrap_or_default();
         let data_dir = store
             .as_ref()
             .map(|s| s.data_root().display().to_string())
             .unwrap_or_else(|| "(in-memory; no store)".to_string());
+        let now = Instant::now();
         let mut app = App {
             window: None,
             ui: None,
@@ -293,7 +377,14 @@ impl App {
             scroll_thumb: None,
             palette: PaletteState::new(),
             sidebar_search: chrome::SidebarSearch::new(),
+            sidebar_search_buf: TextBuf::new(256, ""),
+            ui_text: String::new(),
+            ui_keys: Vec::new(),
+            sidebar_preedit: None,
+            sidebar_composing: false,
             context_menu: ContextMenuState::new(),
+            confirm_close: chrome::ConfirmCloseState::new(),
+            note_bodies: HashMap::new(),
             aliases,
             right_mouse_down: false,
             pending_right_press: false,
@@ -301,6 +392,7 @@ impl App {
             find: FindState::new(),
             find_field: FindField::Query,
             toasts: Toasts::new(),
+            settings_draft: None,
             last_title: String::new(),
             last_edit_at: None,
             autosave_done_since_last_edit: false,
@@ -324,7 +416,9 @@ impl App {
             drag_selecting: false,
             chrome_cursor_over_text: false,
             last_click: None,
-            last_frame: Instant::now(),
+            caret_visible: true,
+            caret_blink_next: now + CARET_BLINK_PERIOD,
+            last_frame: now,
         };
         app.refresh_notes();
         app.sync_current_working_note();
@@ -390,9 +484,15 @@ impl App {
     /// Rebuild the sidebar's note list from the store (most-recent first).
     /// The stored title is the *display* title: alias if set, otherwise the
     /// title derived from the note's first non-empty line.
+    ///
+    /// Also reconciles the full-text-search body cache (`note_bodies`):
+    /// history bodies not yet cached are loaded lazily, and entries for notes
+    /// no longer in the store (or open Working set) are dropped. Working notes
+    /// are always live in the editor/working set, so their bodies never need
+    /// loading here.
     fn refresh_notes(&mut self) {
         if let Some(store) = self.store.as_ref() {
-            self.notes = store
+            let list: Vec<(NoteId, String)> = store
                 .list(&self.aliases)
                 .map(|list| {
                     list.into_iter()
@@ -408,6 +508,28 @@ impl App {
                         .collect()
                 })
                 .unwrap_or_default();
+
+            // Lazily fill the body cache for newly-seen history notes. Each
+            // body is read at most once per lifetime in the cache; edits to
+            // the current note are mirrored by `sync_current_working_note`.
+            for (id, _) in &list {
+                if !self.note_bodies.contains_key(id) {
+                    if let Ok(note) = store.load(*id) {
+                        self.note_bodies.insert(*id, note.body);
+                    }
+                }
+            }
+            // Drop cached bodies whose notes are gone from History AND Working.
+            // Keep the current editor note (it may be brand-new/unsaved).
+            let live: HashSet<NoteId> = list
+                .iter()
+                .map(|(id, _)| *id)
+                .chain(self.working_notes.iter().map(|w| w.note.id))
+                .chain(std::iter::once(self.editor.note().id))
+                .collect();
+            self.note_bodies.retain(|id, _| live.contains(id));
+
+            self.notes = list;
         } else {
             self.notes.clear();
             self.trash_notes.clear();
@@ -419,6 +541,10 @@ impl App {
             note: self.editor.note().clone(),
             dirty: self.dirty,
         };
+        // Mirror the live body into the search cache so a query against the
+        // note the user is actively typing in stays in sync frame-to-frame.
+        self.note_bodies
+            .insert(current.note.id, current.note.body.clone());
         match self
             .working_notes
             .iter()
@@ -623,7 +749,8 @@ impl App {
                 true
             }
             Key::Named(NamedKey::Tab) => {
-                self.editor.insert("    ");
+                let n = self.settings.tab_width.round().clamp(1.0, 8.0) as usize;
+                self.editor.insert(&" ".repeat(n));
                 true
             }
             Key::Named(NamedKey::ArrowLeft) => {
@@ -691,6 +818,12 @@ impl App {
             _ => {
                 if let Some(t) = text {
                     if !t.is_empty() && !t.chars().all(|c| c.is_control()) {
+                        if self.settings.auto_pair && t.chars().count() == 1 {
+                            let ch = t.chars().next().unwrap();
+                            if self.auto_pair_insert(ch) {
+                                return true;
+                            }
+                        }
                         self.editor.insert(t);
                         return true;
                     }
@@ -698,6 +831,29 @@ impl App {
                 false
             }
         }
+    }
+
+    /// Insert a matching closer for `ch` and leave the caret between the pair.
+    /// Returns `false` for characters that are not auto-paired so the caller
+    /// falls back to a plain insert.
+    fn auto_pair_insert(&mut self, ch: char) -> bool {
+        let close = match ch {
+            '(' => Some(')'),
+            '[' => Some(']'),
+            '{' => Some('}'),
+            '"' | '\'' | '`' => Some(ch),
+            _ => None,
+        };
+        let Some(close) = close else {
+            return false;
+        };
+        let mut pair = String::new();
+        pair.push(ch);
+        pair.push(close);
+        self.editor.insert(&pair);
+        // Sit the caret between the opener and the closer.
+        self.editor.move_left();
+        true
     }
 
     fn is_ctrl_shortcut(&self, key: &Key, ch: &str) -> bool {
@@ -751,6 +907,7 @@ impl App {
     /// that mutates the editor body (typing, paste, undo, IME commit, etc.)
     /// instead of sprinkling the same bookkeeping at each call site.
     fn note_edit(&mut self) {
+        self.reset_caret_blink();
         self.dirty = true;
         self.last_edit_at = Some(Instant::now());
         self.autosave_done_since_last_edit = false;
@@ -816,11 +973,48 @@ impl App {
         self.autosave_done_since_last_edit = true;
     }
 
+    fn reset_caret_blink(&mut self) {
+        self.caret_visible = true;
+        self.caret_blink_next = Instant::now() + CARET_BLINK_PERIOD;
+    }
+
     fn persist_settings(&self) {
         if let Some(store) = self.store.as_ref() {
             if let Err(e) = store.save_settings(&self.settings) {
                 log::warn!("could not save settings: {e}");
             }
+        }
+    }
+
+    /// The platform's reported colour-scheme preference (`true` = dark).
+    fn system_dark(&self) -> Option<bool> {
+        self.window
+            .as_ref()
+            .and_then(|w| w.theme())
+            .map(|t| matches!(t, SystemTheme::Dark))
+    }
+
+    /// Resolve the effective light/dark choice from the theme setting and the
+    /// platform preference (used only by Auto).
+    fn dark(&self) -> bool {
+        self.settings.is_dark(self.system_dark())
+    }
+
+    /// Given the full editor region width, return the (possibly narrowed)
+    /// text-column width and the left offset that centres it. Driven by the
+    /// `page_width` setting.
+    fn editor_column(&self, full_w: f32) -> (f32, f32) {
+        let page_w = full_w.min(self.settings.page_width.max(1.0));
+        let x_off = ((full_w - page_w) / 2.0).max(0.0);
+        (page_w, x_off)
+    }
+
+    /// Map the user-chosen font family onto the flux-text family enum.
+    fn flux_family(&self) -> wisp_render::Family {
+        match self.settings.font_family {
+            wisp_core::FontFamily::Sans => wisp_render::Family::FLUX_TEXT_FAMILY_SANS,
+            wisp_core::FontFamily::Serif => wisp_render::Family::FLUX_TEXT_FAMILY_SERIF,
+            wisp_core::FontFamily::Mono => wisp_render::Family::FLUX_TEXT_FAMILY_MONO,
         }
     }
 
@@ -915,47 +1109,42 @@ impl App {
     }
 
     // ---- sidebar quick-filter --------------------------------------
-
-    /// Handle a keystroke while the sidebar filter input is open. Printable
-    /// text extends the query, Backspace edits the last char, Escape closes
-    /// the input (and clears the filter). Everything else is swallowed so
-    /// the editor underneath doesn't double-handle it.
-    fn handle_sidebar_search_key(&mut self, key: &Key, text: Option<&str>) {
-        self.sidebar_search.clear_preedit();
-        match key {
-            Key::Named(NamedKey::Escape) => {
-                self.sidebar_search.close();
-            }
-            Key::Named(NamedKey::Backspace) => {
-                self.sidebar_search.query.pop();
-            }
-            _ => {
-                if let Some(t) = text {
-                    if !t.is_empty() && !t.chars().all(|c| c.is_control()) {
-                        self.sidebar_search.query.push_str(t);
-                    }
-                }
-            }
-        }
-    }
+    // (Editing is owned by flux-ui's textfield; see the KeyboardInput and
+    // `redraw` input-feeding code. Nothing host-side here anymore.)
 
     // ---- note context menu (alias / trash) --------------------------
 
-    /// Remove a clean note from this window's Working set. Dirty rows stay
-    /// open to avoid silently dropping unsaved edits.
-    fn close_working_note(&mut self, id: NoteId) {
+    /// Whether a Working note (current or stashed) has unsaved edits.
+    fn is_working_note_dirty(&self, id: NoteId) -> bool {
         let current_dirty = self.editor.note().id == id && self.dirty;
         let stashed_dirty = self
             .working_notes
             .iter()
             .any(|entry| entry.note.id == id && entry.dirty);
-        if current_dirty || stashed_dirty {
-            self.toasts
-                .warn("Save the note before closing it from Working");
-            return;
-        }
+        current_dirty || stashed_dirty
+    }
 
+    /// Display title (alias if set, otherwise the derived title) of a Working
+    /// note, for the confirm dialog message. Returns "Untitled" if the id
+    /// isn't in the Working set (shouldn't happen — the menu targets a row).
+    fn working_note_display_title(&self, id: NoteId) -> String {
+        if let Some(a) = self.aliases.get(id) {
+            return a.to_string();
+        }
+        for entry in &self.working_notes {
+            if entry.note.id == id {
+                return entry.note.title().to_string();
+            }
+        }
+        self.editor.note().title().to_string()
+    }
+
+    /// Remove `id` from this window's Working set and activate the next note.
+    /// Callers must have already resolved the dirty case (save / discard via
+    /// the confirm dialog) — this unconditionally closes.
+    fn close_working_note(&mut self, id: NoteId) {
         self.working_notes.retain(|entry| entry.note.id != id);
+        self.note_bodies.remove(&id);
         if self.editor.note().id != id {
             return;
         }
@@ -984,6 +1173,57 @@ impl App {
             .map(Store::create)
             .unwrap_or_else(Note::new);
         self.activate_editor(note, false);
+    }
+
+    /// Save a Working note by id: the current editor note goes through the
+    /// normal [`save`] path; a stashed note is written to the store directly.
+    /// Used by the confirm dialog's "Save" choice for a non-current note.
+    fn save_working_note(&mut self, id: NoteId) {
+        if self.editor.note().id == id {
+            self.save();
+            return;
+        }
+        let Some(store) = self.store.as_ref() else {
+            // No store ⇒ nothing to persist; just mark it clean.
+            if let Some(entry) = self
+                .working_notes
+                .iter_mut()
+                .find(|e| e.note.id == id)
+            {
+                entry.dirty = false;
+            }
+            return;
+        };
+        let saved = self
+            .working_notes
+            .iter_mut()
+            .find(|e| e.note.id == id)
+            .map(|entry| {
+                let rc = store.save(&mut entry.note);
+                entry.dirty = false;
+                let _ = store.discard_draft(id);
+                rc
+            });
+        if matches!(saved, Some(Ok(()))) {
+            self.refresh_notes();
+            self.toasts.info("Saved");
+        } else if let Some(Err(e)) = saved {
+            log::error!("save failed: {e}");
+            self.toasts
+                .error(format!("Save failed: {e}").trim_end_matches('\n'));
+        }
+    }
+
+    /// Discard any crash-recovery draft for `id` (the "Don't Save" choice).
+    /// The in-memory Working entry is dropped by the subsequent
+    /// [`close_working_note`]; this just prevents the autosave draft from
+    /// resurrecting the discarded content next time the note opens.
+    fn discard_working_note_draft(&mut self, id: NoteId) {
+        if let Some(store) = self.store.as_ref() {
+            if let Err(e) = store.discard_draft(id) {
+                log::warn!("could not discard draft for {id}: {e}");
+            }
+        }
     }
 
     /// Move a note to the store trash, refresh the sidebar, and switch the
@@ -1247,6 +1487,16 @@ impl App {
         self.view == View::Editor && self.cursor.0 >= chrome::sidebar_width(self.sidebar_expanded)
     }
 
+    fn editor_text_focus_active(&self) -> bool {
+        self.view == View::Editor
+            && !self.palette.open
+            && !self.context_menu.is_editing()
+            && !self.find.open
+            && !(self.sidebar_search.open
+                && self.sidebar_expanded
+                && self.sidebar_search.is_focused())
+    }
+
     /// Whether the cursor is currently on the scrollbar's x range. The thumb
     /// y range is checked separately by the press handler (we still want
     /// clicks on the empty track to page up/down).
@@ -1288,11 +1538,18 @@ impl App {
         let scale = gfx.scale.max(0.1);
         let logical_w = sw as f32 / scale;
         let sidebar_w = chrome::sidebar_width(self.sidebar_expanded);
-        let editor_w = (logical_w - sidebar_w).max(1.0);
-        let theme = if self.settings.dark {
+        let full_w = (logical_w - sidebar_w).max(1.0);
+        let (page_w, x_off) = self.editor_column(full_w);
+        let theme = if self.dark() {
             Theme::dark()
         } else {
             Theme::light()
+        };
+        let layout = page::Layout {
+            body_px: self.settings.font_size,
+            line_mult: self.settings.line_height,
+            code_line_numbers: self.settings.code_line_numbers,
+            show_invisibles: self.settings.show_invisibles,
         };
 
         Some(page::hit_test_note(
@@ -1301,11 +1558,11 @@ impl App {
             self.editor.body(),
             Some(self.editor.caret()),
             &gfx.images,
-            self.cursor.0 - sidebar_w,
+            self.cursor.0 - sidebar_w - x_off,
             self.cursor.1,
-            editor_w,
+            page_w,
             self.scroll_y,
-            self.settings.font_size,
+            &layout,
         ))
     }
 
@@ -1326,7 +1583,27 @@ impl App {
                 self.close_palette();
             }
             chrome::Action::CloseWorkingNote(id) => {
+                // A dirty note needs an explicit decision: open the confirm
+                // dialog. A clean note (or one with no store) closes at once.
+                if self.is_working_note_dirty(id) && self.store.is_some() {
+                    let title = self.working_note_display_title(id);
+                    self.confirm_close.open(id, title);
+                } else {
+                    self.close_working_note(id);
+                }
+            }
+            chrome::Action::ConfirmCloseSave(id) => {
+                self.confirm_close.close();
+                self.save_working_note(id);
                 self.close_working_note(id);
+            }
+            chrome::Action::ConfirmCloseDiscard(id) => {
+                self.confirm_close.close();
+                self.discard_working_note_draft(id);
+                self.close_working_note(id);
+            }
+            chrome::Action::ConfirmCloseCancel => {
+                self.confirm_close.close();
             }
             chrome::Action::TrashNote(id) => {
                 self.trash_note(id);
@@ -1342,6 +1619,22 @@ impl App {
             }
             chrome::Action::ReplaceAll => {
                 self.replace_all();
+            }
+            chrome::Action::SettingsSave => {
+                if let Some(draft) = self.settings_draft.take() {
+                    self.settings = draft;
+                    self.persist_settings();
+                }
+                self.view = View::Editor;
+            }
+            chrome::Action::SettingsCancel => {
+                self.settings_draft = None;
+                self.view = View::Editor;
+            }
+            chrome::Action::SettingsReset => {
+                if let Some(draft) = self.settings_draft.as_mut() {
+                    *draft = Settings::default();
+                }
             }
         }
     }
@@ -1544,12 +1837,9 @@ impl App {
         let scale = gfx.scale.max(0.1);
         let logical_w = sw as f32 / scale;
         let logical_h = sh as f32 / scale;
-        let dt = {
-            let now = Instant::now();
-            let dt = (now - self.last_frame).as_secs_f32();
-            self.last_frame = now;
-            dt
-        };
+        let frame_at = Instant::now();
+        let dt = (frame_at - self.last_frame).as_secs_f32();
+        self.last_frame = frame_at;
 
         // Drive the crash-recovery autosave once per frame. Cheap when
         // nothing's dirty; debounced when the user is actively typing so
@@ -1582,11 +1872,38 @@ impl App {
             input.set_scroll(0.0, self.ui_scroll);
         }
 
+        // flux-ui text input: modifier state every frame, and route the
+        // keystrokes/IME accumulated since the last frame into flux-ui while
+        // the sidebar search field owns focus. flux-ui routes them to its
+        // focused textfield (the only one in this app), which owns the
+        // cursor/selection/preedit. The accumulators are cleared after the
+        // frame (see the per-frame reset below).
+        input.set_mods(flux_mods(self.modifiers));
+        let sidebar_focused = self.sidebar_search.open
+            && self.sidebar_expanded
+            && self.sidebar_search.is_focused();
+        if sidebar_focused {
+            if !self.ui_text.is_empty() {
+                input.set_text(&self.ui_text);
+            }
+            for &(k, pressed, repeat) in &self.ui_keys {
+                input.push_key(k, pressed, repeat);
+            }
+            if let Some((ref text, caret)) = self.sidebar_preedit {
+                input.set_preedit(text, caret, caret, caret);
+            }
+        }
+
         ui.set_scale(scale);
-        ui.set_theme(chrome::chrome_theme(self.settings.dark));
+        ui.set_theme(chrome::chrome_theme(self.dark()));
 
         let mut view = self.view;
-        let mut settings = self.settings;
+        // While the Settings page is open, edits target the in-progress draft
+        // (staged for Save/Cancel/Reset), not the live settings. Outside the
+        // Settings page the snapshot edits flow straight back into the live
+        // value, preserving the original auto-save behaviour.
+        let editing_draft = self.settings_draft.is_some();
+        let mut settings = self.settings_draft.unwrap_or(self.settings);
         let working_notes = self.working_note_rows();
         let history_notes = self.history_note_rows();
         let trash_notes = self.trash_note_rows();
@@ -1614,6 +1931,7 @@ impl App {
             let mut sidebar_search = std::mem::take(&mut self.sidebar_search);
             let was_alias_editing = self.context_menu.is_editing();
             let mut context_menu = std::mem::take(&mut self.context_menu);
+            let mut confirm_close = std::mem::take(&mut self.confirm_close);
             let mut find = std::mem::take(&mut self.find);
             let mut toasts = std::mem::take(&mut self.toasts);
             let mut chrome_cursor_over_text = false;
@@ -1625,6 +1943,7 @@ impl App {
                     working_notes: &working_notes,
                     history_notes: &history_notes,
                     trash_notes: &trash_notes,
+                    note_bodies: &self.note_bodies,
                     working_current,
                     history_current,
                     data_dir,
@@ -1634,7 +1953,9 @@ impl App {
                     char_count,
                     palette: &mut palette,
                     sidebar_search: &mut sidebar_search,
+                    sidebar_search_buf: &mut self.sidebar_search_buf,
                     context_menu: &mut context_menu,
+                    confirm_close: &mut confirm_close,
                     find: &mut find,
                     toasts: &mut toasts,
                     actions: &mut actions,
@@ -1645,6 +1966,7 @@ impl App {
             self.palette = palette;
             self.sidebar_search = sidebar_search;
             self.context_menu = context_menu;
+            self.confirm_close = confirm_close;
             if self.context_menu.is_editing() && !was_alias_editing {
                 self.ime_preedit = None;
                 self.ime_manual_commit = None;
@@ -1653,16 +1975,50 @@ impl App {
             self.toasts = toasts;
             self.chrome_cursor_over_text = chrome_cursor_over_text;
         }
+        // Caret rect of flux-ui's focused text widget (the sidebar search
+        // field), in UI-space logical pixels. Zero-sized when nothing flux-ui
+        // owns is focused. Used below to position the platform IME candidate
+        // window over the search field instead of the editor caret.
+        let flux_caret = ui.caret_rect();
+        let prev_view = self.view;
         self.view = view;
+        // Entering the Settings page snapshots the live settings into a draft
+        // so the page can be Saved / Cancelled / Reset as a unit. Leaving the
+        // page without clicking Save (Esc, nav icon, or a Save/Cancel action
+        // that already cleared the draft) discards any pending edits.
+        if prev_view != View::Settings && self.view == View::Settings {
+            self.settings_draft = Some(self.settings);
+        } else if prev_view == View::Settings
+            && self.view != View::Settings
+            && self.settings_draft.is_some()
+        {
+            self.settings_draft = None;
+        }
         self.update_cursor_icon();
         self.pending_press = false;
         self.pending_release = false;
         self.pending_right_press = false;
         self.pending_right_release = false;
         self.ui_scroll = 0.0;
+        // flux-ui consumed these during the frame; reset for the next one.
+        self.ui_text.clear();
+        self.ui_keys.clear();
+        // If the search field was closed this frame (any path: X button, tab
+        // switch, collapse), reset its buffer and IME mirror so reopening
+        // starts empty — matching the old host-owned close() semantics. The
+        // buffer persists while the field stays open so flux-ui keeps its
+        // caret across frames.
+        if !self.sidebar_search.open {
+            self.sidebar_search_buf.set("");
+            self.sidebar_preedit = None;
+            self.sidebar_composing = false;
+        }
 
         // Persist a settings change (theme/font/sidebar default).
-        if settings != self.settings {
+        if editing_draft {
+            // Keep the draft in sync; Save (an Action) commits + persists.
+            self.settings_draft = Some(settings);
+        } else if settings != self.settings {
             self.settings = settings;
             self.persist_settings();
         }
@@ -1684,17 +2040,23 @@ impl App {
         }
 
         // --- 2. Render ----------------------------------------------------
-        let theme = if self.settings.dark {
+        let theme = if self.dark() {
             Theme::dark()
         } else {
             Theme::light()
         };
-        let body_px = self.settings.font_size;
+        let layout = page::Layout {
+            body_px: self.settings.font_size,
+            line_mult: self.settings.line_height,
+            code_line_numbers: self.settings.code_line_numbers,
+            show_invisibles: self.settings.show_invisibles,
+        };
         let render_view = self.view;
         // Match the chrome built/rendered this frame (see the `expanded`
         // snapshot above), not the post-action state.
         let sidebar_w = chrome::sidebar_width(expanded);
-        let editor_w = (logical_w - sidebar_w).max(1.0);
+        let full_w = (logical_w - sidebar_w).max(1.0);
+        let (page_w, x_off) = self.editor_column(full_w);
 
         let frame = match gfx.surface.begin_frame() {
             Ok(f) => f,
@@ -1728,6 +2090,10 @@ impl App {
         }
 
         gfx.engine.frame_reset();
+        // Apply the user-chosen body font family engine-wide. Code runs pin
+        // their own family (mono) at the style level, so this only affects
+        // body text. A field assignment under the hood; cheap to set per frame.
+        gfx.engine.set_default_family(self.flux_family());
         let mut metrics = None;
         if gfx
             .canvas
@@ -1739,11 +2105,7 @@ impl App {
                 // this region; flux-text reads the live transform scale so the
                 // glyphs stay crisp, and the canvas returns to identity for the
                 // flux-ui chrome, which applies its own scale.
-                let editor_text_focus = !self.context_menu.is_editing()
-                    && !self.find.open
-                    && !(self.sidebar_search.open
-                        && self.sidebar_expanded
-                        && self.sidebar_search.is_focused());
+                let editor_text_focus = self.editor_text_focus_active();
                 let preedit = if editor_text_focus {
                     self.ime_preedit.as_ref().map(|(t, c)| page::Preedit {
                         text: t.as_str(),
@@ -1763,6 +2125,13 @@ impl App {
                 } else {
                     Vec::new()
                 };
+                // The text column is centred within the editor region when
+                // the window is wider than the configured page width. Paint
+                // the note in a nested transform so the scrollbar (drawn in
+                // the outer, full-width transform below) stays at the
+                // window's right edge.
+                gfx.canvas.save();
+                gfx.canvas.translate(x_off, 0.0);
                 metrics = Some(page::paint_note(
                     &gfx.canvas,
                     &gfx.engine,
@@ -1773,10 +2142,12 @@ impl App {
                     preedit,
                     &highlights,
                     &gfx.images,
-                    editor_w,
+                    page_w,
                     self.scroll_y,
-                    body_px,
+                    &layout,
+                    self.caret_visible,
                 ));
+                gfx.canvas.restore();
                 // Scrollbar: drawn inside the editor's transform so its
                 // coordinates are editor-local logical pixels. Cached on
                 // self for the mouse handler to hit-test. Uses the cached
@@ -1785,7 +2156,7 @@ impl App {
                 self.scroll_thumb = paint_scrollbar(
                     &gfx.canvas,
                     theme,
-                    editor_w,
+                    full_w,
                     // Reserve STATUS_BAR_H at the bottom so the scrollbar
                     // ends at the status bar's top edge, not the window's.
                     (logical_h - chrome::STATUS_BAR_H).max(1.0),
@@ -1824,6 +2195,28 @@ impl App {
             // follows it. winit takes a logical position + size and converts
             // internally — sent every frame so the IME tracks the live caret,
             // not just on moves.
+            //
+            // Sidebar search field owns focus → position the candidate window
+            // over flux-ui's textfield caret. The editor branch below is
+            // skipped naturally in that case (editor_text_focus excludes the
+            // sidebar, so paint_note reports no caret).
+            if sidebar_focused && flux_caret.w > 0.0 {
+                if let Some(w) = self.window.as_ref() {
+                    let pos: winit::dpi::PhysicalPosition<f64> =
+                        winit::dpi::LogicalPosition::<f64>::new(
+                            flux_caret.x as f64,
+                            flux_caret.y as f64,
+                        )
+                        .to_physical(scale as f64);
+                    let size: winit::dpi::PhysicalSize<f64> =
+                        winit::dpi::LogicalSize::<f64>::new(
+                            flux_caret.w as f64,
+                            flux_caret.h.max(8.0) as f64,
+                        )
+                        .to_physical(scale as f64);
+                    w.set_ime_cursor_area(pos, size);
+                }
+            }
             if let Some(cy) = m.caret_y {
                 if let Some(w) = self.window.as_ref() {
                     let sidebar_w_logical = chrome::sidebar_width(expanded);
@@ -1895,6 +2288,8 @@ impl ApplicationHandler for App {
         let attrs = Window::default_attributes()
             .with_title("wisp")
             .with_inner_size(winit::dpi::LogicalSize::new(960.0, 680.0));
+        #[cfg(target_os = "linux")]
+        let attrs = with_linux_desktop_id(attrs);
         let window = match event_loop.create_window(attrs) {
             Ok(w) => w,
             Err(e) => {
@@ -1938,6 +2333,15 @@ impl ApplicationHandler for App {
                 }
                 if let Some(ui) = self.ui.as_mut() {
                     ui.set_scale(s);
+                }
+            }
+            WindowEvent::ThemeChanged(_) => {
+                // Only Auto mode cares: the resolved light/dark choice may
+                // flip when the OS switches its colour scheme.
+                if matches!(self.settings.theme, wisp_core::ThemeMode::Auto) {
+                    if let Some(w) = self.window.as_ref() {
+                        w.request_redraw();
+                    }
                 }
             }
             WindowEvent::Focused(focused) => {
@@ -2000,7 +2404,13 @@ impl ApplicationHandler for App {
                             // Scrollbar gets first claim on clicks in the
                             // editor area: dragging the thumb or paging
                             // when the click lands on the empty track.
-                            if self.cursor_on_scrollbar_track() {
+                            if self.confirm_close.is_open() {
+                                // Modal's up: the press still goes to flux
+                                // (so dialog buttons can fire) via
+                                // `pending_press`, but skip host-side
+                                // editor/scrollbar handling so nothing
+                                // happens behind the dialog.
+                            } else if self.cursor_on_scrollbar_track() {
                                 if let Some((tx, ty, tw, th)) = self.scroll_thumb {
                                     let sidebar_w = chrome::sidebar_width(self.sidebar_expanded);
                                     let local_x = self.cursor.0 - sidebar_w;
@@ -2064,6 +2474,7 @@ impl ApplicationHandler for App {
                                 if !opened_link {
                                     if let Some(caret) = self.editor_click_caret() {
                                         let now = Instant::now();
+                                        self.reset_caret_blink();
                                         // Count consecutive clicks within 500ms
                                         // and ~5px of the last one: 1 → 2 → 3 → 1…
                                         let count = match self.last_click {
@@ -2157,25 +2568,36 @@ impl ApplicationHandler for App {
                     && self.sidebar_search.is_focused()
                     && self.view == View::Editor
                 {
+                    // flux-ui's textfield owns the preedit; we mirror it here
+                    // so it can be re-fed every frame (the per-frame Input is
+                    // reset between frames) and track composition state for
+                    // the keystroke-swallow guard above. Commits arrive as
+                    // plain text through the same accumulator as typed chars.
                     match ime {
                         Ime::Enabled | Ime::Disabled => {
-                            self.sidebar_search.clear_preedit();
-                            self.ime_manual_commit = None;
+                            self.sidebar_preedit = None;
+                            self.sidebar_composing = false;
                         }
-                        Ime::Preedit(text, _caret) => {
-                            self.ime_manual_commit = None;
+                        Ime::Preedit(text, caret) => {
                             if text.is_empty() {
-                                self.sidebar_search.clear_preedit();
+                                self.sidebar_preedit = None;
+                                self.sidebar_composing = false;
                             } else {
-                                self.sidebar_search.set_preedit(text);
+                                // winit's caret is a byte range (start, end);
+                                // use the trailing edge as the caret offset,
+                                // falling back to the end of the composition.
+                                let c = caret
+                                    .map(|(s, e)| (e.max(s)) as u32)
+                                    .unwrap_or(text.len() as u32);
+                                self.sidebar_preedit = Some((text, c));
+                                self.sidebar_composing = true;
                             }
                         }
                         Ime::Commit(s) => {
-                            self.ime_manual_commit = None;
+                            self.sidebar_preedit = None;
+                            self.sidebar_composing = false;
                             if !s.is_empty() {
-                                self.sidebar_search.commit_preedit(&s);
-                            } else {
-                                self.sidebar_search.clear_preedit();
+                                self.ui_text.push_str(&s);
                             }
                         }
                     }
@@ -2232,6 +2654,17 @@ impl ApplicationHandler for App {
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.state == ElementState::Pressed {
+                    // The confirm-close dialog is modal: swallow every key so
+                    // it can't reach the editor/sidebar beneath. Esc cancels.
+                    if self.confirm_close.is_open() {
+                        if matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
+                            self.confirm_close.close();
+                        }
+                        if let Some(w) = self.window.as_ref() {
+                            w.request_redraw();
+                        }
+                        return;
+                    }
                     // Inline alias editing owns text input while active. Put
                     // it before the editor IME guard so composition keys don't
                     // move the main document caret or leak into the body.
@@ -2263,7 +2696,7 @@ impl ApplicationHandler for App {
                     if self.sidebar_search.open
                         && self.sidebar_expanded
                         && self.sidebar_search.is_focused()
-                        && self.sidebar_search.is_composing()
+                        && self.sidebar_composing
                     {
                         let is_shortcut =
                             self.modifiers.control_key() || self.modifiers.super_key();
@@ -2279,7 +2712,10 @@ impl ApplicationHandler for App {
                         if is_shortcut || is_modifier_only {
                             // Fall through to regular shortcut handling.
                         } else if matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
-                            self.sidebar_search.clear_preedit();
+                            // Cancel the composition; the IME confirms with
+                            // an empty Preedit, but clear our mirror now.
+                            self.sidebar_preedit = None;
+                            self.sidebar_composing = false;
                             if let Some(w) = self.window.as_ref() {
                                 w.request_redraw();
                             }
@@ -2364,17 +2800,58 @@ impl ApplicationHandler for App {
                         }
                         return;
                     }
-                    // The sidebar quick-filter input captures non-Ctrl
-                    // keystrokes while open (same model as the find bar):
-                    // printable text extends the query, Backspace edits,
-                    // Escape closes. Ctrl-prefixed shortcuts still fall
-                    // through so Ctrl+S etc. keep working.
+                    // The sidebar quick-filter is owned by flux-ui's
+                    // textfield. Route non-Ctrl/Cmd keystrokes to it
+                    // (accumulated here, fed to flux-ui next frame):
+                    // printable text extends the query, Backspace/Delete and
+                    // the arrows/Home/End edit and move the caret, Escape
+                    // closes. Ctrl/Cmd shortcuts fall through so Ctrl+S etc.
+                    // keep working. While composing, the guard above already
+                    // swallowed movement keys for the IME.
                     if self.sidebar_search.open
                         && self.sidebar_expanded
                         && self.sidebar_search.is_focused()
                         && !self.modifiers.control_key()
+                        && !self.modifiers.super_key()
                     {
-                        self.handle_sidebar_search_key(&event.logical_key, event.text.as_deref());
+                        match &event.logical_key {
+                            Key::Named(NamedKey::Escape) => {
+                                // Closing the field resets the buffer + IME
+                                // mirror in the per-frame redraw reconciliation.
+                                self.sidebar_search.close();
+                            }
+                            Key::Named(NamedKey::Backspace) => {
+                                self.ui_keys.push((key::BACKSPACE, true, event.repeat));
+                            }
+                            Key::Named(NamedKey::Delete) => {
+                                self.ui_keys.push((key::DELETE, true, event.repeat));
+                            }
+                            Key::Named(NamedKey::ArrowLeft) => {
+                                self.ui_keys.push((key::LEFT, true, event.repeat));
+                            }
+                            Key::Named(NamedKey::ArrowRight) => {
+                                self.ui_keys.push((key::RIGHT, true, event.repeat));
+                            }
+                            Key::Named(NamedKey::Home) => {
+                                self.ui_keys.push((key::HOME, true, event.repeat));
+                            }
+                            Key::Named(NamedKey::End) => {
+                                self.ui_keys.push((key::END, true, event.repeat));
+                            }
+                            _ => {
+                                // Printable text arrives via `event.text`.
+                                // Skip control-only payloads (bare Tab, …) so
+                                // they don't insert stray characters; multi-
+                                // char text from dead-key combos is kept.
+                                if let Some(t) = event.text.as_deref() {
+                                    if !t.is_empty()
+                                        && !t.chars().all(|c| c.is_control())
+                                    {
+                                        self.ui_text.push_str(t);
+                                    }
+                                }
+                            }
+                        }
                         if let Some(w) = self.window.as_ref() {
                             w.request_redraw();
                         }
@@ -2484,6 +2961,7 @@ impl ApplicationHandler for App {
                     {
                         self.view = View::Editor;
                     } else if self.view == View::Editor {
+                        self.reset_caret_blink();
                         let changed = self.handle_key(&event.logical_key, event.text.as_deref());
                         if changed {
                             self.note_edit();
@@ -2555,8 +3033,8 @@ impl ApplicationHandler for App {
         // the debounce deadline so the draft actually gets written. Without
         // this, `ControlFlow::Wait` would sleep until the next input event
         // and a user who steps away mid-edit could lose up to that long.
-        use std::time::{Duration, Instant};
-        let next = self.last_edit_at.and_then(|last| {
+        let now = Instant::now();
+        let autosave_deadline = self.last_edit_at.and_then(|last| {
             if self.autosave_done_since_last_edit {
                 None
             } else {
@@ -2568,14 +3046,28 @@ impl ApplicationHandler for App {
         // Also wake periodically to let toasts expire (so their final frame
         // is dropped on time even without input). 1s is plenty.
         let toast_deadline = if !self.toasts.is_empty() {
-            Some(Instant::now() + Duration::from_secs(1))
+            Some(now + Duration::from_secs(1))
         } else {
             None
         };
-        let deadline = match (next, toast_deadline) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
+        let caret_deadline = if self.editor_text_focus_active() && self.ime_preedit.is_none() {
+            if now >= self.caret_blink_next {
+                self.caret_visible = !self.caret_visible;
+                while self.caret_blink_next <= now {
+                    self.caret_blink_next += CARET_BLINK_PERIOD;
+                }
+                if let Some(w) = self.window.as_ref() {
+                    w.request_redraw();
+                }
+            }
+            Some(self.caret_blink_next)
+        } else {
+            None
         };
+        let deadline = [autosave_deadline, toast_deadline, caret_deadline]
+            .into_iter()
+            .flatten()
+            .min();
         if let Some(deadline) = deadline {
             event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
         } else {

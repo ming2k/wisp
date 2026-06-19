@@ -67,8 +67,13 @@ widgets:
 
 | Section | Widget | Bound state |
 |---------|--------|-------------|
-| Appearance | `radio` Light / Dark | `Settings::dark` |
-| Editor | `slider` "Body text size" | `Settings::font_size` (clamped to `MIN_FONT_SIZE`..`MAX_FONT_SIZE`) |
+| Appearance | `radio` Light / Dark / Match system | `Settings::theme` (`ThemeMode`) |
+| Appearance | `slider` "Body text size" | `Settings::font_size` (clamped to `MIN_FONT_SIZE`..`MAX_FONT_SIZE`) |
+| Appearance | `radio` Sans / Serif / Mono | `Settings::font_family` (`FontFamily`) |
+| Appearance | `slider` "Line height" | `Settings::line_height` (clamped to `MIN_LINE_HEIGHT`..`MAX_LINE_HEIGHT`) |
+| Appearance | `slider` "Page width" | `Settings::page_width` (clamped to `MIN_PAGE_WIDTH`..`MAX_PAGE_WIDTH`) |
+| Editor | `slider` "Tab width (spaces)" | `Settings::tab_width` (clamped to `MIN_TAB_WIDTH`..`MAX_TAB_WIDTH`) |
+| Editor | `checkbox` / `radio` (line numbers, invisibles, auto-pair, word count, startup mode) | the matching `Settings` field |
 | Sidebar | `checkbox` "Start with sidebar expanded" | `Settings::sidebar_expanded` |
 | Storage | `label` (read-only) | `data_dir` |
 
