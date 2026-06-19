@@ -13,13 +13,11 @@ use flux_ui::{Align, Color, Frame, Icon, LayoutOpts, OverlayOpts, Rect, TextBuf,
 use std::collections::HashMap;
 
 use wisp_core::settings::{
-    MAX_FONT_SIZE, MAX_LINE_HEIGHT, MAX_PAGE_WIDTH, MAX_TAB_WIDTH, MIN_FONT_SIZE,
-    MIN_LINE_HEIGHT, MIN_PAGE_WIDTH, MIN_TAB_WIDTH,
+    MAX_LINE_HEIGHT, MAX_PAGE_WIDTH, MIN_LINE_HEIGHT, MIN_PAGE_WIDTH,
 };
 use wisp_core::{FontFamily, NoteId, Settings, StartupMode, ThemeMode};
 
 use crate::page::Highlight;
-use crate::toasts::{Level, Toasts};
 
 /// Width of the always-visible activity strip, logical pixels.
 pub const STRIP_W: f32 = 48.0;
@@ -37,6 +35,20 @@ const PANEL_TITLE_H: f32 = 38.0;
 const SEARCH_FIELD_W: f32 = 152.0;
 const NOTE_ROW_INDENT: f32 = 14.0;
 const NOTE_ROW_W: f32 = PANEL_W - PANEL_PAD * 2.0 - NOTE_ROW_INDENT;
+
+/// Settings form layout, logical px.
+const SETTINGS_PAD: f32 = 20.0;
+const SETTINGS_GAP: f32 = 8.0;
+/// Extra breathing room between labelled sections (on top of `SETTINGS_GAP`).
+const SETTINGS_SECTION_GAP: f32 = 16.0;
+/// Size of the small caption label sitting just above each settings control.
+const SETTINGS_CAPTION_SIZE: f32 = 12.0;
+/// Font sizes offered in the body-text dropdown, logical px. Kept within the
+/// [`MIN_FONT_SIZE`]..[`MAX_FONT_SIZE`] clamping range.
+const FONT_SIZES: [f32; 11] = [12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0, 20.0, 22.0, 24.0, 28.0];
+/// Indent widths offered in the tab-width dropdown, spaces. The conventional
+/// editor presets (2, 4, 8); a slider over 1–8 gave imprecise odd values.
+const TAB_WIDTHS: [f32; 3] = [2.0, 4.0, 8.0];
 
 #[derive(Debug, Clone, Copy)]
 struct ChromeSurfaces {
@@ -724,7 +736,7 @@ pub struct ChromeState<'a> {
     pub history_current: Option<NoteId>,
     pub data_dir: &'a str,
     /// Current window logical size `(w, h)` — used to anchor overlays
-    /// (toasts, menus) to window corners when no widget rect is available.
+    /// (menus) to window corners when no widget rect is available.
     pub display_size: (f32, f32),
     /// Editor state surfaced in the status bar. Computed by the host from
     /// the live editor + store.
@@ -743,7 +755,6 @@ pub struct ChromeState<'a> {
     pub context_menu: &'a mut ContextMenuState,
     pub confirm_close: &'a mut ConfirmCloseState,
     pub find: &'a mut FindState,
-    pub toasts: &'a mut Toasts,
     pub actions: &'a mut Vec<Action>,
     /// Output: set to `true` by the build when the cursor is over a
     /// text-input widget (the search field) so the host can show a text
@@ -899,11 +910,6 @@ pub fn build(f: &mut Frame, st: &mut ChromeState<'_>) {
         // Only open while the host is asking what to do with a dirty Working
         // note the user tried to close. Gates itself like the context menu.
         build_confirm_dialog(f, st);
-
-        // --- toasts (drawn absolutely last, on top of everything) ---------
-        // Drop expired toasts for this frame, then render what's left.
-        st.toasts.tick();
-        build_toasts(f, st);
     });
 }
 
@@ -1616,166 +1622,172 @@ fn note_title_for(st: &ChromeState<'_>, id: NoteId) -> Option<String> {
     None
 }
 
-/// Render pending toasts as an overlay at the bottom-right of the window.
-/// Drawn last so they sit above all other chrome. Uses the overlay layer so
-/// flux-ui clips them properly and so they don't push the main layout around.
-const TOASTS_ID: &str = "wisp-toasts";
-
-fn build_toasts(f: &mut Frame, st: &mut ChromeState<'_>) {
-    if st.toasts.is_empty() {
-        // If a previous frame left the overlay open while we had toasts, close
-        // it so it doesn't linger as an invisible eclipse region.
-        if f.overlay_is_open(TOASTS_ID) {
-            f.overlay_close(TOASTS_ID);
-        }
-        return;
-    }
-    // Anchor at the bottom-right corner of the display. The overlay flips
-    // above the anchor when there's no room below, so a 0-height anchor at
-    // the bottom edge lands the panel just inside the window.
-    let (dw, dh) = st.display_size;
-    let anchor = Rect {
-        x: dw - 220.0,
-        y: dh - 8.0,
-        w: 200.0,
-        h: 0.0,
-    };
-    if !f.overlay_is_open(TOASTS_ID) {
-        f.overlay_open(TOASTS_ID);
-    }
-    let opts = OverlayOpts {
-        gap: 4.0,
-        pad: 6.0,
-        cross: flux_ui::Align::Stretch,
-        bg: f.theme().bg(),
-        border: f.theme().border(),
-        border_width: 1.0,
-        radius: 6.0,
-        min_width: 200.0,
-    };
-    f.overlay(TOASTS_ID, anchor, &opts, |f| {
-        for toast in st.toasts.active().iter().rev() {
-            let prefix = match toast.level {
-                Level::Info => "·",
-                Level::Warn => "!",
-                Level::Error => "✕",
-            };
-            let label = format!("{prefix}  {}", toast.text);
-            f.label_sized(&label, 12.0);
-        }
-    });
+/// Index into `presets` of the value nearest `value` (clamped to the range).
+/// Maps a live scalar back onto a dropdown selection; shared by every
+/// discrete-preset dropdown (font size, tab width, …).
+fn nearest_preset_index(presets: &[f32], value: f32) -> i32 {
+    presets
+        .iter()
+        .copied()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| (a - value).abs().total_cmp(&(b - value).abs()))
+        .map(|(i, _)| i as i32)
+        .unwrap_or(0)
 }
 
 fn settings_page(f: &mut Frame, st: &mut ChromeState<'_>) {
-    f.title("Settings");
-    f.separator();
+    // The form scrolls inside a padded column so the many controls never clip
+    // on small windows and have breathing room on large ones.
+    f.scroll("settings", |f| {
+        f.column_ex(
+            &LayoutOpts {
+                pad: SETTINGS_PAD,
+                gap: SETTINGS_GAP,
+                cross: Align::Stretch,
+                ..Default::default()
+            },
+            |f| {
+                f.title("Settings");
+                f.separator();
 
-    // ---- Appearance -------------------------------------------------------
-    f.label("Appearance");
-    let mut theme_sel = match st.settings.theme {
-        ThemeMode::Light => 0,
-        ThemeMode::Dark => 1,
-        ThemeMode::Auto => 2,
-    };
-    f.radio("Light", &mut theme_sel, 0);
-    f.radio("Dark", &mut theme_sel, 1);
-    f.radio("Match system", &mut theme_sel, 2);
-    st.settings.theme = match theme_sel {
-        1 => ThemeMode::Dark,
-        2 => ThemeMode::Auto,
-        _ => ThemeMode::Light,
-    };
-    f.slider(
-        "Body text size",
-        &mut st.settings.font_size,
-        MIN_FONT_SIZE,
-        MAX_FONT_SIZE,
-    );
-    let mut fam_sel = match st.settings.font_family {
-        FontFamily::Sans => 0,
-        FontFamily::Serif => 1,
-        FontFamily::Mono => 2,
-    };
-    f.radio("Sans", &mut fam_sel, 0);
-    f.radio("Serif", &mut fam_sel, 1);
-    f.radio("Mono", &mut fam_sel, 2);
-    st.settings.font_family = match fam_sel {
-        1 => FontFamily::Serif,
-        2 => FontFamily::Mono,
-        _ => FontFamily::Sans,
-    };
-    f.slider(
-        "Line height",
-        &mut st.settings.line_height,
-        MIN_LINE_HEIGHT,
-        MAX_LINE_HEIGHT,
-    );
-    f.slider(
-        "Page width",
-        &mut st.settings.page_width,
-        MIN_PAGE_WIDTH,
-        MAX_PAGE_WIDTH,
-    );
+                // Each control gets a small caption emitted just above it as a
+                // direct sibling in this column (the column's gap spaces them).
+                // Short radio groups lay out in a row so a small set of choices
+                // reads as one control rather than a tall stack.
+                let radio_row = LayoutOpts {
+                    gap: 18.0,
+                    cross: Align::Center,
+                    ..Default::default()
+                };
 
-    f.spacer(10.0);
-    f.label("Editor");
-    f.slider(
-        "Tab width (spaces)",
-        &mut st.settings.tab_width,
-        MIN_TAB_WIDTH,
-        MAX_TAB_WIDTH,
-    );
-    f.checkbox("Code line numbers", &mut st.settings.code_line_numbers);
-    f.checkbox("Show invisible spaces", &mut st.settings.show_invisibles);
-    f.checkbox("Auto-pair brackets and quotes", &mut st.settings.auto_pair);
-    f.checkbox("Show word count", &mut st.settings.show_word_count);
-    let mut startup_sel = match st.settings.startup {
-        StartupMode::LastNote => 0,
-        StartupMode::NewNote => 1,
-    };
-    f.radio("Open last note on launch", &mut startup_sel, 0);
-    f.radio("Open a new note on launch", &mut startup_sel, 1);
-    st.settings.startup = if startup_sel == 1 {
-        StartupMode::NewNote
-    } else {
-        StartupMode::LastNote
-    };
+                // ---- Appearance -------------------------------------------
+                f.label("Appearance");
+                let mut theme_sel = match st.settings.theme {
+                    ThemeMode::Light => 0,
+                    ThemeMode::Dark => 1,
+                    ThemeMode::Auto => 2,
+                };
+                f.label_sized("Theme", SETTINGS_CAPTION_SIZE);
+                f.row_ex(&radio_row, |f| {
+                    f.radio("Light", &mut theme_sel, 0);
+                    f.radio("Dark", &mut theme_sel, 1);
+                    f.radio("Match system", &mut theme_sel, 2);
+                });
+                st.settings.theme = match theme_sel {
+                    1 => ThemeMode::Dark,
+                    2 => ThemeMode::Auto,
+                    _ => ThemeMode::Light,
+                };
+                // Font size: a discrete dropdown of common sizes — font sizes
+                // are not really continuous, so a slider gave imprecise values.
+                let mut size_sel = nearest_preset_index(&FONT_SIZES, st.settings.font_size);
+                let size_items: Vec<String> =
+                    FONT_SIZES.iter().map(|s| format!("{s:.0}")).collect();
+                let size_refs: Vec<&str> =
+                    size_items.iter().map(|s| s.as_str()).collect();
+                f.label_sized("Body text size##cap", SETTINGS_CAPTION_SIZE);
+                f.dropdown("Body text size", &mut size_sel, &size_refs);
+                let idx = (size_sel as usize).min(FONT_SIZES.len() - 1);
+                st.settings.font_size = FONT_SIZES[idx];
+                let mut fam_sel = match st.settings.font_family {
+                    FontFamily::Sans => 0,
+                    FontFamily::Serif => 1,
+                    FontFamily::Mono => 2,
+                };
+                f.label_sized("Font family", SETTINGS_CAPTION_SIZE);
+                f.row_ex(&radio_row, |f| {
+                    f.radio("Sans", &mut fam_sel, 0);
+                    f.radio("Serif", &mut fam_sel, 1);
+                    f.radio("Mono", &mut fam_sel, 2);
+                });
+                st.settings.font_family = match fam_sel {
+                    1 => FontFamily::Serif,
+                    2 => FontFamily::Mono,
+                    _ => FontFamily::Sans,
+                };
+                f.label_sized("Line height##cap", SETTINGS_CAPTION_SIZE);
+                f.slider(
+                    "Line height",
+                    &mut st.settings.line_height,
+                    MIN_LINE_HEIGHT,
+                    MAX_LINE_HEIGHT,
+                );
+                f.label_sized("Page width##cap", SETTINGS_CAPTION_SIZE);
+                f.slider(
+                    "Page width",
+                    &mut st.settings.page_width,
+                    MIN_PAGE_WIDTH,
+                    MAX_PAGE_WIDTH,
+                );
 
-    f.spacer(10.0);
-    f.label("Sidebar");
-    f.checkbox(
-        "Start with sidebar expanded",
-        &mut st.settings.sidebar_expanded,
-    );
+                // ---- Editor -----------------------------------------------
+                f.spacer(SETTINGS_SECTION_GAP);
+                f.label("Editor");
+                let mut tab_sel = nearest_preset_index(&TAB_WIDTHS, st.settings.tab_width);
+                let tab_items: Vec<String> =
+                    TAB_WIDTHS.iter().map(|w| format!("{w:.0}")).collect();
+                let tab_refs: Vec<&str> = tab_items.iter().map(|w| w.as_str()).collect();
+                f.label_sized("Tab width (spaces)##cap", SETTINGS_CAPTION_SIZE);
+                f.dropdown("Tab width (spaces)", &mut tab_sel, &tab_refs);
+                let tab_idx = (tab_sel as usize).min(TAB_WIDTHS.len() - 1);
+                st.settings.tab_width = TAB_WIDTHS[tab_idx];
+                f.checkbox("Code line numbers", &mut st.settings.code_line_numbers);
+                f.checkbox("Show invisible spaces", &mut st.settings.show_invisibles);
+                f.checkbox("Auto-pair brackets and quotes", &mut st.settings.auto_pair);
+                f.checkbox("Show word count", &mut st.settings.show_word_count);
+                let mut startup_sel = match st.settings.startup {
+                    StartupMode::LastNote => 0,
+                    StartupMode::NewNote => 1,
+                };
+                f.label_sized("On launch", SETTINGS_CAPTION_SIZE);
+                f.radio("Open last note on launch", &mut startup_sel, 0);
+                f.radio("Open a new note on launch", &mut startup_sel, 1);
+                st.settings.startup = if startup_sel == 1 {
+                    StartupMode::NewNote
+                } else {
+                    StartupMode::LastNote
+                };
 
-    f.spacer(10.0);
-    f.label("Storage");
-    f.label(st.data_dir);
-    f.label("Notes are managed for you — no files to maintain.");
+                // ---- Sidebar ----------------------------------------------
+                f.spacer(SETTINGS_SECTION_GAP);
+                f.label("Sidebar");
+                f.checkbox(
+                    "Start with sidebar expanded",
+                    &mut st.settings.sidebar_expanded,
+                );
 
-    // While the Settings view is open, edits go to a host-owned draft
-    // snapshot rather than the live settings. These buttons commit, discard,
-    // or reset that draft. Reset stays on the page so the user can review
-    // the defaults before deciding.
-    f.spacer(14.0);
-    f.row_ex(
-        &LayoutOpts {
-            gap: 8.0,
-            cross: Align::Center,
-            ..Default::default()
-        },
-        |f| {
-            if f.button("Reset to defaults") {
-                st.actions.push(Action::SettingsReset);
-            }
-            f.flex(1.0);
-            f.spacer(0.0);
-            if f.button("Cancel") {
-                st.actions.push(Action::SettingsCancel);
-            }
-            if f.button("Save") {
-                st.actions.push(Action::SettingsSave);
-            }
-        },
-    );
+                // ---- Storage ----------------------------------------------
+                f.spacer(SETTINGS_SECTION_GAP);
+                f.label("Storage");
+                f.label(st.data_dir);
+                f.label("Notes are managed for you — no files to maintain.");
+
+                // While the Settings view is open, edits go to a host-owned
+                // draft snapshot rather than the live settings. These buttons
+                // commit, discard, or reset that draft. Reset stays on the
+                // page so the user can review the defaults before deciding.
+                f.spacer(SETTINGS_SECTION_GAP);
+                f.row_ex(
+                    &LayoutOpts {
+                        gap: 8.0,
+                        cross: Align::Center,
+                        ..Default::default()
+                    },
+                    |f| {
+                        if f.button("Reset to defaults") {
+                            st.actions.push(Action::SettingsReset);
+                        }
+                        f.flex(1.0);
+                        f.spacer(0.0);
+                        if f.button("Cancel") {
+                            st.actions.push(Action::SettingsCancel);
+                        }
+                        if f.button("Save") {
+                            st.actions.push(Action::SettingsSave);
+                        }
+                    },
+                );
+            },
+        );
+    });
 }

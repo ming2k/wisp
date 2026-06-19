@@ -14,7 +14,6 @@ Defined in `wisp_app::chrome`.
 | `PANEL_W` | 210.0 | Width of the note-list panel when expanded |
 | `STATUS_BAR_H` | 30.0 | Height of the bottom status bar |
 | `CTX_MENU_ID` | `"note-context-menu"` | Overlay id for the note context menu |
-| `TOASTS_ID` | `"wisp-toasts"` | Overlay id for the toast stack |
 
 `sidebar_width(expanded)` returns `STRIP_W + PANEL_W` when expanded, else
 `STRIP_W`. This is the editor's logical x origin.

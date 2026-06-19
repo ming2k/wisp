@@ -10,7 +10,6 @@ mod export;
 mod headless;
 mod page;
 mod syntax;
-mod toasts;
 mod window;
 
 use std::path::Path;

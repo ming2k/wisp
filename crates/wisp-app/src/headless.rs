@@ -71,10 +71,10 @@ pub fn render_chrome_to_png(out: &Path) -> Result<(), Box<dyn std::error::Error>
 
     use crate::chrome;
 
-    const W: u32 = 420;
-    const H: u32 = 600;
+    const W: u32 = 760;
+    const H: u32 = 940;
 
-    let theme = Theme::light();
+    let theme = Theme::dark();
     let device = wisp_render::headless_device()?;
     let surface = flux::Surface::offscreen(&device, W, H)?;
     let canvas = flux::Canvas::new(&surface)?;
@@ -82,7 +82,7 @@ pub fn render_chrome_to_png(out: &Path) -> Result<(), Box<dyn std::error::Error>
     // SAFETY: the device outlives `ui` (dropped at function end, after `ui`).
     let mut ui = unsafe { Ui::with_device(device.as_raw() as *mut _)? };
     ui.set_scale(1.0);
-    ui.set_theme(chrome::chrome_theme(false));
+    ui.set_theme(chrome::chrome_theme(true));
 
     let current = NoteId::new();
     let notes = vec![
@@ -97,7 +97,7 @@ pub fn render_chrome_to_png(out: &Path) -> Result<(), Box<dyn std::error::Error>
         dirty: true,
     }];
     let mut settings = Settings::default();
-    let mut view = chrome::View::Editor;
+    let mut view = chrome::View::Settings;
     let mut actions = Vec::new();
 
     let mut input = Input::default();
@@ -112,8 +112,6 @@ pub fn render_chrome_to_png(out: &Path) -> Result<(), Box<dyn std::error::Error>
     let mut confirm_close = chrome::ConfirmCloseState::new();
     let note_bodies = std::collections::HashMap::new();
     let mut find = chrome::FindState::new();
-    let mut toasts = crate::toasts::Toasts::new();
-    toasts.info("Sample toast");
     let mut chrome_cursor_over_text = false;
     for _ in 0..2 {
         ui.frame(&input, |f| {
@@ -138,7 +136,6 @@ pub fn render_chrome_to_png(out: &Path) -> Result<(), Box<dyn std::error::Error>
                 context_menu: &mut context_menu,
                 confirm_close: &mut confirm_close,
                 find: &mut find,
-                toasts: &mut toasts,
                 actions: &mut actions,
                 cursor_over_text_input: &mut chrome_cursor_over_text,
             };

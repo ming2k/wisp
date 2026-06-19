@@ -34,7 +34,6 @@ use wisp_render::{flux, ImageCache, TextEngine, Theme};
 
 use crate::chrome::{self, ContextMenuState, FindField, FindState, PaletteState, View};
 use crate::page;
-use crate::toasts::Toasts;
 
 #[derive(Clone)]
 struct WorkingNote {
@@ -148,9 +147,6 @@ pub struct App {
     /// Which find-bar field receives keystrokes this frame. Toggled with
     /// Tab inside the find bar.
     find_field: FindField,
-    /// User-visible transient messages (save failures, paste errors, …).
-    /// Drawn over the chrome each frame; auto-expire.
-    toasts: Toasts,
     /// Last window-title bar string we set. `set_title` is cheap but the OS
     /// may still repaint its frame; we dedupe so a typing burst doesn't
     /// spam it dozens of times per second.
@@ -165,8 +161,8 @@ pub struct App {
     /// timer debounce restarts.
     autosave_done_since_last_edit: bool,
     /// Cached `wisp_core::parse(body)` for the image-reference scan, kept
-    /// across frames so a redraw without body changes (mouse move, hover,
-    /// toast expiry) doesn't re-parse the whole document. Invalidated
+    /// across frames so a redraw without body changes (mouse move, hover)
+    /// doesn't re-parse the whole document. Invalidated
     /// whenever the editor body changes.
     parsed_blocks: Vec<wisp_core::Block>,
     /// The body string the [`parsed_blocks`] cache was built from. When
@@ -391,7 +387,6 @@ impl App {
             pending_right_release: false,
             find: FindState::new(),
             find_field: FindField::Query,
-            toasts: Toasts::new(),
             settings_draft: None,
             last_title: String::new(),
             last_edit_at: None,
@@ -422,10 +417,6 @@ impl App {
         };
         app.refresh_notes();
         app.sync_current_working_note();
-        if recovered {
-            app.toasts
-                .warn("Recovered unsaved edits from last session — Ctrl+S to keep");
-        }
         app
     }
 
@@ -627,18 +618,14 @@ impl App {
                     }
                 }
                 self.set_editor(note, dirty);
-                if dirty {
-                    self.toasts
-                        .info("Loaded with unsaved recovery edits — review before saving");
-                }
             }
         }
     }
 
     /// Resolve a wikilink target (case-insensitive) to a note by alias
     /// first, then derived title, then first-line body match. Opens it if
-    /// found; otherwise surfaces a toast so the user knows the link is
-    /// dangling and can fix it. Called from Ctrl/Cmd-click on `[[target]]`.
+    /// found; otherwise a dangling link is a silent no-op (logged). Called
+    /// from Ctrl/Cmd-click on `[[target]]`.
     fn open_note_by_name(&mut self, target: &str) {
         let needle = target.trim().to_lowercase();
         if needle.is_empty() {
@@ -677,9 +664,7 @@ impl App {
             self.open_note(id);
             return;
         }
-        self.toasts.warn(format!(
-            "No note matches {target:?} — create it by typing that title and Ctrl+S"
-        ));
+        log::warn!("no note matches wikilink target {target:?}");
     }
 
     fn new_note(&mut self) {
@@ -869,34 +854,21 @@ impl App {
             return;
         };
         // Run the store-side work first so the immutable `store` borrow ends
-        // before we touch `self` again (refresh_notes / toasts / etc.).
+        // before we touch `self` again (refresh_notes / etc.).
         let id = self.editor.note().id;
         let saved = store.save(self.editor.note_mut());
-        let discarded_draft = match &saved {
-            Ok(()) => match store.discard_draft(id) {
-                Ok(()) => true,
-                Err(e) => {
-                    log::warn!("could not discard draft for {id}: {e}");
-                    false
-                }
-            },
-            Err(_) => false,
-        };
         match saved {
             Ok(()) => {
+                if let Err(e) = store.discard_draft(id) {
+                    log::warn!("could not discard draft for {id}: {e}");
+                }
                 self.dirty = false;
                 self.sync_current_working_note();
                 self.refresh_notes();
-                self.toasts.info("Saved");
                 self.update_window_title();
-                if !discarded_draft {
-                    // Already logged; nothing else to do.
-                }
             }
             Err(e) => {
                 log::error!("save failed: {e}");
-                self.toasts
-                    .error(format!("Save failed: {e}").trim_end_matches('\n'));
             }
         }
     }
@@ -924,7 +896,7 @@ impl App {
     /// Drive the crash-recovery autosave. Once [`AUTOSAVE_DELAY`] has
     /// elapsed since the last edit (and we haven't already saved a draft
     /// for this revision), write drafts for the current note and every
-    /// dirty working note. Silent — no toast on success (too chatty), and
+    /// dirty working note. Silent on success, and
     /// `dirty` stays `true` because the user hasn't explicitly saved.
     fn tick_autosave(&mut self) {
         if self.autosave_done_since_last_edit {
@@ -1206,11 +1178,8 @@ impl App {
             });
         if matches!(saved, Some(Ok(()))) {
             self.refresh_notes();
-            self.toasts.info("Saved");
         } else if let Some(Err(e)) = saved {
             log::error!("save failed: {e}");
-            self.toasts
-                .error(format!("Save failed: {e}").trim_end_matches('\n'));
         }
     }
 
@@ -1244,15 +1213,11 @@ impl App {
         if let Some(mut note) = dirty_note {
             if let Err(e) = store.save(&mut note) {
                 log::error!("could not save note {id} before trashing: {e}");
-                self.toasts
-                    .error(format!("Trash failed: {e}").trim_end_matches('\n'));
                 return;
             }
         }
         if let Err(e) = store.trash(id) {
             log::error!("could not trash note {id}: {e}");
-            self.toasts
-                .error(format!("Trash failed: {e}").trim_end_matches('\n'));
             return;
         }
         // Drop it from the working set too, so the sidebar updates.
@@ -1286,8 +1251,6 @@ impl App {
         };
         if let Err(e) = store.set_alias(id, &text, &mut self.aliases) {
             log::error!("could not save alias for {id}: {e}");
-            self.toasts
-                .error(format!("Could not save alias: {e}").trim_end_matches('\n'));
             return;
         }
         self.refresh_notes();
@@ -1332,15 +1295,12 @@ impl App {
     fn insert_media_bytes(&mut self, bytes: Vec<u8>, ext: &str) -> bool {
         let Some(store) = self.store.as_ref() else {
             log::warn!("cannot ingest media without a store");
-            self.toasts.warn("No store — image discarded");
             return false;
         };
         let ext = ext.trim_start_matches('.').to_ascii_lowercase();
         // Only accept formats the renderer can decode.
         if !matches!(ext.as_str(), "png" | "jpg" | "jpeg") {
             log::warn!("unsupported media extension '{ext}' (png/jpg only)");
-            self.toasts
-                .warn(format!("Unsupported image type: {ext} (PNG/JPG only)"));
             return false;
         }
         let ext = if ext == "jpeg" { "jpg" } else { ext.as_str() };
@@ -1353,8 +1313,6 @@ impl App {
             }
             Err(e) => {
                 log::error!("could not store media: {e}");
-                self.toasts
-                    .error(format!("Could not store image: {e}").trim_end_matches('\n'));
                 false
             }
         }
@@ -1373,8 +1331,6 @@ impl App {
             }
             Err(e) => {
                 log::warn!("could not read dropped file {}: {e}", path.display());
-                self.toasts
-                    .warn(format!("Could not read {}: {e}", path.display()));
             }
         }
     }
@@ -1388,7 +1344,6 @@ impl App {
                 Ok(c) => self.clipboard = Some(c),
                 Err(e) => {
                     log::warn!("clipboard not available: {e}");
-                    self.toasts.warn("Clipboard unavailable");
                     return None;
                 }
             }
@@ -1451,7 +1406,6 @@ impl App {
                 Ok(c) => c,
                 Err(e) => {
                     log::warn!("clipboard not available: {e}");
-                    self.toasts.warn("Clipboard unavailable");
                     return;
                 }
             },
@@ -1475,9 +1429,8 @@ impl App {
             image.width as u32,
             image.height as u32,
             image::ExtendedColorType::Rgba8,
-        ) {
+        )         {
             log::error!("clipboard image encode failed: {e}");
-            self.toasts.error("Could not encode clipboard image");
             return;
         }
         let _ = self.insert_media_bytes(png_bytes, "png");
@@ -1741,7 +1694,7 @@ impl App {
 
     /// Replace every match in the document with `find.replace`. Runs from
     /// the end of the document backward so byte offsets stay valid as we
-    /// mutate. Reports the count via a toast.
+    /// mutate.
     fn replace_all(&mut self) {
         if !self.find.open || self.find.matches.is_empty() {
             return;
@@ -1759,10 +1712,6 @@ impl App {
         }
         if count > 0 {
             self.note_edit();
-            self.toasts.info(format!(
-                "Replaced {count} match{}",
-                if count == 1 { "" } else { "es" }
-            ));
         }
         self.find.recompute(self.editor.body());
         self.snap_find_to_caret();
@@ -1933,7 +1882,6 @@ impl App {
             let mut context_menu = std::mem::take(&mut self.context_menu);
             let mut confirm_close = std::mem::take(&mut self.confirm_close);
             let mut find = std::mem::take(&mut self.find);
-            let mut toasts = std::mem::take(&mut self.toasts);
             let mut chrome_cursor_over_text = false;
             ui.frame(&input, |f| {
                 let mut st = chrome::ChromeState {
@@ -1957,7 +1905,6 @@ impl App {
                     context_menu: &mut context_menu,
                     confirm_close: &mut confirm_close,
                     find: &mut find,
-                    toasts: &mut toasts,
                     actions: &mut actions,
                     cursor_over_text_input: &mut chrome_cursor_over_text,
                 };
@@ -1972,9 +1919,14 @@ impl App {
                 self.ime_manual_commit = None;
             }
             self.find = find;
-            self.toasts = toasts;
             self.chrome_cursor_over_text = chrome_cursor_over_text;
         }
+        // flux-ui eases hover/active fills over several frames. Since we paint
+        // only on input (ControlFlow::Wait), a fade left mid-flight when the
+        // cursor stops would freeze on screen (a "stuck" hover trail). While
+        // flux-ui reports an animation in flight, schedule one more frame so it
+        // settles to rest; the flag clears once every eased value is at target.
+        let ui_anim_pending = ui.anim_pending();
         // Caret rect of flux-ui's focused text widget (the sidebar search
         // field), in UI-space logical pixels. Zero-sized when nothing flux-ui
         // owns is focused. Used below to position the platform IME candidate
@@ -2033,7 +1985,7 @@ impl App {
         if dirty {
             self.update_cursor_icon();
         }
-        if dirty {
+        if dirty || ui_anim_pending {
             if let Some(w) = self.window.as_ref() {
                 w.request_redraw();
             }
@@ -2070,7 +2022,7 @@ impl App {
 
         // Upload any newly-referenced images before drawing (cached).
         // The block parse is memoized on the body so a redraw without body
-        // changes (mouse moves, toasts, hover) doesn't re-parse the doc.
+        // changes (mouse moves, hover) doesn't re-parse the doc.
         if render_view == View::Editor {
             if self.parsed_for_body != self.editor.body() {
                 self.parsed_for_body = self.editor.body().to_string();
@@ -3019,8 +2971,6 @@ impl ApplicationHandler for App {
                         "ignored dropped file {} (not a png/jpg image)",
                         path.display()
                     );
-                    self.toasts
-                        .warn("Only PNG/JPG images can be dropped into a note");
                 }
             }
             WindowEvent::RedrawRequested => self.redraw(),
@@ -3043,13 +2993,6 @@ impl ApplicationHandler for App {
                 Some(deadline + Duration::from_millis(50))
             }
         });
-        // Also wake periodically to let toasts expire (so their final frame
-        // is dropped on time even without input). 1s is plenty.
-        let toast_deadline = if !self.toasts.is_empty() {
-            Some(now + Duration::from_secs(1))
-        } else {
-            None
-        };
         let caret_deadline = if self.editor_text_focus_active() && self.ime_preedit.is_none() {
             if now >= self.caret_blink_next {
                 self.caret_visible = !self.caret_visible;
@@ -3064,7 +3007,7 @@ impl ApplicationHandler for App {
         } else {
             None
         };
-        let deadline = [autosave_deadline, toast_deadline, caret_deadline]
+        let deadline = [autosave_deadline, caret_deadline]
             .into_iter()
             .flatten()
             .min();

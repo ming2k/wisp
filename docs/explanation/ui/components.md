@@ -149,11 +149,3 @@ via `Frame::overlay_open` / `overlay_close` keyed `CTX_MENU_ID`; flux-ui
 auto-dismisses it on click-outside, which chrome detects and resyncs from.
 Aliases themselves are documented in
 [ADR-0005](../../adr/0005-aliases-sidecar.md).
-
-## Toasts
-
-Transient notifications rendered as an overlay at the bottom-right of the
-window, drawn last so they sit above all other chrome. `Toasts` holds pending
-entries; each carries a `Level` (`Info`, `Warn`, `Error`) that selects a prefix
-glyph (`·`, `!`, `✕`). The overlay is keyed `TOASTS_ID` and is closed when no
-toasts remain so it does not linger as an invisible eclipse region.

@@ -40,9 +40,9 @@ pre-1.0, minor versions may include breaking changes.
 - **Wikilinks between notes.** Type `[[Note Title]]` in any note and it
   renders as an accent-coloured link. `Ctrl`-click (or `Cmd`-click on
   macOS) jumps to the target note, resolved case-insensitively by alias
-  first, then derived title, then title prefix. A dangling link warns via
-  toast so you know to create the target. Plain click still places the
-  caret so the link text stays editable.
+  first, then derived title, then title prefix. A dangling link is a
+  silent no-op. Plain click still places the caret so the link text stays
+  editable.
 - **In-note find and replace**: `Ctrl+F` opens a find bar at the top of
   the editor. Matches highlight live as you type (case-insensitive,
   substring), the current match is emphasised, and `Enter` / `Shift+Enter`
@@ -53,16 +53,11 @@ pre-1.0, minor versions may include breaking changes.
 - **Crash recovery via autosaved drafts.** While a note has unsaved edits,
   wisp writes a shadow copy to `drafts/<id>.md` every ~2.5 s. If wisp or
   the system exits before you save, the next launch silently loads the
-  draft body, marks the note dirty, and shows a recovery banner — Ctrl+S
-  to keep, Ctrl+Z to discard. An explicit save deletes its draft.
+  draft body and marks the note dirty (shown in the window title and status
+  bar) so you can review before saving. An explicit save deletes its draft.
 - **Window title reflects the current note**: `<title> — wisp`, prefixed
   with `•` while there are unsaved edits. Updates live as you type, save,
   rename, or switch notes.
-- **Visible error surfaces**: save failures, clipboard errors, dropped-file
-  rejections, and similar now appear as transient toasts in the bottom-
-  right corner instead of going to stderr where users never see them.
-  Three severities (info · warn · ✕ error) auto-expire; capacity-bounded so
-  a chatty failure can't fill the screen.
 - **Proper CLI**: `wisp --help` / `-h` prints full usage to stdout (exit 0);
   unknown arguments print a usage error + help to stderr (exit 2). All
   subcommands (`--png`, `--png-media`, `--png-chrome`, `--png-sel`,
@@ -132,7 +127,7 @@ pre-1.0, minor versions may include breaking changes.
   growing memory unbounded across a long session.
 - **Block parse cache.** The image-reference scan in the redraw loop now
   memoizes `wisp_core::parse(body)` across frames, so redraws that don't
-  change the body (mouse moves, hover, toast expiry) skip re-parsing the
+  change the body (mouse moves, hover) skip re-parsing the
   whole document.
 - `NoteId::to_string` (inherent) renamed to `NoteId::encode_base32` to fix
   the long-standing `clippy::inherent_to_string_shadow_display` lint; the

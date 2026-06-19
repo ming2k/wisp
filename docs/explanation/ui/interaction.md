@@ -40,14 +40,12 @@ can open or dismiss an overlay from a keyboard handler that runs between frames.
 | `overlay_close(id)` | The overlay should dismiss (Alias, Trash, click-outside) |
 | `overlay_is_open(id)` | Gate the body; resync chrome state if flux-ui auto-dismissed |
 
-wisp uses two overlays:
+wisp uses one overlay:
 
 - **`CTX_MENU_ID`** (`"note-context-menu"`) — the [context menu](components.md#context-menu).
   Opened on a row's right click, anchored at the row's rect. `build_context_menu`
   runs every frame and reconciles chrome state with flux-ui's retained flag, so
   an auto-dismiss (click-outside) tears down `ContextMenuState` cleanly.
-- **`TOASTS_ID`** (`"wisp-toasts"`) — the [toasts](components.md#toasts) panel.
-  Opened while toasts are pending and closed once they drain.
 
 Because overlays live on the retained context, a `close` issued from a host
 keyboard handler is visible to the next frame's build — the chrome does not need

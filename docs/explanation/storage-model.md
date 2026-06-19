@@ -67,8 +67,8 @@ note.
 
 When wisp starts it opens the default store and loads the most recent note.
 If a crash-recovery draft exists for that note, the draft is loaded instead
-and the editor is marked dirty so you know there are unsaved edits to review.
-A toast warns: *"Recovered unsaved edits from last session — Ctrl+S to keep"*.
+and the editor is marked dirty (the window title and status bar show the
+leading `•`) so you know there are unsaved edits to review before saving.
 The same recovery logic runs when you switch to another note that has a draft.
 
 ### Editing and dirty state
