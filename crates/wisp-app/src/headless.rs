@@ -128,6 +128,7 @@ pub fn render_chrome_to_png(out: &Path) -> Result<(), Box<dyn std::error::Error>
                 data_dir: "/tmp/wisp",
                 display_size: (W as f32, H as f32),
                 save_state: chrome::SaveState::Saved,
+                notice: None,
                 word_count: 42,
                 char_count: 318,
                 palette: &mut palette,

@@ -12,9 +12,7 @@ use flux_ui::{Align, Color, Frame, Icon, LayoutOpts, OverlayOpts, Rect, TextBuf,
 
 use std::collections::HashMap;
 
-use wisp_core::settings::{
-    MAX_LINE_HEIGHT, MAX_PAGE_WIDTH, MIN_LINE_HEIGHT, MIN_PAGE_WIDTH,
-};
+use wisp_core::settings::{MAX_LINE_HEIGHT, MAX_PAGE_WIDTH, MIN_LINE_HEIGHT, MIN_PAGE_WIDTH};
 use wisp_core::{FontFamily, NoteId, Settings, StartupMode, ThemeMode};
 
 use crate::page::Highlight;
@@ -45,7 +43,9 @@ const SETTINGS_SECTION_GAP: f32 = 16.0;
 const SETTINGS_CAPTION_SIZE: f32 = 12.0;
 /// Font sizes offered in the body-text dropdown, logical px. Kept within the
 /// [`MIN_FONT_SIZE`]..[`MAX_FONT_SIZE`] clamping range.
-const FONT_SIZES: [f32; 11] = [12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0, 20.0, 22.0, 24.0, 28.0];
+const FONT_SIZES: [f32; 11] = [
+    12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0, 20.0, 22.0, 24.0, 28.0,
+];
 /// Indent widths offered in the tab-width dropdown, spaces. The conventional
 /// editor presets (2, 4, 8); a slider over 1–8 gave imprecise odd values.
 const TAB_WIDTHS: [f32; 3] = [2.0, 4.0, 8.0];
@@ -741,6 +741,11 @@ pub struct ChromeState<'a> {
     /// Editor state surfaced in the status bar. Computed by the host from
     /// the live editor + store.
     pub save_state: SaveState,
+    /// Transient warning surfaced prominently in the status bar — e.g. a save
+    /// failure (disk full, permission denied) or that the store couldn't be
+    /// opened and edits live in memory only. `None` when there's nothing to
+    /// flag. The host drives its lifecycle (set on error, cleared on success).
+    pub notice: Option<&'a str>,
     /// Word count of the current editor body, surfaced in the status bar.
     pub word_count: usize,
     /// Character count of the current editor body (excluding the trailing
@@ -1174,7 +1179,11 @@ fn build_status_bar(f: &mut Frame, st: &mut ChromeState<'_>) {
     let words = st.word_count;
     let chars = st.char_count;
     let word_plural = if words == 1 { "word" } else { "words" };
-    let left = if st.settings.show_word_count {
+    // A save/store warning takes over the left slot so the user actually sees
+    // that their last save didn't land (or that they're in memory-only mode).
+    let left = if let Some(n) = st.notice {
+        format!("⚠ {n}")
+    } else if st.settings.show_word_count {
         format!(
             "{}    {words} {word_plural} · {chars} chars",
             st.save_state.label()
@@ -1683,8 +1692,7 @@ fn settings_page(f: &mut Frame, st: &mut ChromeState<'_>) {
                 let mut size_sel = nearest_preset_index(&FONT_SIZES, st.settings.font_size);
                 let size_items: Vec<String> =
                     FONT_SIZES.iter().map(|s| format!("{s:.0}")).collect();
-                let size_refs: Vec<&str> =
-                    size_items.iter().map(|s| s.as_str()).collect();
+                let size_refs: Vec<&str> = size_items.iter().map(|s| s.as_str()).collect();
                 f.label_sized("Body text size##cap", SETTINGS_CAPTION_SIZE);
                 f.dropdown("Body text size", &mut size_sel, &size_refs);
                 let idx = (size_sel as usize).min(FONT_SIZES.len() - 1);
@@ -1724,8 +1732,7 @@ fn settings_page(f: &mut Frame, st: &mut ChromeState<'_>) {
                 f.spacer(SETTINGS_SECTION_GAP);
                 f.label("Editor");
                 let mut tab_sel = nearest_preset_index(&TAB_WIDTHS, st.settings.tab_width);
-                let tab_items: Vec<String> =
-                    TAB_WIDTHS.iter().map(|w| format!("{w:.0}")).collect();
+                let tab_items: Vec<String> = TAB_WIDTHS.iter().map(|w| format!("{w:.0}")).collect();
                 let tab_refs: Vec<&str> = tab_items.iter().map(|w| w.as_str()).collect();
                 f.label_sized("Tab width (spaces)##cap", SETTINGS_CAPTION_SIZE);
                 f.dropdown("Tab width (spaces)", &mut tab_sel, &tab_refs);

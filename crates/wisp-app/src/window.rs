@@ -25,6 +25,8 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 #[cfg(target_os = "linux")]
 use winit::platform::wayland::WindowAttributesExtWayland;
 #[cfg(target_os = "linux")]
+use winit::platform::x11::WindowAttributesExtX11;
+#[cfg(target_os = "linux")]
 use winit::window::WindowAttributes;
 use winit::window::{CursorIcon, Theme as SystemTheme, Window, WindowId};
 
@@ -61,6 +63,18 @@ pub struct App {
     store: Option<Store>,
     editor: Editor,
     dirty: bool,
+    /// Fatal startup error (e.g. the store is locked by another wisp
+    /// instance). When set, [`run`] refuses to start and prints this to
+    /// stderr instead of entering the event loop — editing a store another
+    /// process owns would silently corrupt `aliases` / `settings`.
+    fatal_error: Option<String>,
+    /// Non-fatal warning surfaced in the status bar, e.g. the store could not
+    /// be opened so edits live in memory only. Cleared once the cause is gone.
+    store_warning: Option<String>,
+    /// Most recent save failure message, surfaced in the status bar so the
+    /// user knows their last `Ctrl+S` did not land (disk full, permission
+    /// denied, …). Cleared on the next successful save.
+    save_error: Option<String>,
     working_notes: Vec<WorkingNote>,
     settings: Settings,
     view: View,
@@ -214,6 +228,13 @@ const SCROLLBAR_MARGIN: f32 = 3.0;
 /// few seconds of work.
 const AUTOSAVE_DELAY: std::time::Duration = std::time::Duration::from_millis(2_500);
 const CARET_BLINK_PERIOD: Duration = Duration::from_millis(500);
+/// Upper bound on the number of note bodies held in RAM for sidebar
+/// full-text search. The cache lazily fills as History notes appear; without
+/// a cap, a user with thousands of long notes would hold every body in
+/// memory. Eviction drops the least-recently-needed entries while always
+/// keeping the current note and the Working set (so live edits stay
+/// searchable).
+const NOTE_BODIES_CAP: usize = 512;
 #[cfg(target_os = "linux")]
 const LINUX_APP_ID: &str = "com.hihusky.wisp";
 #[cfg(target_os = "linux")]
@@ -221,7 +242,13 @@ const LINUX_APP_INSTANCE: &str = "wisp";
 
 #[cfg(target_os = "linux")]
 fn with_linux_desktop_id(attrs: WindowAttributes) -> WindowAttributes {
-    WindowAttributesExtWayland::with_name(attrs, LINUX_APP_ID, LINUX_APP_INSTANCE)
+    // Set the desktop identity on both Linux backends so the window is
+    // associated with the `.desktop` entry / app id regardless of session
+    // type. Wayland uses `general` as the app_id; X11 writes WM_CLASS as
+    // `{instance}\0{general}\0`, so `general` becomes the res_class that
+    // matches `StartupWMClass` in the .desktop file.
+    let attrs = WindowAttributesExtWayland::with_name(attrs, LINUX_APP_ID, LINUX_APP_INSTANCE);
+    WindowAttributesExtX11::with_name(attrs, LINUX_APP_ID, LINUX_APP_INSTANCE)
 }
 
 /// Count the words and non-newline characters in a note body, used in the
@@ -311,39 +338,56 @@ impl App {
             .ok()
             .map(|s| s.load_settings())
             .unwrap_or_default();
-        let (store, editor, recovered) = match opened {
-            Ok(store) => {
-                let aliases = store.load_aliases();
-                let list = store.list(&aliases).unwrap_or_default();
-                // Pick the most-recent note id that has either a saved body
-                // OR a pending draft — drafts sort first because they imply
-                // recent edits. NewNote startup always starts blank.
-                let pick = if matches!(settings.startup, StartupMode::NewNote) {
-                    None
+        let mut fatal_error: Option<String> = None;
+        let (store, editor, recovered, store_warning) = match opened {
+            Ok(mut store) => {
+                // Hold an advisory exclusive lock for the editor's lifetime so
+                // a second wisp instance on the same store fails fast. CLI
+                // tooling (export/png) opens without locking and is unaffected.
+                if let Err(e) = store.acquire_lock() {
+                    // Locked by another instance, or a genuine I/O failure on
+                    // the lock file. Refuse to edit rather than silently race
+                    // on aliases/settings/notes; `run()` will print this and
+                    // exit before the event loop.
+                    fatal_error = Some(format!("wisp could not open the note store: {e}"));
+                    (None, Editor::empty(), false, None)
                 } else {
-                    list.first().map(|m| m.id)
-                };
-                let mut recovered = false;
-                let editor = match pick {
-                    Some(id) => {
-                        // Prefer the crash-recovery draft if one exists: its
-                        // body is at least as new as the saved note's.
-                        let mut note = store.load(id).unwrap_or_else(|_| Note::new());
-                        if let Some(draft_body) = store.load_draft(id) {
-                            if draft_body != note.body {
-                                note.body = draft_body;
-                                recovered = true;
+                    let aliases = store.load_aliases();
+                    let list = store.list(&aliases).unwrap_or_default();
+                    // Pick the most-recent note id that has either a saved body
+                    // OR a pending draft — drafts sort first because they imply
+                    // recent edits. NewNote startup always starts blank.
+                    let pick = if matches!(settings.startup, StartupMode::NewNote) {
+                        None
+                    } else {
+                        list.first().map(|m| m.id)
+                    };
+                    let mut recovered = false;
+                    let editor = match pick {
+                        Some(id) => {
+                            // Prefer the crash-recovery draft if one exists: its
+                            // body is at least as new as the saved note's.
+                            let mut note = store.load(id).unwrap_or_else(|_| Note::new());
+                            if let Some(draft_body) = store.load_draft(id) {
+                                if draft_body != note.body {
+                                    note.body = draft_body;
+                                    recovered = true;
+                                }
                             }
+                            Editor::new(note)
                         }
-                        Editor::new(note)
-                    }
-                    None => Editor::empty(),
-                };
-                (Some(store), editor, recovered)
+                        None => Editor::empty(),
+                    };
+                    (Some(store), editor, recovered, None)
+                }
             }
             Err(e) => {
-                log::warn!("no store ({e}); editing in memory only");
-                (None, Editor::empty(), false)
+                // Store unusable (no home dir, permissions, …): keep editing
+                // in memory but warn loudly so the user doesn't lose an hour
+                // of typing to a silent fallback.
+                let msg = format!("could not open note store ({e}); editing in memory only");
+                log::warn!("{msg}");
+                (None, Editor::empty(), false, Some(msg))
             }
         };
         let aliases = store.as_ref().map(|s| s.load_aliases()).unwrap_or_default();
@@ -358,6 +402,9 @@ impl App {
             gfx: None,
             store,
             editor,
+            fatal_error,
+            store_warning,
+            save_error: None,
             working_notes: Vec::new(),
             settings,
             view: View::Editor,
@@ -520,6 +567,29 @@ impl App {
                 .collect();
             self.note_bodies.retain(|id, _| live.contains(id));
 
+            // Bound the body cache: if it's grown past the cap (lots of
+            // history notes), drop entries that aren't the current note or a
+            // dirty Working note. Those re-populate lazily on next refresh.
+            if self.note_bodies.len() > NOTE_BODIES_CAP {
+                let protected: HashSet<NoteId> = self
+                    .working_notes
+                    .iter()
+                    .map(|w| w.note.id)
+                    .chain(std::iter::once(self.editor.note().id))
+                    .collect();
+                let mut removable: Vec<NoteId> = self
+                    .note_bodies
+                    .keys()
+                    .filter(|id| !protected.contains(id))
+                    .copied()
+                    .collect();
+                let excess = self.note_bodies.len().saturating_sub(NOTE_BODIES_CAP);
+                removable.truncate(excess);
+                for id in removable {
+                    self.note_bodies.remove(&id);
+                }
+            }
+
             self.notes = list;
         } else {
             self.notes.clear();
@@ -668,11 +738,7 @@ impl App {
     }
 
     fn new_note(&mut self) {
-        let note = self
-            .store
-            .as_ref()
-            .map(Store::create)
-            .unwrap_or_else(Note::new);
+        let note = self.store.as_ref().map(Store::create).unwrap_or_default();
         self.set_editor(note, false);
     }
 
@@ -863,12 +929,18 @@ impl App {
                     log::warn!("could not discard draft for {id}: {e}");
                 }
                 self.dirty = false;
+                self.save_error = None;
                 self.sync_current_working_note();
                 self.refresh_notes();
                 self.update_window_title();
             }
             Err(e) => {
-                log::error!("save failed: {e}");
+                // Surface the failure to the status bar (B4) — the user's
+                // mental model is that "no • means saved", so a silent log
+                // here would lose data on a full disk or permission error.
+                let msg = format!("save failed: {e}");
+                log::error!("{msg}");
+                self.save_error = Some(msg);
             }
         }
     }
@@ -916,11 +988,13 @@ impl App {
         };
         // Always include the current note if it has unsaved edits.
         let mut saved_any = false;
+        let mut autosave_err: Option<String> = None;
         if self.dirty {
             let id = self.editor.note().id;
             let body = self.editor.body();
             if let Err(e) = store.save_draft(id, body) {
                 log::warn!("autosave draft for {id} failed: {e}");
+                autosave_err = Some(format!("autosave failed: {e}"));
             } else {
                 saved_any = true;
             }
@@ -935,12 +1009,19 @@ impl App {
             }
             if let Err(e) = store.save_draft(entry.note.id, &entry.note.body) {
                 log::warn!("autosave draft for {} failed: {e}", entry.note.id);
+                autosave_err = Some(format!("autosave failed: {e}"));
             } else {
                 saved_any = true;
             }
         }
         if saved_any {
             log::debug!("autosave wrote drafts");
+        }
+        // Surface a persistent autosave failure so crash recovery silently
+        // dying on a full disk can't leave the user unprotected (B4). A
+        // later successful explicit save clears it.
+        if let Some(msg) = autosave_err {
+            self.save_error = Some(msg);
         }
         self.autosave_done_since_last_edit = true;
     }
@@ -1139,11 +1220,7 @@ impl App {
                 }
             }
         }
-        let note = self
-            .store
-            .as_ref()
-            .map(Store::create)
-            .unwrap_or_else(Note::new);
+        let note = self.store.as_ref().map(Store::create).unwrap_or_default();
         self.activate_editor(note, false);
     }
 
@@ -1157,11 +1234,7 @@ impl App {
         }
         let Some(store) = self.store.as_ref() else {
             // No store ⇒ nothing to persist; just mark it clean.
-            if let Some(entry) = self
-                .working_notes
-                .iter_mut()
-                .find(|e| e.note.id == id)
-            {
+            if let Some(entry) = self.working_notes.iter_mut().find(|e| e.note.id == id) {
                 entry.dirty = false;
             }
             return;
@@ -1429,7 +1502,7 @@ impl App {
             image.width as u32,
             image.height as u32,
             image::ExtendedColorType::Rgba8,
-        )         {
+        ) {
             log::error!("clipboard image encode failed: {e}");
             return;
         }
@@ -1441,11 +1514,11 @@ impl App {
     }
 
     fn editor_text_focus_active(&self) -> bool {
-        self.view == View::Editor
-            && !self.palette.open
-            && !self.context_menu.is_editing()
-            && !self.find.open
-            && !(self.sidebar_search.open
+        !(self.view != View::Editor
+            || self.palette.open
+            || self.context_menu.is_editing()
+            || self.find.open
+            || self.sidebar_search.open
                 && self.sidebar_expanded
                 && self.sidebar_search.is_focused())
     }
@@ -1657,11 +1730,7 @@ impl App {
             .or_else(|| {
                 // Wrap: if nothing's after the caret, the first match is
                 // closest.
-                if !self.find.matches.is_empty() {
-                    Some(0)
-                } else {
-                    None
-                }
+                (!self.find.matches.is_empty()).then_some(0)
             });
         self.find.current = idx.map(|i| i as i32).unwrap_or(-1);
     }
@@ -1828,9 +1897,8 @@ impl App {
         // cursor/selection/preedit. The accumulators are cleared after the
         // frame (see the per-frame reset below).
         input.set_mods(flux_mods(self.modifiers));
-        let sidebar_focused = self.sidebar_search.open
-            && self.sidebar_expanded
-            && self.sidebar_search.is_focused();
+        let sidebar_focused =
+            self.sidebar_search.open && self.sidebar_expanded && self.sidebar_search.is_focused();
         if sidebar_focused {
             if !self.ui_text.is_empty() {
                 input.set_text(&self.ui_text);
@@ -1875,6 +1943,9 @@ impl App {
             } else {
                 chrome::SaveState::Saved
             };
+            // A save failure is the most urgent notice; the store-open
+            // warning shows only when there's no save error to report.
+            let notice = self.save_error.as_deref().or(self.store_warning.as_deref());
             let (word_count, char_count) = count_words_and_chars(self.editor.body());
             let mut palette = std::mem::take(&mut self.palette);
             let mut sidebar_search = std::mem::take(&mut self.sidebar_search);
@@ -1897,6 +1968,7 @@ impl App {
                     data_dir,
                     display_size,
                     save_state,
+                    notice,
                     word_count,
                     char_count,
                     palette: &mut palette,
@@ -2073,7 +2145,7 @@ impl App {
                 // match in a soft accent; the current match in a stronger
                 // shade so the user sees where Enter will land.
                 let highlights: Vec<page::Highlight> = if self.find.open {
-                    self.find.highlights_for(theme).iter().copied().collect()
+                    self.find.highlights_for(theme)
                 } else {
                     Vec::new()
                 };
@@ -2160,12 +2232,11 @@ impl App {
                             flux_caret.y as f64,
                         )
                         .to_physical(scale as f64);
-                    let size: winit::dpi::PhysicalSize<f64> =
-                        winit::dpi::LogicalSize::<f64>::new(
-                            flux_caret.w as f64,
-                            flux_caret.h.max(8.0) as f64,
-                        )
-                        .to_physical(scale as f64);
+                    let size: winit::dpi::PhysicalSize<f64> = winit::dpi::LogicalSize::<f64>::new(
+                        flux_caret.w as f64,
+                        flux_caret.h.max(8.0) as f64,
+                    )
+                    .to_physical(scale as f64);
                     w.set_ime_cursor_area(pos, size);
                 }
             }
@@ -2605,6 +2676,7 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
+                #[allow(clippy::collapsible_match)]
                 if event.state == ElementState::Pressed {
                     // The confirm-close dialog is modal: swallow every key so
                     // it can't reach the editor/sidebar beneath. Esc cancels.
@@ -2796,9 +2868,7 @@ impl ApplicationHandler for App {
                                 // they don't insert stray characters; multi-
                                 // char text from dead-key combos is kept.
                                 if let Some(t) = event.text.as_deref() {
-                                    if !t.is_empty()
-                                        && !t.chars().all(|c| c.is_control())
-                                    {
+                                    if !t.is_empty() && !t.chars().all(|c| c.is_control()) {
                                         self.ui_text.push_str(t);
                                     }
                                 }
@@ -3028,6 +3098,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     // [`App::about_to_wait`] for the per-frame deadline computation.
     event_loop.set_control_flow(ControlFlow::Wait);
     let mut app = App::from_store();
+    // Refuse to start if the store couldn't be opened safely (e.g. another
+    // wisp instance already holds it). Better to exit with a clear message
+    // than to edit in memory and silently drop everything on close.
+    if let Some(msg) = &app.fatal_error {
+        log::error!("{msg}");
+        eprintln!("{msg}");
+        std::process::exit(1);
+    }
     event_loop.run_app(&mut app)?;
     Ok(())
 }

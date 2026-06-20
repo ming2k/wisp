@@ -17,6 +17,13 @@ use crate::note::Note;
 /// once the cap is reached (a modest editor ring — not a memory hog).
 const HISTORY_CAP: usize = 200;
 
+/// Upper bound on the total bytes retained across all undo snapshots. The
+/// snapshot count cap ([`HISTORY_CAP`]) alone is unsafe for big bodies: a
+/// 5 MB paste followed by typing would retain ~200 × 5 MB ≈ 1 GB. Once this
+/// byte budget is exceeded the oldest snapshots are evicted even if the count
+/// is under `HISTORY_CAP`, so worst-case undo memory stays bounded.
+const HISTORY_BYTES_CAP: usize = 64 * 1024 * 1024;
+
 /// Coarse classification of an editing op, used to coalesce consecutive
 /// single-char inserts (or backspaces) into one undo step.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -215,6 +222,16 @@ impl Editor {
     fn push_past_now(&mut self) {
         self.past.push(self.snapshot());
         if self.past.len() > HISTORY_CAP {
+            self.past.remove(0);
+        }
+        // Enforce the byte budget by dropping the oldest snapshots until we're
+        // back under the cap (always keep at least the most recent one, so a
+        // single huge body doesn't wipe undo entirely).
+        while self.past.len() > 1 {
+            let total: usize = self.past.iter().map(|s| s.body.len()).sum();
+            if total <= HISTORY_BYTES_CAP {
+                break;
+            }
             self.past.remove(0);
         }
     }
@@ -1129,5 +1146,29 @@ mod tests {
         }
         // body is non-empty: the oldest snapshots were dropped.
         assert!(!e.body().is_empty());
+    }
+
+    #[test]
+    fn byte_budget_evicts_old_snapshots_for_big_bodies() {
+        // Realistic shape of the M5 concern: many medium edits to a growing
+        // body. Without a byte budget, 200 snapshots of a growing multi-MB
+        // body would retain hundreds of MB. Each movement breaks coalescing
+        // so every insert is its own undo step.
+        let chunk = "x".repeat(4 * 1024 * 1024); // 4 MiB per insert
+        let mut e = Editor::empty();
+        for _ in 0..40 {
+            e.select_range(0, 0);
+            e.insert(&chunk);
+        }
+        // Undo of the most recent steps still works…
+        assert!(e.can_undo());
+        assert!(e.undo());
+        // …and retained undo memory stays bounded by the budget, not by the
+        // count cap (40 inserts × growing body would otherwise be ~3 GB).
+        let past_bytes: usize = e.past.iter().map(|s| s.body.len()).sum();
+        assert!(
+            past_bytes <= HISTORY_BYTES_CAP,
+            "undo retained {past_bytes} bytes, budget is {HISTORY_BYTES_CAP}"
+        );
     }
 }

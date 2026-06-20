@@ -559,6 +559,10 @@ pub fn paint_note(
             } else if in_code && !on_caret_line && highlighter.is_some() {
                 // Highlighted code line: tint each syntect run, falling back
                 // to the line style when the run has no colour of its own.
+                // The `is_some()` guard above guarantees this is `Some`; the
+                // lint is silenced locally because the guard lives in the
+                // `else if` condition, not an adjacent `if`.
+                #[allow(clippy::unnecessary_unwrap)]
                 let h = highlighter.as_mut().unwrap();
                 let runs = h.highlight(sl.display);
                 let mut pen_x = x;
@@ -583,8 +587,7 @@ pub fn paint_note(
                 // line: stripped display text.
                 engine.draw(canvas, x, y, sl.display, &sl.style);
                 if !on_caret_line {
-                    prose_end_x =
-                        Some(x + engine.measure(sl.display, &sl.style).width);
+                    prose_end_x = Some(x + engine.measure(sl.display, &sl.style).width);
                 }
             }
         }
@@ -594,11 +597,7 @@ pub fn paint_note(
         // at the right edge of the drawn glyphs.
         if layout.show_invisibles {
             if let Some(end_x) = prose_end_x {
-                let trailing = raw
-                    .chars()
-                    .rev()
-                    .take_while(|c| c.is_whitespace())
-                    .count();
+                let trailing = raw.chars().rev().take_while(|c| c.is_whitespace()).count();
                 draw_trailing_ws(
                     canvas,
                     engine,
@@ -644,7 +643,7 @@ pub fn paint_note(
     // preedit start and looks "stuck" when the IME caret moves within
     // the composition.
     if let Some((cx, cy, ch)) = caret_box {
-        let preedit_active = preedit.map_or(false, |p| !p.text.is_empty());
+        let preedit_active = preedit.is_some_and(|p| !p.text.is_empty());
         if !preedit_active && caret_visible {
             let caret = Rgba::hex(0x3B82F6);
             canvas.fill_rect(cx, cy, 2.0, ch, caret.to_flux());
@@ -668,13 +667,7 @@ pub fn paint_note(
                 let x_lo = engine.shaper().x_for_byte(preedit.text, lo, &st);
                 let x_hi = engine.shaper().x_for_byte(preedit.text, hi, &st);
                 let w = (x_hi - x_lo).max(2.0);
-                canvas.fill_rect(
-                    cx + x_lo,
-                    cy,
-                    w,
-                    m.height,
-                    Rgba::hex(0x3B82F6).to_flux(),
-                );
+                canvas.fill_rect(cx + x_lo, cy, w, m.height, Rgba::hex(0x3B82F6).to_flux());
             }
             engine.draw(canvas, cx, cy, preedit.text, &st);
         }
@@ -737,6 +730,7 @@ fn paint_line_selection(
 
 /// Map an editor-local click to a source byte offset using the same line
 /// layout as [`paint_note`].
+#[allow(clippy::too_many_arguments)]
 pub fn hit_test_note(
     engine: &TextEngine,
     theme: Theme,
@@ -774,9 +768,9 @@ pub fn hit_test_note(
             .copied()
             .unwrap_or(CodeLineStatus::None);
         let cb_idx = match cs {
-            CodeLineStatus::Opening(i) | CodeLineStatus::Content(i) | CodeLineStatus::Closing(i) => {
-                Some(i)
-            }
+            CodeLineStatus::Opening(i)
+            | CodeLineStatus::Content(i)
+            | CodeLineStatus::Closing(i) => Some(i),
             CodeLineStatus::None => None,
         };
 
@@ -925,6 +919,7 @@ fn hit_test_code_block_raw(
 
 /// Map an editor-local click X to a source byte offset on one line that was
 /// painted as literal source/display text.
+#[allow(clippy::too_many_arguments)]
 fn line_hit_plain(
     engine: &TextEngine,
     raw: &str,
@@ -959,6 +954,7 @@ fn line_hit_plain(
 /// accumulating pen-X. When the click falls inside a span, find the byte
 /// within that span and map it back to the source via a parallel cursor
 /// that skips markup bytes.
+#[allow(clippy::too_many_arguments)]
 fn line_hit_inline(
     engine: &TextEngine,
     theme: Theme,
@@ -1276,9 +1272,9 @@ fn paint_table(
         // Fall back to per-line raw rendering (caret must map exactly).
         let raw_style = style(body_px, theme.text);
         for (offset, row) in block.rows.iter().enumerate() {
-            let line_idx = block.first_line + offset * 1; // rows are contiguous
-                                                          // Re-emit each row as `| a | b |` so the caret maps cleanly to the
-                                                          // raw source bytes.
+            let line_idx = block.first_line + offset; // rows are contiguous
+                                                      // Re-emit each row as `| a | b |` so the caret maps cleanly to the
+                                                      // raw source bytes.
             let line = reconstruct_table_line(row);
             let lh = layout.lh(engine, &raw_style);
             if let Some((cl, _cc)) = caret_lc {
@@ -1305,7 +1301,9 @@ fn paint_table(
     };
     let body_style = style(body_px, theme.text);
     let total_w: f32 = block.widths.iter().sum();
-    let row_h = layout.lh(engine, &header_style).max(layout.lh(engine, &body_style));
+    let row_h = layout
+        .lh(engine, &header_style)
+        .max(layout.lh(engine, &body_style));
 
     for (row_i, row) in block.rows.iter().enumerate() {
         let is_header = row_i == 0;

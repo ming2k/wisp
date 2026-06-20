@@ -68,8 +68,8 @@ impl Aliases {
         out
     }
 
-    /// Atomically write the map to `path` (write-temp-then-rename, matching
-    /// [`crate::settings::Settings::save`]).
+    /// Atomically write the map to `path`, routing through
+    /// [`crate::fsutil::write_atomic`] (durable fsync + parent-dir sync).
     pub fn save(&self, path: impl AsRef<Path>) -> io::Result<()> {
         let path = path.as_ref();
         let mut body = String::new();
@@ -79,9 +79,7 @@ impl Aliases {
             let single_line: String = alias.chars().filter(|c| *c != '\n' && *c != '\r').collect();
             body.push_str(&format!("{id}={single_line}\n"));
         }
-        let tmp = path.with_extension("tmp");
-        fs::write(&tmp, body)?;
-        fs::rename(&tmp, path)
+        crate::fsutil::write_atomic(path, body.as_bytes())
     }
 
     /// The alias for `id`, if any.

@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.0.1"
+version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 rust-version = "1.80"
@@ -21,6 +21,10 @@ env_logger = "0.11"
 # Cross-platform desktop data/config/cache directories following XDG on Linux,
 # Apple conventions on macOS, and Known Folders on Windows.
 directories = "5"
+
+# Cross-platform advisory file locking (flock on Unix, LockFileEx on Windows).
+# Used by the store to refuse a second wisp instance over the same note store.
+fs2 = "0.4"
 
 # Release profile: full LTO + strip for a small, fast-starting binary.
 # `debug = "line-tables-only"` keeps backtraces useful without bloating the

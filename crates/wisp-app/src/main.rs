@@ -17,6 +17,51 @@ use std::path::Path;
 use wisp_core::{Editor, Note, Store};
 use wisp_render::flux;
 
+/// Install a panic hook that writes a crash log into the wisp config dir and
+/// echoes the panic to stderr. The release profile uses `panic = "abort"`,
+/// but the hook still runs before the abort — so a crash is no longer silent,
+/// and the user (or a bug report) can find a timestamped log next to the
+/// settings file instead of the app simply vanishing.
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let payload = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "<non-string panic payload>".to_string());
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "<unknown location>".to_string());
+        let msg = format!("wisp panicked at {location}: {payload}");
+
+        // Always surface on stderr first (cheap, works even if the disk is
+        // gone).
+        eprintln!("{msg}");
+
+        // Best-effort: drop a timestamped crash log next to the settings file
+        // so the user can attach it to a bug report.
+        if let Some(path) = crash_log_path() {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let entry = format!(
+                "[{stamp}] {msg}\n{}",
+                std::backtrace::Backtrace::force_capture()
+            );
+            let _ = std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")));
+            let _ = std::fs::write(path.join(format!("wisp-crash-{stamp}.log")), entry);
+        }
+    }));
+}
+
+/// The wisp config dir, where crash logs are kept alongside `settings`.
+fn crash_log_path() -> Option<std::path::PathBuf> {
+    directories::ProjectDirs::from("", "", "wisp").map(|d| d.config_dir().join("crashlogs"))
+}
+
 fn main() {
     // One-time logger install. `RUST_LOG=wisp=info` (or =debug, =warn)
     // controls verbosity; default is warn+error to stderr.
@@ -24,6 +69,8 @@ fn main() {
         env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("wisp=warn"))
             .format_timestamp(None)
             .try_init();
+
+    install_panic_hook();
 
     match cli::parse() {
         cli::Command::Run => {

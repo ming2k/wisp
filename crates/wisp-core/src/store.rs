@@ -22,10 +22,11 @@
 
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::aliases::Aliases;
+use crate::fsutil;
 use crate::id::NoteId;
 use crate::note::Note;
 use crate::settings::Settings;
@@ -53,7 +54,15 @@ impl NoteMeta {
 }
 
 /// A directory of notes, managed for the user.
-#[derive(Debug, Clone)]
+///
+/// Opening a `Store` ([`Store::open`], [`Store::open_default`]) is cheap and
+/// non-blocking — read-only tooling (`wisp --export`, `--png`) opens it freely
+/// even while the editor is running. The interactive editor additionally
+/// calls [`Store::acquire_lock`] to hold an advisory exclusive lock for the
+/// life of the process, so a second editor instance on the same store fails
+/// fast instead of silently racing on `aliases` / `settings` / note writes.
+/// The lock auto-releases when the `Store` (its `.lock` file handle) drops.
+#[derive(Debug)]
 pub struct Store {
     data_root: PathBuf,
     config_root: PathBuf,
@@ -61,6 +70,15 @@ pub struct Store {
     trash_dir: PathBuf,
     media_dir: PathBuf,
     drafts_dir: PathBuf,
+    /// Advisory exclusive lock on `<data_root>/.lock`, held only after
+    /// [`Store::acquire_lock`] succeeds. Never read or written.
+    #[allow(dead_code)]
+    lock: Option<fs::File>,
+    /// Memoised note bodies keyed by id, paired with the `modified_ms` they
+    /// were read at. [`Store::search`] consults this so a keystroke-by-keystroke
+    /// palette query doesn't re-read every note file from disk. Lazily filled
+    /// and invalidated by mtime, so an edited note is re-read exactly once.
+    body_cache: std::cell::RefCell<std::collections::HashMap<NoteId, (u64, String)>>,
 }
 
 impl Store {
@@ -111,7 +129,26 @@ impl Store {
             trash_dir,
             media_dir,
             drafts_dir,
+            lock: None,
+            body_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
         })
+    }
+
+    /// Acquire an advisory exclusive lock on this store, held for the life of
+    /// the `Store`. Called by the interactive editor to refuse a second
+    /// instance on the same data root. Read-only tooling (`--export`, `--png`)
+    /// does not call this, so they keep working while the editor runs.
+    ///
+    /// Returns [`io::ErrorKind::WouldBlock`] (with a clear message) if another
+    /// wisp editor already holds the lock. Idempotent: a second call on a
+    /// store that already holds the lock is a no-op success.
+    pub fn acquire_lock(&mut self) -> io::Result<()> {
+        if self.lock.is_some() {
+            return Ok(());
+        }
+        let file = acquire_lock(&self.data_root)?;
+        self.lock = Some(file);
+        Ok(())
     }
 
     /// The store's data root directory (holds `notes/`, `media/`, `drafts/`,
@@ -223,7 +260,7 @@ impl Store {
         if body.trim().is_empty() {
             return self.discard_draft(id);
         }
-        write_atomic(&path, body.as_bytes())
+        fsutil::write_atomic(&path, body.as_bytes())
     }
 
     /// Load the draft body for `id`, if any. `None` when no draft exists.
@@ -272,21 +309,43 @@ impl Store {
         let name = format!("{:016x}.{}", content_hash(bytes), ext);
         let path = self.media_dir.join(&name);
         if !path.exists() {
-            write_atomic(&path, bytes)?;
+            fsutil::write_atomic(&path, bytes)?;
         }
         Ok(format!("media/{name}"))
     }
 
     /// Resolve a note-relative media reference (`media/<name>`) to an absolute
-    /// path under the store.
-    pub fn media_path(&self, reference: &str) -> PathBuf {
+    /// path under the store, or `None` if the reference escapes `media_dir`.
+    ///
+    /// References are confined to a single path component inside `media_dir`:
+    /// `..`, absolute paths, and nested separators are rejected so a note body
+    /// containing `![](media/../../etc/passwd)` cannot read files outside the
+    /// store. Legitimate references are always `media/<hash>.<ext>`, so a
+    /// single normal component is the full valid set.
+    pub fn media_path(&self, reference: &str) -> Option<PathBuf> {
         let name = reference.strip_prefix("media/").unwrap_or(reference);
-        self.media_dir.join(name)
+        let mut comps = Path::new(name).components();
+        let first = comps.next();
+        let is_safe = matches!(first, Some(Component::Normal(_)))
+            && comps.next().is_none()
+            && !name.is_empty();
+        if is_safe {
+            Some(self.media_dir.join(name))
+        } else {
+            None
+        }
     }
 
-    /// Read a media blob by its note-relative reference.
+    /// Read a media blob by its note-relative reference. Returns `NotFound`
+    /// for references that would escape `media_dir` (see [`Self::media_path`]).
     pub fn read_media(&self, reference: &str) -> io::Result<Vec<u8>> {
-        fs::read(self.media_path(reference))
+        let path = self.media_path(reference).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "media reference escapes the store's media directory",
+            )
+        })?;
+        fs::read(path)
     }
 
     /// Mint a fresh, empty note. It is not written until it gains content and
@@ -315,7 +374,7 @@ impl Store {
             }
             return Ok(());
         }
-        write_atomic(&path, note.body.as_bytes())?;
+        fsutil::write_atomic(&path, note.body.as_bytes())?;
         note.modified_ms = file_modified_ms(&path).unwrap_or_else(now_ms);
         Ok(())
     }
@@ -412,8 +471,9 @@ impl Store {
                 hits.push(meta);
                 continue;
             }
-            // Fall back to scanning the body.
-            if let Ok(body) = fs::read_to_string(self.path_for(meta.id)) {
+            // Fall back to scanning the body, using the cached copy when the
+            // note hasn't changed since it was last read.
+            if let Some(body) = self.cached_body(meta.id, meta.modified_ms) {
                 if body.to_lowercase().contains(&needle) {
                     hits.push(meta);
                 }
@@ -421,13 +481,35 @@ impl Store {
         }
         Ok(hits)
     }
+
+    /// Return note `id`'s body, reading from disk only when the cached copy
+    /// is stale or absent (compared by `modified_ms`). Used by [`Self::search`]
+    /// so repeated palette queries don't re-read every note file per keystroke.
+    fn cached_body(&self, id: NoteId, modified_ms: u64) -> Option<String> {
+        {
+            let cache = self.body_cache.borrow();
+            if let Some((m, body)) = cache.get(&id) {
+                if *m == modified_ms {
+                    return Some(body.clone());
+                }
+            }
+        }
+        let body = fs::read_to_string(self.path_for(id)).ok()?;
+        self.body_cache
+            .borrow_mut()
+            .insert(id, (modified_ms, body.clone()));
+        Some(body)
+    }
 }
 
 /// First non-empty line of a note file, heading markers stripped — the
-/// derived title, without reading the whole body.
+/// derived title. Reads only as far as the first non-empty line (and stops),
+/// so a megabyte note costs a few bytes of I/O, not the whole file.
 fn first_title(path: &Path) -> Option<String> {
-    let body = fs::read_to_string(path).ok()?;
-    for line in body.lines() {
+    use std::io::{BufRead, BufReader};
+    let file = fs::File::open(path).ok()?;
+    for line in BufReader::new(file).lines() {
+        let line = line.ok()?;
         let t = line.trim_start_matches('#').trim();
         if !t.is_empty() {
             return Some(t.to_string());
@@ -436,14 +518,29 @@ fn first_title(path: &Path) -> Option<String> {
     None
 }
 
-/// Write `bytes` to `path` atomically: write a temp sibling, then rename over
-/// the target so a crash mid-write never truncates an existing file.
-fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".wisptmp");
-    let tmp = PathBuf::from(tmp);
-    fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, path)
+/// Acquire an advisory exclusive lock on the store's `.lock` file. The lock
+/// is held for the lifetime of the returned `File` (stored in [`Store`]).
+/// Fails with [`io::ErrorKind::WouldBlock`] (and a clear message) if another
+/// wisp process already holds the lock, so callers can distinguish "locked"
+/// from a genuine I/O failure.
+fn acquire_lock(data_root: &Path) -> io::Result<fs::File> {
+    use fs2::FileExt;
+    let lock_path = data_root.join(".lock");
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    if let Err(e) = file.try_lock_exclusive() {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!(
+                "another wisp instance is already using this note store ({}): {e}",
+                data_root.display()
+            ),
+        ));
+    }
+    Ok(file)
 }
 
 /// FNV-1a 64-bit hash — fast, dependency-free content addressing. Not
@@ -730,5 +827,108 @@ mod tests {
 
         let _ = fs::remove_dir_all(&data_root);
         let _ = fs::remove_dir_all(&config_root);
+    }
+
+    #[test]
+    fn media_path_rejects_traversal() {
+        let t = TempStore::new();
+        // Legitimate content-addressed reference resolves inside media_dir.
+        let legit = t.store.media_path("media/0123456789abcdef.png");
+        assert_eq!(legit, Some(t.store.media_dir.join("0123456789abcdef.png")));
+
+        // Parent-dir traversal must be rejected, not resolved outside the store.
+        assert_eq!(t.store.media_path("media/../../../etc/passwd"), None);
+        assert_eq!(t.store.media_path("../../etc/passwd"), None);
+        // Absolute paths and nested separators are rejected too.
+        assert_eq!(t.store.media_path("/etc/passwd"), None);
+        assert_eq!(t.store.media_path("media/sub/dir/x.png"), None);
+        assert_eq!(t.store.media_path("media/"), None);
+        assert_eq!(t.store.media_path(""), None);
+
+        // read_media surfaces the rejection as NotFound.
+        let err = t.store.read_media("media/../../etc/passwd").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn acquire_lock_serialises_second_opener() {
+        let mut t = TempStore::new();
+        // First open acquires the lock.
+        t.store.acquire_lock().unwrap();
+        // A second store on the same data root must be refused.
+        let mut second = Store::open(&t.root).unwrap();
+        let err = second.acquire_lock().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn search_caches_bodies_across_queries() {
+        let t = TempStore::new();
+        let mut a = t.store.create();
+        a.body = "# Todo\nbuy milk".into();
+        t.store.save(&mut a).unwrap();
+
+        // Two queries that both miss on title and fall through to the body.
+        for q in ["buy", "milk", "buy"] {
+            let hits = t.store.search(q, &Aliases::new()).unwrap();
+            assert_eq!(hits.len(), 1, "query '{q}' should hit the body");
+        }
+        // The body cache now holds the note's body (read once, reused).
+        let cache = t.store.body_cache.borrow();
+        assert!(cache.contains_key(&a.id));
+    }
+
+    /// End-to-end crash-recovery at the store layer: a note is saved, unsaved
+    /// edits are shadowed by `save_draft`, then the process "crashes" (the
+    /// store is dropped without an explicit save). On reopen, the surviving
+    /// draft must win over the stale saved body — mirroring what the editor's
+    /// startup reconciliation does, without needing a GPU.
+    #[test]
+    fn crash_recovery_draft_wins_over_saved_body() {
+        let root = std::env::temp_dir().join(format!("wisp-recover-{}", NoteId::new()));
+
+        // --- session 1: save, then dirty edits get shadow-drafted ----------
+        {
+            let store = Store::open(&root).unwrap();
+            let mut n = store.create();
+            n.body = "# First\nsaved body".into();
+            store.save(&mut n).unwrap();
+            let id = n.id;
+            // User keeps typing; autosave shadows the in-flight body.
+            let newer = "# First\nNEWER unsaved edits";
+            assert_ne!(newer, n.body);
+            store.save_draft(id, newer).unwrap();
+            // The saved note on disk still holds the *old* body…
+            assert_eq!(store.load(id).unwrap().body, "# First\nsaved body");
+            // …but the draft is on disk and survives the (dropped) session.
+            assert_eq!(store.load_draft(id).as_deref(), Some(newer));
+            // `store` drops here — no explicit save of the newer body.
+        }
+
+        // --- session 2: reopen and reconcile ------------------------------
+        {
+            let store = Store::open(&root).unwrap();
+            // A non-empty drafts dir is exactly the "we crashed mid-edit" signal.
+            let drafts = store.list_drafts().unwrap();
+            assert_eq!(drafts.len(), 1, "the shadow draft survived the crash");
+            let id = drafts[0];
+
+            let saved_body = store.load(id).unwrap().body;
+            let draft_body = store.load_draft(id).expect("draft present");
+            // The reconciliation the editor performs: prefer the draft.
+            assert_ne!(saved_body, draft_body);
+            let recovered_body = draft_body.clone();
+            assert_eq!(recovered_body, "# First\nNEWER unsaved edits");
+
+            // After an explicit save, the draft is reaped and the body sticks.
+            let mut n = store.load(id).unwrap();
+            n.body = draft_body;
+            store.save(&mut n).unwrap();
+            store.discard_draft(id).unwrap();
+            assert!(store.load_draft(id).is_none());
+            assert_eq!(store.load(id).unwrap().body, "# First\nNEWER unsaved edits");
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

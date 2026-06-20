@@ -6,9 +6,9 @@
 #   API docs build. This is the fast feedback loop.
 # - `full` builds the whole workspace against the sibling flux checkout. It
 #   needs the full GPU shaping stack (Vulkan loader, FreeType, HarfBuzz,
-#   Fontconfig, FriBidi, Wayland protocols) plus a C23-capable compiler
-#   (Clang ≥ 19). Slower, run on push/PR but allowed to fail until the
-#   external flux pin stabilises — see `continue-on-error`.
+#   Fontconfig, FriBidi, Wayland and X11 protocols) plus a C23-capable
+#   compiler (Clang ≥ 19). It gates the branch: a regression in the GUI /
+#   render / integration paths can't merge while CI is green.
 #
 # Both tracks cache aggressively:
 # - `~/.cargo` and `target/` per Cargo.lock hash.
@@ -28,8 +28,16 @@ env:
 
 jobs:
   core:
-    name: wisp-core (no GPU)
-    runs-on: ubuntu-24.04
+    name: wisp-core (${{ matrix.os }}, no GPU)
+    strategy:
+      fail-fast: false
+      matrix:
+        # The model/store/editor are pure Rust with no GPU dependency, so we
+        # exercise them on all three desktop platforms — the durable-write
+        # (fsync + parent-dir sync), advisory lock, and path-confinement code
+        # all have platform-specific behaviour worth catching in CI.
+        os: [ubuntu-24.04, macos-14, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -42,6 +50,7 @@ jobs:
           # wisp-app even if we don't link flux here; install to keep the
           # workspace resolve honest.
           sudo apt-get install -y pkg-config
+        if: runner.os == 'Linux'
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: "."
@@ -57,7 +66,6 @@ jobs:
   full:
     name: Full workspace + flux
     runs-on: ubuntu-24.04
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
         with:
@@ -103,7 +111,10 @@ jobs:
             libfribidi-dev \
             libwayland-dev \
             libxkbcommon-dev \
-            wayland-protocols
+            wayland-protocols \
+            libx11-dev \
+            libxkbcommon-x11-dev \
+            libxcb1-dev
 
       - name: Build flux-core
         run: |

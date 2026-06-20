@@ -13,6 +13,7 @@ pub mod aliases;
 pub mod doc;
 pub mod edit;
 pub mod export;
+pub mod fsutil;
 pub mod id;
 pub mod note;
 pub mod settings;

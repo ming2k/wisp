@@ -15,7 +15,7 @@ wisp-render = { path = "../wisp-render" }
 flux-ui = { path = "../../../flux/ui/bindings/rust/flux-ui" }
 flux-md = { path = "../../../flux/md/bindings/rust/flux-md" }
 png = "0.18"
-winit = { version = "0.30", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen", "wayland-csd-adwaita"] }
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen", "wayland-csd-adwaita", "x11"] }
 ash = "0.38"
 ash-window = "0.13"
 raw-window-handle = "0.6"
@@ -25,3 +25,4 @@ syntect = { version = "5", default-features = false, features = ["default-fancy"
 printpdf = { version = "0.7", features = ["embedded_images"] }
 log = { workspace = true }
 env_logger = { workspace = true }
+directories = { workspace = true }

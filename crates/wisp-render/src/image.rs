@@ -28,19 +28,11 @@ pub struct CachedImage {
 /// to keep `get` `&self`, since the page painter borrows the cache
 /// immutably; insertion-order LRU is enough to bound memory for image-
 /// heavy notes.)
+#[derive(Default)]
 pub struct ImageCache {
     map: HashMap<String, CachedImage>,
     /// Insertion order, front = oldest. Kept in sync with `map`.
     order: Vec<String>,
-}
-
-impl Default for ImageCache {
-    fn default() -> Self {
-        ImageCache {
-            map: HashMap::new(),
-            order: Vec::new(),
-        }
-    }
 }
 
 impl ImageCache {
@@ -51,6 +43,11 @@ impl ImageCache {
     /// Number of images currently cached.
     pub fn len(&self) -> usize {
         self.map.len()
+    }
+
+    /// Whether the cache holds no images.
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
     }
 
     /// Whether `key` is already uploaded.

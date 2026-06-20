@@ -38,7 +38,7 @@ verified, not a layer left dangling. Status legend: ✅ done · 🚧 in progress
   wrapped by `flux::Surface::from_vk`.
 - flux swapchain frame loop on screen; resize + HiDPI scale handling.
 - Reuses the M3/M4 page painter; `wisp` opens the window, `wisp --png`
-  renders headlessly. Verified live on Wayland (see `scratch/wisp-window.png`).
+  renders headlessly. Verified live on Wayland and X11 (see `scratch/wisp-window.png`).
 
 ## M5 — WYSIWYG editor ✅
 Done:
@@ -119,6 +119,26 @@ Remaining:
 - ⬜ Code signing / notarisation for macOS distribution; MSI / flatpak for
   Linux distribution.
 - ⬜ Switch PDF export to flux-md for word-wrapped, multi-page output.
+
+## Decisions still needed before 1.0
+
+Production-readiness work that requires a product / maintainer call (or
+external credentials) before it can land — captured here so it isn't lost:
+
+- **macOS support (M6).** wisp targets Linux (Wayland + X11). If macOS is ever
+  in scope, `packaging/macos/bundle.sh` would need signing / notarisation and
+  MoltenVK bundling — currently it wraps the binary in a `.app` without either.
+- **Linux packaging format.** Choose the distribution format(s): `.deb`,
+  `.rpm`, Flatpak, AppImage, or system-package-manager source. The
+  distributable build mode (`WISP_RELEASE=1` + `FLUX_USE_INSTALLED=1`) and the
+  XDG `.desktop` / icon / `install.sh` scaffolding under `packaging/linux/`
+  are ready; the format-specific packaging is the remaining step.
+- **Release cadence / support policy.** `SECURITY.md` currently lists only
+  "the current default branch" as supported. Before 1.0, decide whether old
+  minors get security backports and write the version-support table.
+
+No auto-update or telemetry is planned: wisp is a Linux desktop app that
+ships through the OS package manager, which owns updates.
 
 ## Flux contributions expected along the way
 These belong in the flux repos, landed as wisp needs them:

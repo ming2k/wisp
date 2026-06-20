@@ -63,8 +63,8 @@ note store under `scratch/store/` and referenced it with Markdown.
 
 ## 5. Open the editor
 
-If you are on a system with a Vulkan device and a Wayland session, open the
-window:
+If you are on a system with a Vulkan device and a Linux desktop (Wayland or
+X11), open the window:
 
 ```bash
 cargo run -p wisp-app

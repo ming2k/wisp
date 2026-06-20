@@ -58,11 +58,17 @@ fn body_to_html(body: &str) -> String {
                 out.push_str("</code></pre>\n");
             }
             Block::Image { alt, src } => {
-                out.push_str(&format!(
-                    "<img src=\"{}\" alt=\"{}\">",
-                    escape_attr(&src),
-                    escape_attr(&alt)
-                ));
+                if is_safe_href(&src) {
+                    out.push_str(&format!(
+                        "<img src=\"{}\" alt=\"{}\">",
+                        escape_attr(&src),
+                        escape_attr(&alt)
+                    ));
+                } else {
+                    // Unsafe src (e.g. `javascript:`) — drop the tag, keep the
+                    // alt text as plain copy so no payload reaches the browser.
+                    out.push_str(&escape_html(&alt));
+                }
             }
         }
     }
@@ -108,11 +114,18 @@ fn linkify(html: &str) -> String {
                     if let Some(end_paren) = find_byte(bytes, close + 2, b')') {
                         let text = &html[i + 1..close];
                         let url = &html[close + 2..end_paren];
-                        out.push_str("<a href=\"");
-                        out.push_str(&escape_attr(url));
-                        out.push_str("\">");
-                        out.push_str(text);
-                        out.push_str("</a>");
+                        if is_safe_href(url) {
+                            out.push_str("<a href=\"");
+                            out.push_str(&escape_attr(url));
+                            out.push_str("\">");
+                            out.push_str(text);
+                            out.push_str("</a>");
+                        } else {
+                            // Unsafe URL (`javascript:`, `data:`, …): render the
+                            // link text without a clickable href so a stored
+                            // XSS payload in a note body can't fire on export.
+                            out.push_str(text);
+                        }
                         i = end_paren + 1;
                         continue;
                     }
@@ -159,6 +172,41 @@ fn escape_attr(s: &str) -> String {
     // Attribute values need quotes escaped; URL-decode first so URLs read by
     // the browser match what the user typed.
     escape_html(s)
+}
+
+/// True if `url` is safe to emit as an `href` (or `<img src>`). Allows
+/// relative URLs and the `http`/`https`/`mailto`/`tel`/`ftp` schemes; rejects
+/// `javascript:`, `data:`, and anything else that a browser might execute.
+///
+/// Browsers ignore control/whitespace bytes inside URLs when matching a
+/// scheme, so those are stripped first — otherwise `java\tscript:` would
+/// bypass a naive scheme check. Protocol-relative URLs (`//host`) are blocked
+/// too, since they have no explicit scheme yet still resolve over the page's
+/// protocol.
+fn is_safe_href(url: &str) -> bool {
+    let cleaned: String = url
+        .chars()
+        .filter(|c| !c.is_whitespace() && !c.is_control())
+        .collect();
+    if cleaned.starts_with("//") {
+        return false;
+    }
+    if let Some(colon) = cleaned.as_bytes().iter().position(|&b| b == b':') {
+        let scheme = &cleaned[..colon];
+        let valid_scheme = scheme.len() >= 2
+            && scheme.as_bytes()[0].is_ascii_alphabetic()
+            && scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'-' || b == b'.');
+        if valid_scheme {
+            return matches!(
+                scheme.to_ascii_lowercase().as_str(),
+                "http" | "https" | "mailto" | "tel" | "ftp"
+            );
+        }
+    }
+    // No recognisable scheme → a relative URL (path, `#anchor`, `?query`).
+    true
 }
 
 /// Pick a `<title>` from the first heading line, falling back to "Untitled".
@@ -255,5 +303,39 @@ mod tests {
     fn untitled_when_no_heading() {
         let html = to_html("just a paragraph");
         assert!(html.contains("<title>Untitled</title>"));
+    }
+
+    #[test]
+    fn linkify_rejects_dangerous_schemes() {
+        // javascript: must not become a clickable href.
+        let html = inline_to_html("click [me](javascript:alert(1))");
+        assert!(!html.contains("javascript:"), "{html}");
+        assert!(html.contains("me"), "link text preserved: {html}");
+
+        // data: URLs blocked too.
+        let html = inline_to_html("[x](data:text/html,<script>)");
+        assert!(!html.contains("data:"), "{html}");
+
+        // Safe schemes pass through verbatim.
+        let html = inline_to_html("[ok](https://wisp.app)");
+        assert!(html.contains(r#"href="https://wisp.app"#));
+
+        // Relative references (incl. media) are allowed.
+        let html = inline_to_html("[pic](media/abc.png)");
+        assert!(html.contains(r#"href="media/abc.png"#));
+    }
+
+    #[test]
+    fn image_with_unsafe_src_drops_the_tag() {
+        let html = to_html("![alt text](javascript:alert(1))");
+        assert!(!html.contains("<img"), "{html}");
+        assert!(html.contains("alt text"));
+    }
+
+    #[test]
+    fn linkify_strips_whitespace_scheme_evasion() {
+        // Browsers ignore whitespace inside URLs; the scheme check must too.
+        let html = inline_to_html("[x](java\tscript:alert(1))");
+        assert!(!html.contains("script:"), "{html}");
     }
 }

@@ -17,7 +17,7 @@ toolchains.
 | ninja | any recent | Compiling flux |
 | Vulkan SDK | 1.3 | flux-core's backend |
 | FreeType, HarfBuzz, Fontconfig, FriBidi | any recent | flux-text shaping |
-| Wayland client + protocols, xkbcommon | any recent | The editor window (Linux) |
+| Wayland client + protocols, X11, xkbcommon | any recent | The editor window (Linux) |
 
 A sibling `flux` checkout is required next to the wisp checkout (`../flux`).
 
@@ -91,7 +91,7 @@ the next `cargo build` because their build scripts watch the headers.
 | `missing .../flux-uninstalled.pc` | flux-core's `build-rs` was not compiled; rerun the Configure steps |
 | `missing .../flux-text-uninstalled.pc` | flux-text's `build-rs` was not compiled |
 | `'flux/scene.h' file not found` during bindgen | The flux `build-rs` is stale; delete and re-run `meson setup` |
-| Window exits immediately with a GPU error | No Vulkan 1.3 device or no Wayland session; use `--png` to verify rendering headlessly |
+| Window exits immediately with a GPU error | No Vulkan 1.3 device; use `--png` to verify rendering headlessly |
 | Text renders as boxes or not at all | flux-text built without the shaping backend; rebuild with `-Dshaping=fthb` |
 
 ## See Also

@@ -287,7 +287,7 @@ impl Settings {
     pub fn save(&self, path: impl AsRef<Path>) -> io::Result<()> {
         let path = path.as_ref();
         let body = format!(
-             "theme={}\n\
+            "theme={}\n\
              font_size={}\n\
              font_family={}\n\
              line_height={}\n\
@@ -312,9 +312,7 @@ impl Settings {
             self.sidebar_expanded,
             self.startup.as_str(),
         );
-        let tmp = path.with_extension("tmp");
-        fs::write(&tmp, body)?;
-        fs::rename(&tmp, path)
+        crate::fsutil::write_atomic(path, body.as_bytes())
     }
 }
 

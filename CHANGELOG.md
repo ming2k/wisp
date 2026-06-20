@@ -3,7 +3,52 @@
 User-visible changes to wisp. This project follows semantic versioning; while
 pre-1.0, minor versions may include breaking changes.
 
-## Unreleased
+## 0.1.0 — 2026-06-20
+
+The first tagged release. wisp remains pre-1.0: the on-disk format and CLI
+are stable, but the library APIs and UI may still change between minor
+versions.
+
+### Production hardening
+
+- **Durable saves.** Note, settings, alias, media, and draft writes now go
+  through one `fsutil::write_atomic` that `fsync`s the file *and* the parent
+  directory after rename, so a power loss right after `Ctrl+S` can no longer
+  leave the new file full of zeros in the page cache.
+- **Save failures are no longer silent.** A failed `Ctrl+S` or autosave
+  surfaces a warning in the status bar (was: logged to stderr only, so a full
+  disk looked like a successful save).
+- **No more silent in-memory fallback.** If the store can't be opened, the
+  status bar warns "editing in memory only"; if it's locked by another wisp
+  instance, the app refuses to start instead of silently racing on
+  `aliases`/`settings`.
+- **Single-instance lock.** The editor takes an advisory exclusive lock on
+  the store so a second instance fails fast rather than corrupting shared
+  state. Read-only CLI paths (`--export`, `--png`) still open freely.
+- **Path-traversal confinement.** Media references (`![…](media/…)`) can no
+  longer resolve outside the store's `media/` directory.
+- **HTML export scheme allowlist.** `[x](javascript:…)` and similar
+  script-capable URLs are stripped on export so a note body can't become a
+  stored-XSS payload in the exported HTML.
+- **Crash logging.** A panic hook writes a timestamped, backtraced log into
+  the config dir's `crashlogs/` (and stderr) before the `panic = "abort"`
+  tears the process down, so a crash is no longer a silent disappearance.
+- **Bounded memory.** Undo history gains a 64 MiB byte budget (on top of the
+  200-step cap) so pasting a multi-megabyte log can't retain ~1 GiB of
+  snapshots; the sidebar's body cache caps at 512 entries.
+- **Faster search.** `Store::search` memoises note bodies by mtime, so a
+  keystroke-by-keystroke palette query no longer re-reads every note file.
+- **Crash-recovery integration test.** A store-level `save → crash → reopen
+  → draft-wins` test exercises the autosave-recovery path end to end.
+- **X11 support.** The Linux build now enables winit's X11 backend alongside
+  Wayland and sets `WM_CLASS` for both, so the editor runs on X11 desktops
+  (was: Wayland-only — launched and immediately crashed on X11).
+- **Cross-platform CI.** The model/store track runs on Linux, macOS, and
+  Windows; the full GUI track is now gating (was: `continue-on-error`).
+- **Distributable build mode.** `WISP_RELEASE=1` (wisp's own rpath) plus
+  `FLUX_USE_INSTALLED=1` (the flux `-sys` crates) produce a binary that links
+  installed flux via pkg-config with no dev-tree rpath — the foundation for
+  Linux packaging (see `docs/dev/release.md`).
 
 ### Added
 
@@ -308,4 +353,6 @@ pre-1.0, minor versions may include breaking changes.
 
 ### Notes
 
-wisp is pre-release and unstable; there are no tagged versions yet.
+wisp is pre-1.0 and unstable; APIs and the UI may change between minor
+versions. The on-disk note format (plain Markdown + content-addressed media)
+is stable.
