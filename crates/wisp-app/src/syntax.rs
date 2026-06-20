@@ -3,6 +3,7 @@
 //! extra runtime deps). One lazy global powers all code blocks; the theme is
 //! picked to match the editor's light/dark mode.
 
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use syntect::easy::HighlightLines as SynHighlightLines;
@@ -45,14 +46,27 @@ pub struct HighlightLines<'a> {
 /// Falls back to plain text if the language is unknown.
 pub fn begin(lang: &str, dark: bool) -> HighlightLines<'static> {
     let eng = engine();
+    let lang = syntax_alias(lang);
     let syntax: &SyntaxReference = eng
         .ss
-        .find_syntax_by_token(lang)
-        .or_else(|| eng.ss.find_syntax_by_extension(lang))
+        .find_syntax_by_token(lang.as_ref())
+        .or_else(|| eng.ss.find_syntax_by_extension(lang.as_ref()))
         .unwrap_or_else(|| eng.ss.find_syntax_plain_text());
     let theme = eng.ts.themes.get(theme_name(dark)).expect("bundled theme");
     HighlightLines {
         inner: SynHighlightLines::new(syntax, theme),
+    }
+}
+
+fn syntax_alias(lang: &str) -> Cow<'_, str> {
+    let lower = lang.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "shell" | "sh" | "bash" | "zsh" => Cow::Borrowed("bash"),
+        "js" => Cow::Borrowed("javascript"),
+        "ts" => Cow::Borrowed("typescript"),
+        "py" => Cow::Borrowed("python"),
+        "rs" => Cow::Borrowed("rust"),
+        _ => Cow::Owned(lower),
     }
 }
 
@@ -151,6 +165,15 @@ mod tests {
         let runs = h.highlight("fn main() {}");
         let joined: String = runs.iter().map(|r| r.text.as_str()).collect();
         assert_eq!(joined, "fn main() {}");
+        assert!(runs.iter().any(|r| r.color.is_some()));
+    }
+
+    #[test]
+    fn shell_alias_gets_a_color() {
+        let mut h = begin("shell", true);
+        let runs = h.highlight("if true; then echo ok; fi");
+        let joined: String = runs.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(joined, "if true; then echo ok; fi");
         assert!(runs.iter().any(|r| r.color.is_some()));
     }
 

@@ -23,6 +23,14 @@ impl NoteId {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0)
             & 0xFFFF_FFFF_FFFF; // 48 bits
+        Self::from_timestamp_ms(ms)
+    }
+
+    /// Mint an id stamped with a specific timestamp (Unix milliseconds).
+    /// The lower 80 bits are random (same scheme as `new`). Used by
+    /// migration tools that need to preserve original creation times.
+    pub fn from_timestamp_ms(ms: u64) -> Self {
+        let ms = ms & 0xFFFF_FFFF_FFFF; // 48 bits
         let rand = splitmix64(seed()) as u128 & 0xFFFF; // top 16 of the 80
         let rand_lo = splitmix64(seed()) as u128; // low 64 of the 80
         let value = ((ms as u128) << 80) | (rand << 64) | rand_lo;

@@ -27,6 +27,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::aliases::Aliases;
 use crate::fsutil;
+use crate::groups::Groups;
 use crate::id::NoteId;
 use crate::note::Note;
 use crate::settings::Settings;
@@ -60,7 +61,7 @@ impl NoteMeta {
 /// even while the editor is running. The interactive editor additionally
 /// calls [`Store::acquire_lock`] to hold an advisory exclusive lock for the
 /// life of the process, so a second editor instance on the same store fails
-/// fast instead of silently racing on `aliases` / `settings` / note writes.
+/// fast instead of silently racing on `aliases` / `groups` / `settings` / note writes.
 /// The lock auto-releases when the `Store` (its `.lock` file handle) drops.
 #[derive(Debug)]
 pub struct Store {
@@ -83,10 +84,10 @@ pub struct Store {
 
 impl Store {
     /// Open (creating if needed) a store with both data and config rooted at
-    /// `root`. Notes, media, drafts, trash, and aliases live under `root`;
-    /// settings also live under `root`. This is convenient for tests and for
-    /// explicitly passing a store path; [`Store::open_default`] uses separate
-    /// platform directories instead.
+    /// `root`. Notes, media, drafts, trash, aliases, and groups live under
+    /// `root`; settings also live under `root`. This is convenient for tests
+    /// and for explicitly passing a store path; [`Store::open_default`] uses
+    /// separate platform directories instead.
     pub fn open(root: impl AsRef<Path>) -> io::Result<Store> {
         let root = root.as_ref().to_path_buf();
         Self::open_with_config(&root, &root)
@@ -105,8 +106,8 @@ impl Store {
     }
 
     /// Open (creating if needed) a store with an explicit data root and config
-    /// root. Notes, media, drafts, trash, and aliases live under `data_root`;
-    /// settings live under `config_root`.
+    /// root. Notes, media, drafts, trash, aliases, and groups live under
+    /// `data_root`; settings live under `config_root`.
     pub fn open_with_config(
         data_root: impl AsRef<Path>,
         config_root: impl AsRef<Path>,
@@ -152,7 +153,7 @@ impl Store {
     }
 
     /// The store's data root directory (holds `notes/`, `media/`, `drafts/`,
-    /// `trash/`, and `aliases`).
+    /// `trash/`, `aliases`, and `groups`).
     pub fn data_root(&self) -> &Path {
         &self.data_root
     }
@@ -198,7 +199,9 @@ impl Store {
         };
         let mut current = None;
         for line in text.lines() {
-            let Some((key, val)) = line.split_once('=') else { continue };
+            let Some((key, val)) = line.split_once('=') else {
+                continue;
+            };
             if key.trim() == "current" {
                 let val = val.trim();
                 if !val.is_empty() {
@@ -261,6 +264,67 @@ impl Store {
     pub fn clear_alias(&self, id: NoteId, aliases: &mut Aliases) -> io::Result<()> {
         aliases.clear(id);
         self.save_aliases(aliases)
+    }
+
+    /// Path of the groups file at the data root. Holds user-defined note
+    /// groups (see [`Groups`]).
+    pub fn groups_path(&self) -> PathBuf {
+        self.data_root.join("groups")
+    }
+
+    /// Load the group map from disk (empty if missing/unreadable).
+    pub fn load_groups(&self) -> Groups {
+        Groups::load(self.groups_path())
+    }
+
+    /// Persist the group map atomically at the data root.
+    pub fn save_groups(&self, groups: &Groups) -> io::Result<()> {
+        groups.save(self.groups_path())
+    }
+
+    /// Add `id` to group `name` (creating the group if absent) and persist the
+    /// map. Returns `true` when the membership was newly added.
+    pub fn add_to_group(&self, name: &str, id: NoteId, groups: &mut Groups) -> io::Result<bool> {
+        let added = groups.add(name, id);
+        self.save_groups(groups)?;
+        Ok(added)
+    }
+
+    /// Remove `id` from group `name` and persist the map. The group is
+    /// auto-evicted if it becomes empty. Returns `true` when a membership was
+    /// actually removed.
+    pub fn remove_from_group(
+        &self,
+        name: &str,
+        id: NoteId,
+        groups: &mut Groups,
+    ) -> io::Result<bool> {
+        let removed = groups.remove(name, id);
+        self.save_groups(groups)?;
+        Ok(removed)
+    }
+
+    /// Create an empty group `name` and persist the map. No-op (returns
+    /// `false`) when the group already exists or the name is empty.
+    pub fn create_group(&self, name: &str, groups: &mut Groups) -> io::Result<bool> {
+        let created = groups.create(name);
+        self.save_groups(groups)?;
+        Ok(created)
+    }
+
+    /// Rename group `old` to `new` and persist the map.
+    pub fn rename_group(&self, old: &str, new: &str, groups: &mut Groups) -> io::Result<bool> {
+        let renamed = groups.rename(old, new);
+        self.save_groups(groups)?;
+        Ok(renamed)
+    }
+
+    /// Delete group `name` and persist the map. Returns `true` when a group
+    /// was actually removed.
+    pub fn delete_group(&self, name: &str, groups: &mut Groups) -> io::Result<bool> {
+        let deleted = groups.delete(name);
+        self.save_groups(groups)?;
+        Ok(deleted)
     }
 
     /// The directory notes are stored in.
@@ -939,6 +1003,57 @@ mod tests {
         t.store.discard_draft(id).unwrap();
         t.store.discard_draft(id).unwrap();
         assert!(t.store.load_draft(id).is_none());
+    }
+
+    #[test]
+    fn groups_round_trip_through_store() {
+        let t = TempStore::new();
+        let id1 = NoteId::new();
+        let id2 = NoteId::new();
+        let mut groups = Groups::new();
+        assert!(t.store.add_to_group("Project", id1, &mut groups).unwrap());
+        assert!(t.store.add_to_group("Project", id2, &mut groups).unwrap());
+        assert!(t.store.create_group("Reading List", &mut groups).unwrap());
+
+        // Reload from disk — the file is the source of truth.
+        let loaded = t.store.load_groups();
+        assert_eq!(loaded.len(), 2);
+        assert!(loaded.contains("Project", id1));
+        assert!(loaded.contains("Project", id2));
+        // Explicitly-created empty group persists.
+        assert!(loaded.ids_in("Reading List").is_some());
+        assert_eq!(loaded.ids_in("Reading List").map(|s| s.len()), Some(0));
+    }
+
+    #[test]
+    fn remove_from_group_evicts_empty_group_on_disk() {
+        let t = TempStore::new();
+        let id = NoteId::new();
+        let mut groups = Groups::new();
+        t.store.add_to_group("Solo", id, &mut groups).unwrap();
+        assert!(t.store.remove_from_group("Solo", id, &mut groups).unwrap());
+
+        let loaded = t.store.load_groups();
+        // Empty group is auto-evicted so the file/sidebar stay clean.
+        assert!(loaded.ids_in("Solo").is_none());
+        assert!(loaded.is_empty());
+    }
+
+    #[test]
+    fn rename_and_delete_group_persist() {
+        let t = TempStore::new();
+        let id = NoteId::new();
+        let mut groups = Groups::new();
+        t.store.add_to_group("Old", id, &mut groups).unwrap();
+
+        assert!(t.store.rename_group("Old", "New", &mut groups).unwrap());
+        let loaded = t.store.load_groups();
+        assert!(loaded.ids_in("Old").is_none());
+        assert!(loaded.contains("New", id));
+
+        assert!(t.store.delete_group("New", &mut groups).unwrap());
+        let loaded = t.store.load_groups();
+        assert!(loaded.is_empty());
     }
 
     #[test]

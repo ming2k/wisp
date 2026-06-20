@@ -42,9 +42,10 @@ const QUOTE_INSET: f32 = 12.0;
 const TABLE_CELL_PAD: f32 = 8.0;
 /// Spacing between a heading/separator and the table body.
 const TABLE_GAP: f32 = 4.0;
-/// Right edge of the code-block line-number gutter, logical pixels from the
-/// page margin. Numbers are right-aligned to this x.
-const CODE_GUTTER_X: f32 = MARGIN - 16.0;
+/// Horizontal padding inside a rendered code block.
+const CODE_PAD_X: f32 = 12.0;
+/// Gap between a code-block line-number gutter and the source text.
+const CODE_GUTTER_GAP: f32 = 12.0;
 
 /// The per-frame layout knobs derived from [`Settings`](wisp_core::Settings).
 /// Threading this one struct through the painter keeps the paint / hit-test
@@ -67,7 +68,7 @@ impl Layout {
     pub const DEFAULT: Layout = Layout {
         body_px: BODY_PX,
         line_mult: 1.5,
-        code_line_numbers: false,
+        code_line_numbers: true,
         show_invisibles: false,
     };
 
@@ -118,9 +119,16 @@ pub struct PageMetrics {
     /// Total content height — the y just past the last line.
     pub content_height: f32,
     /// Absolute y of the caret's line top, if a caret was drawn. Used by
-    /// the deferred caret-auto-scroll-into-view logic.
+    /// the deferred caret-auto-scroll-into-view logic and by the app's
+    /// visual-line Up/Down arrow navigation.
     #[allow(dead_code)]
     pub caret_y: Option<f32>,
+    /// Absolute x of the caret's insertion bar, if a caret was drawn.
+    /// Together with `caret_y` and `caret_h` this gives the app enough
+    /// information to map arrow-key presses to visual lines without
+    /// repainting.
+    #[allow(dead_code)]
+    pub caret_x: Option<f32>,
     /// Height of the caret's line.
     #[allow(dead_code)]
     pub caret_h: f32,
@@ -155,6 +163,9 @@ struct CodeBlock {
     /// `false` when the caret is on the opening fence — the block paints as
     /// raw source until the caret leaves.
     active: bool,
+    /// Optional info-string language hint from the opening fence, normalised
+    /// to its first word.
+    lang: Option<String>,
 }
 
 impl CodeBlock {
@@ -187,6 +198,139 @@ enum CodeLineStatus {
     Closing(usize),
 }
 
+/// A paragraph: a maximal run of consecutive body lines (no markers, no
+/// code, no images, no headings, no bullets). When the caret is **not** in
+/// the paragraph, the renderer soft-wraps the joined text into flowing
+/// visual lines (single `\n` between source lines collapses to a space,
+/// matching CommonMark soft-break). When the caret **is** in the paragraph,
+/// each source line renders verbatim so the user can edit `**bold**` /
+/// `` `code` `` markup and see the source-level line breaks.
+struct ParagraphBlock {
+    /// Source-line index of the first body line in the paragraph.
+    first_line: usize,
+    /// One past the last source-line index.
+    last_line_exclusive: usize,
+}
+
+impl ParagraphBlock {
+    /// Number of source lines in this paragraph.
+    #[allow(dead_code)]
+    fn len(&self) -> usize {
+        self.last_line_exclusive - self.first_line
+    }
+
+    /// Whether source-line `line_idx` falls inside this paragraph.
+    fn contains(&self, line_idx: usize) -> bool {
+        line_idx >= self.first_line && line_idx < self.last_line_exclusive
+    }
+}
+
+/// Whether `raw` would classify as a plain body line (the fallthrough case
+/// of [`classify`]: not code, not blank, not a heading, not a bullet, not a
+/// blockquote, not a standalone image, not a code fence). Used by
+/// [`scan_paragraphs`] to group runs of body lines without re-running the
+/// full styling classification.
+fn is_body_line(raw: &str, in_code: bool) -> bool {
+    if in_code {
+        return false;
+    }
+    if raw.trim_start().starts_with("```") {
+        return false;
+    }
+    let t = raw.trim_end();
+    if t.trim().is_empty() {
+        return false;
+    }
+    if t == ">" || t.strip_prefix("> ").is_some() {
+        return false;
+    }
+    let hashes = t.bytes().take_while(|&b| b == b'#').count();
+    if (1..=6).contains(&hashes) && t.as_bytes().get(hashes) == Some(&b' ') {
+        return false;
+    }
+    let trimmed = t.trim_start();
+    if trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+        .or_else(|| trimmed.strip_prefix("+ "))
+        .is_some()
+    {
+        return false;
+    }
+    if parse_image_line(raw).is_some() {
+        return false;
+    }
+    true
+}
+
+/// Pre-scan `body` and group consecutive body lines into paragraphs. Lines
+/// inside a fenced code block are skipped (matches the main loop's
+/// awareness of code regions). The returned blocks tile every body byte
+/// exactly once; nothing else (headings, bullets, blanks, code, images)
+/// is included.
+///
+/// Trailing blank lines are **not** absorbed in general: a `\n\n` boundary
+/// belongs to no paragraph and renders as `PARA_GAP`. Only single `\n`s
+/// between adjacent body lines (within a paragraph) become visible `\n`
+/// literals in caret mode — double+ `\n`s stay invisible as paragraph breaks.
+///
+/// The one exception is `caret_line`: when the caret rests on the **first**
+/// blank line immediately after a paragraph's content (exactly one `\n`
+/// before it), that blank line is absorbed into the preceding paragraph so
+/// it renders in caret mode — the trailing `\n` shows as a literal and the
+/// caret sits full-height at the end of the previous line, rather than on a
+/// standalone half-height blank row. A second blank line (a real `\n\n`
+/// break) is never absorbed; the caret there is a genuine new-paragraph spot.
+fn scan_paragraphs(
+    body: &str,
+    code_status: &[CodeLineStatus],
+    caret_line: Option<usize>,
+) -> Vec<ParagraphBlock> {
+    let lines: Vec<&str> = body.split('\n').collect();
+    let in_code_at = |i: usize| {
+        matches!(
+            code_status.get(i),
+            Some(
+                CodeLineStatus::Opening(_)
+                    | CodeLineStatus::Content(_)
+                    | CodeLineStatus::Closing(_)
+            )
+        )
+    };
+
+    let mut blocks = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        if is_body_line(lines[i], in_code_at(i)) {
+            let start = i;
+            while i < lines.len() && is_body_line(lines[i], in_code_at(i)) {
+                i += 1;
+            }
+            let mut end = i;
+            // Absorb a single caret-bearing blank line that directly follows
+            // the paragraph's content. `i` ended the run on a non-body line;
+            // only a truly blank line (not a heading/bullet/code) that holds
+            // the caret is pulled in, and only the first one — the next blank
+            // stays a real paragraph break.
+            if caret_line == Some(end)
+                && end < lines.len()
+                && !in_code_at(end)
+                && lines[end].trim().is_empty()
+            {
+                end += 1;
+                i = end;
+            }
+            blocks.push(ParagraphBlock {
+                first_line: start,
+                last_line_exclusive: end,
+            });
+        } else {
+            i += 1;
+        }
+    }
+    blocks
+}
+
 /// Scan `body` for fenced code blocks. `caret_line` marks a block inactive
 /// when the caret sits on its opening fence, so the renderer can defer the
 /// code-block look until the user commits the fence (Enter).
@@ -195,9 +339,13 @@ fn scan_code_blocks(body: &str, caret_line: Option<usize>) -> Vec<CodeBlock> {
     let mut blocks = Vec::new();
     let mut i = 0;
     while i < lines.len() {
-        if lines[i].trim_start().starts_with("```") {
+        if let Some(open_ticks) = wisp_core::opening_fence(lines[i]) {
+            // A closing fence must have at least as many backticks as the
+            // opener and no info string. This matches CommonMark and lets
+            // users write nested fences (e.g. 4 backticks around a 3-backtick
+            // block) without the inner ``` prematurely closing the outer.
             let mut j = i + 1;
-            while j < lines.len() && !lines[j].trim_start().starts_with("```") {
+            while j < lines.len() && !wisp_core::is_closing_fence(lines[j], open_ticks) {
                 j += 1;
             }
             let close_line = if j < lines.len() { Some(j) } else { None };
@@ -209,6 +357,7 @@ fn scan_code_blocks(body: &str, caret_line: Option<usize>) -> Vec<CodeBlock> {
                 content_end,
                 close_line,
                 active,
+                lang: fence_lang(lines[i]),
             });
             i = if close_line.is_some() {
                 j + 1
@@ -220,6 +369,21 @@ fn scan_code_blocks(body: &str, caret_line: Option<usize>) -> Vec<CodeBlock> {
         }
     }
     blocks
+}
+
+/// First word of a fenced-code info string, if any.
+fn fence_lang(line: &str) -> Option<String> {
+    let rest = line.trim_start();
+    let ticks = rest.bytes().take_while(|&b| b == b'`').count();
+    if ticks < 3 {
+        return None;
+    }
+    rest[ticks..]
+        .trim()
+        .split_whitespace()
+        .next()
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
 }
 
 /// Build a per-source-line lookup of code-block roles from a scan.
@@ -240,6 +404,209 @@ fn code_line_status(body: &str, blocks: &[CodeBlock]) -> Vec<CodeLineStatus> {
         }
     }
     status
+}
+
+fn code_block_bg_widths(block_count: usize, content_w: f32) -> Vec<f32> {
+    vec![content_w; block_count]
+}
+
+fn code_gutter_width(
+    engine: &TextEngine,
+    theme: Theme,
+    source: &[(usize, &str)],
+    blocks: &[CodeBlock],
+    body_px: f32,
+    layout: &Layout,
+) -> f32 {
+    if !layout.code_line_numbers {
+        return 0.0;
+    }
+    let st = style((body_px - 2.0).max(8.0), theme.muted).with_family(MONO);
+    let max_digits = blocks
+        .iter()
+        .map(|cb| {
+            cb.content_end
+                .saturating_sub(cb.content_first())
+                .min(source.len())
+                .max(1)
+        })
+        .map(|n| n.to_string().len())
+        .max()
+        .unwrap_or(1);
+    let digits_w = engine.measure(&"9".repeat(max_digits), &st).width;
+    digits_w + CODE_GUTTER_GAP
+}
+
+fn code_text_x(gutter_w: f32) -> f32 {
+    MARGIN + CODE_PAD_X + gutter_w
+}
+
+fn code_number_right_x(gutter_w: f32) -> f32 {
+    MARGIN + CODE_PAD_X + (gutter_w - CODE_GUTTER_GAP).max(0.0)
+}
+
+fn code_text_width(content_w: f32, gutter_w: f32) -> f32 {
+    (content_w - CODE_PAD_X * 2.0 - gutter_w).max(24.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_code_content_line(
+    canvas: &flux::Canvas,
+    engine: &TextEngine,
+    theme: Theme,
+    raw: &str,
+    start: usize,
+    line_idx: usize,
+    block: &CodeBlock,
+    mut highlighter: Option<&mut crate::syntax::HighlightLines<'static>>,
+    mut y: f32,
+    layout: &Layout,
+    content_w: f32,
+    gutter_w: f32,
+    selection: Option<(usize, usize)>,
+    highlights: &[Highlight],
+    caret_lc: Option<(usize, usize)>,
+    caret_box: &mut Option<(f32, f32, f32)>,
+) -> f32 {
+    let code_px = (layout.body_px - 2.0).max(8.0);
+    let st = style(code_px, theme.muted).with_family(MONO);
+    let lh = layout.lh(engine, &st);
+    let text_h = layout.text_h(engine, &st);
+    let text_x = code_text_x(gutter_w);
+    let text_w = code_text_width(content_w, gutter_w);
+    let wrapped = engine.wrap(raw, &st, text_w);
+    let visual_lines = wrapped.len().max(1);
+    let block_h = visual_lines as f32 * lh + LINE_GAP;
+
+    canvas.fill_rect(
+        MARGIN,
+        y - LINE_GAP / 2.0,
+        content_w,
+        block_h,
+        theme.code_bg.to_flux(),
+    );
+
+    if layout.code_line_numbers {
+        let ordinal = (line_idx - block.content_first() + 1) as u32;
+        let num = ordinal.to_string();
+        let w = engine.measure(&num, &st).width;
+        engine.draw(canvas, code_number_right_x(gutter_w) - w, y, &num, &st);
+    }
+
+    let runs = highlighter.as_mut().map(|h| h.highlight(raw));
+    for (visual_idx, wline) in wrapped.iter().enumerate() {
+        let line_y = y + visual_idx as f32 * lh;
+        let line_text = &raw[wline.lo..wline.hi];
+        let line_start = start + wline.lo;
+        let line_end = start + wline.hi;
+
+        for hl in highlights
+            .iter()
+            .filter(|h| h.lo < line_end && h.hi > line_start)
+        {
+            paint_line_selection(
+                canvas,
+                engine,
+                line_text,
+                line_start,
+                text_x,
+                line_y,
+                text_h,
+                0,
+                line_text,
+                &st,
+                hl.color,
+                hl.lo.max(line_start),
+                hl.hi.min(line_end),
+            );
+        }
+
+        if let Some((sel_lo, sel_hi)) = selection {
+            if sel_lo < line_end && sel_hi > line_start {
+                paint_line_selection(
+                    canvas,
+                    engine,
+                    line_text,
+                    line_start,
+                    text_x,
+                    line_y,
+                    text_h,
+                    0,
+                    line_text,
+                    &st,
+                    theme.selection.to_flux(),
+                    sel_lo.max(line_start),
+                    sel_hi.min(line_end),
+                );
+            }
+        }
+
+        if let Some(runs) = runs.as_deref() {
+            draw_highlighted_code_slice(
+                canvas, engine, text_x, line_y, raw, wline.lo, wline.hi, &st, runs,
+            );
+        } else if !line_text.is_empty() {
+            engine.draw(canvas, text_x, line_y, line_text, &st);
+        }
+
+        if let Some((cl, cc)) = caret_lc {
+            if cl == line_idx {
+                let is_last = visual_idx + 1 == wrapped.len();
+                let contains = (cc >= wline.lo && cc <= wline.hi) || (is_last && cc >= wline.hi);
+                if contains {
+                    let local = cc.clamp(wline.lo, wline.hi) - wline.lo;
+                    let offset = engine.shaper().x_for_byte(line_text, local, &st);
+                    *caret_box = Some((text_x + offset, line_y, text_h));
+                }
+            }
+        }
+    }
+
+    y += block_h;
+    y
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_highlighted_code_slice(
+    canvas: &flux::Canvas,
+    engine: &TextEngine,
+    x0: f32,
+    y: f32,
+    raw: &str,
+    line_lo: usize,
+    line_hi: usize,
+    base: &Style,
+    runs: &[crate::syntax::Run],
+) -> f32 {
+    let mut x = x0;
+    let mut run_lo = 0usize;
+    for run in runs {
+        let run_hi = run_lo + run.text.len();
+        let seg_lo = run_lo.max(line_lo);
+        let seg_hi = run_hi.min(line_hi);
+        if seg_hi > seg_lo {
+            let mut st = *base;
+            if let Some(rgb) = run.color {
+                st.color = Rgba::rgb(
+                    ((rgb >> 16) & 0xFF) as u8,
+                    ((rgb >> 8) & 0xFF) as u8,
+                    (rgb & 0xFF) as u8,
+                )
+                .to_flux();
+            }
+            if run.bold {
+                st.weight = 700.0;
+            }
+            let seg = &raw[seg_lo..seg_hi];
+            engine.draw(canvas, x, y, seg, &st);
+            x += engine.measure(seg, &st).width;
+        }
+        run_lo = run_hi;
+        if run_lo >= line_hi {
+            break;
+        }
+    }
+    x
 }
 
 /// Paint a note body, scrolled up by `scroll_y` pixels. If `caret` is
@@ -292,8 +659,24 @@ pub fn paint_note(
     let code_blocks = scan_code_blocks(body, caret_lc.map(|(l, _)| l));
     let code_status = code_line_status(body, &code_blocks);
 
+    // Pre-scan paragraphs: groups of consecutive body lines. The main loop
+    // renders each paragraph as a single block — soft-wrapped when the
+    // caret is elsewhere (single `\n` collapses to a space, CommonMark
+    // soft-break), raw line-by-line when the caret is inside (so inline
+    // markup stays editable). Source lines inside a paragraph are skipped
+    // by the regular per-line path below.
+    let paragraphs = scan_paragraphs(body, &code_status, caret_lc.map(|(l, _)| l));
+    let mut paras_by_line: HashMap<usize, usize> = HashMap::new();
+    for (idx, p) in paragraphs.iter().enumerate() {
+        for l in p.first_line..p.last_line_exclusive {
+            paras_by_line.insert(l, idx);
+        }
+    }
+
     // Collect source lines so the inactive-block painter can index by line.
     let source: Vec<(usize, &str)> = source_lines(body).collect();
+    let code_bg_widths = code_block_bg_widths(code_blocks.len(), content_w);
+    let code_gutter_w = code_gutter_width(engine, theme, &source, &code_blocks, body_px, layout);
 
     let mut y = MARGIN - scroll_y;
     // Per-block syntect state. Held outside the loop so consecutive code
@@ -365,23 +748,31 @@ pub fn paint_note(
         // Active fence: toggle the highlighter and paint the fence as a faint
         // marker. The continuous code background is drawn per content-line
         // (see below) with a height that bridges the line gap, so consecutive
-        // bars tile into a single uninterrupted surface.
-        if raw.trim_start().starts_with("```") {
+        // bars tile into a single uninterrupted surface. We gate on the
+        // pre-scanned role (`Opening` / `Closing`) rather than the raw text so
+        // that a content line which happens to start with ``` (e.g. a nested
+        // fence inside a 4-backtick block) renders as code, not as a fence.
+        if matches!(cs, CodeLineStatus::Opening(_) | CodeLineStatus::Closing(_)) {
             let st = style(code_px, theme.muted).with_family(MONO);
             let lh = layout.lh(engine, &st);
             match cs {
-                CodeLineStatus::Opening(_) => {
-                    // Capture the language hint (the text after the three
-                    // backticks, trimmed) and start a fresh highlighter.
-                    let lang = raw
-                        .trim_start()
-                        .strip_prefix("```")
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty());
-                    highlighter = Some(match lang.as_deref() {
-                        Some(l) => crate::syntax::begin(l, theme.is_dark()),
-                        None => crate::syntax::begin("", theme.is_dark()),
-                    });
+                CodeLineStatus::Opening(i) => {
+                    // Start a fresh highlighter from the opening fence's
+                    // language hint and draw a small type label above the
+                    // source rows.
+                    let lang = code_blocks[i].lang.as_deref().unwrap_or("text");
+                    highlighter = Some(crate::syntax::begin(lang, theme.is_dark()));
+                    let bg_w = code_bg_widths.get(i).copied().unwrap_or(content_w);
+                    canvas.fill_rect(
+                        MARGIN,
+                        y - LINE_GAP / 2.0,
+                        bg_w,
+                        lh + LINE_GAP * 0.5,
+                        theme.code_bg.to_flux(),
+                    );
+                    let label_w = engine.measure(lang, &st).width;
+                    let label_x = MARGIN + bg_w - CODE_PAD_X - label_w;
+                    engine.draw(canvas, label_x.max(MARGIN), y, lang, &st);
                 }
                 CodeLineStatus::Closing(_) => {
                     highlighter = None;
@@ -401,6 +792,56 @@ pub fn paint_note(
             _ => None,
         };
         let in_code = code_content_idx.is_some();
+
+        if let Some(i) = code_content_idx {
+            y = paint_code_content_line(
+                canvas,
+                engine,
+                theme,
+                raw,
+                start,
+                line_idx,
+                &code_blocks[i],
+                highlighter.as_mut(),
+                y,
+                layout,
+                content_w,
+                code_gutter_w,
+                selection,
+                highlights,
+                caret_lc,
+                &mut caret_box,
+            );
+            continue;
+        }
+
+        // Paragraph block check: body lines are pre-grouped into paragraphs
+        // by `scan_paragraphs`. When the loop reaches a paragraph's first
+        // line, paint the entire paragraph in one pass (raw if the caret
+        // is inside, soft-wrapped otherwise); the paragraph's remaining
+        // lines are skipped here.
+        if !in_code {
+            if let Some(&para_idx) = paras_by_line.get(&line_idx) {
+                if line_idx == paragraphs[para_idx].first_line {
+                    y = paint_paragraph(
+                        canvas,
+                        engine,
+                        theme,
+                        &paragraphs[para_idx],
+                        &source,
+                        body,
+                        y,
+                        layout,
+                        page_w,
+                        caret_lc,
+                        selection,
+                        highlights,
+                        &mut caret_box,
+                    );
+                }
+                continue;
+            }
+        }
 
         let on_caret_line = caret_lc.map(|(l, _)| l) == Some(line_idx);
 
@@ -435,10 +876,13 @@ pub fn paint_note(
             // tile into one continuous surface (no seams between lines).
             // Half a gap of padding above and below gives the block a small
             // top/bottom margin while keeping the bars edge-to-edge.
+            let bg_w = code_content_idx
+                .and_then(|i| code_bg_widths.get(i).copied())
+                .unwrap_or(content_w + CODE_PAD_X * 2.0 + code_gutter_w);
             canvas.fill_rect(
-                MARGIN - 12.0,
+                MARGIN - CODE_PAD_X,
                 y - LINE_GAP / 2.0,
-                content_w + 24.0,
+                bg_w,
                 lh + LINE_GAP,
                 theme.code_bg.to_flux(),
             );
@@ -451,8 +895,9 @@ pub fn paint_note(
                 let ordinal = (line_idx - code_blocks[i].content_first() + 1) as u32;
                 let num = ordinal.to_string();
                 let gstyle = style((body_px - 2.0).max(8.0), theme.muted).with_family(MONO);
+                let digits_w = (code_gutter_w - CODE_GUTTER_GAP).max(0.0);
                 let w = engine.measure(&num, &gstyle).width;
-                engine.draw(canvas, CODE_GUTTER_X - w, y, &num, &gstyle);
+                engine.draw(canvas, MARGIN + digits_w - w, y, &num, &gstyle);
             }
         }
         if sl.quote && !reveal_markers {
@@ -488,7 +933,11 @@ pub fn paint_note(
             let (hl_draw, hl_x, hl_marker_len) = if reveal_markers {
                 (raw, MARGIN, 0)
             } else {
-                (sl.display, x, sl.marker_len)
+                (
+                    sl.display,
+                    if in_code { x + code_gutter_w } else { x },
+                    sl.marker_len,
+                )
             };
             let sel_h = layout.text_h(engine, &sl.style);
             for hl in highlights
@@ -526,7 +975,11 @@ pub fn paint_note(
                 let (sel_draw, sel_x, sel_marker_len) = if reveal_markers {
                     (raw, MARGIN, 0)
                 } else {
-                    (sl.display, x, sl.marker_len)
+                    (
+                        sl.display,
+                        if in_code { x + code_gutter_w } else { x },
+                        sl.marker_len,
+                    )
                 };
                 paint_line_selection(
                     canvas,
@@ -569,7 +1022,7 @@ pub fn paint_note(
                 #[allow(clippy::unnecessary_unwrap)]
                 let h = highlighter.as_mut().unwrap();
                 let runs = h.highlight(sl.display);
-                let mut pen_x = x;
+                let mut pen_x = x + code_gutter_w;
                 for run in runs {
                     let mut run_style = sl.style;
                     if let Some(rgb) = run.color {
@@ -589,9 +1042,10 @@ pub fn paint_note(
             } else {
                 // Caret line on a marker-less block, or non-inline inactive
                 // line: stripped display text.
-                engine.draw(canvas, x, y, sl.display, &sl.style);
+                let draw_x = if in_code { x + code_gutter_w } else { x };
+                engine.draw(canvas, draw_x, y, sl.display, &sl.style);
                 if !on_caret_line {
-                    prose_end_x = Some(x + engine.measure(sl.display, &sl.style).width);
+                    prose_end_x = Some(draw_x + engine.measure(sl.display, &sl.style).width);
                 }
             }
         }
@@ -623,7 +1077,11 @@ pub fn paint_note(
                     (raw, MARGIN, cc)
                 } else {
                     let disp_col = cc.saturating_sub(sl.marker_len);
-                    (sl.display, x, disp_col)
+                    (
+                        sl.display,
+                        if in_code { x + code_gutter_w } else { x },
+                        disp_col,
+                    )
                 };
                 let offset = engine.shaper().x_for_byte(caret_text, caret_col, &sl.style);
                 caret_box = Some((caret_x_base + offset, y, layout.text_h(engine, &sl.style)));
@@ -631,13 +1089,23 @@ pub fn paint_note(
         }
 
         // Vertical advance: blank lines and headings get extra breathing room.
-        y += lh;
-        if raw.trim().is_empty() {
-            y += body_px * 0.4;
+        // A blank line is a paragraph break — it adds `PARA_GAP` (no ghost
+        // line height) so paragraphs separated by a blank are clearly
+        // distinct from the tight `lh` stride within a soft-wrapped
+        // paragraph. Consecutive blank lines stack, so two blanks create a
+        // larger gap than one.
+        //
+        // Code blocks are exempt: their background bars tile with
+        // `lh + LINE_GAP`, so any gap larger than LINE_GAP inside a block
+        // would leave seams. Code always uses tight uniform spacing.
+        if cb_idx.is_some() {
+            y += lh + LINE_GAP;
+        } else if raw.trim().is_empty() {
+            y += PARA_GAP; // blank line: just the paragraph gap, no ghost line
         } else if sl.marker_len > 0 && sl.indent == 0.0 && is_heading(raw) {
-            y += PARA_GAP;
+            y += lh + PARA_GAP; // heading: full line + paragraph gap
         } else {
-            y += LINE_GAP;
+            y += lh + LINE_GAP; // bullet / quote / etc.: tight spacing
         }
     }
 
@@ -680,6 +1148,7 @@ pub fn paint_note(
     PageMetrics {
         content_height: y + scroll_y,
         caret_y: caret_box.map(|(_, cy, _)| cy + scroll_y),
+        caret_x: caret_box.map(|(cx, _, _)| cx),
         caret_h: caret_box.map(|(_, _, ch)| ch).unwrap_or(0.0),
     }
 }
@@ -758,6 +1227,18 @@ pub fn hit_test_note(
     let code_blocks = scan_code_blocks(body, caret_lc.map(|(l, _)| l));
     let code_status = code_line_status(body, &code_blocks);
     let source: Vec<(usize, &str)> = source_lines(body).collect();
+    let code_gutter_w = code_gutter_width(engine, theme, &source, &code_blocks, body_px, layout);
+
+    // Same paragraph pre-scan as `paint_note`: clicks inside a paragraph
+    // must map to the line the user sees (raw source line under the caret,
+    // soft-wrapped visual line elsewhere).
+    let paragraphs = scan_paragraphs(body, &code_status, caret_lc.map(|(l, _)| l));
+    let mut paras_by_line: HashMap<usize, usize> = HashMap::new();
+    for (idx, p) in paragraphs.iter().enumerate() {
+        for l in p.first_line..p.last_line_exclusive {
+            paras_by_line.insert(l, idx);
+        }
+    }
 
     let mut line_y = MARGIN;
     let mut last_line_end = body.len();
@@ -798,7 +1279,9 @@ pub fn hit_test_note(
         }
 
         // Active fence: advance past it; a click on the fence maps to raw.
-        if raw.trim_start().starts_with("```") {
+        // Gated on the scanned role so a content line that starts with ```
+        // (nested fence) is hit-tested as code, not as a fence line.
+        if matches!(cs, CodeLineStatus::Opening(_) | CodeLineStatus::Closing(_)) {
             let st = style(code_px, theme.muted).with_family(MONO);
             let lh = layout.lh(engine, &st);
             let next_y = line_y + lh + LINE_GAP * 0.5;
@@ -811,6 +1294,67 @@ pub fn hit_test_note(
 
         let on_caret_line = caret_lc.map(|(l, _)| l) == Some(line_idx);
         let in_code = matches!(cs, CodeLineStatus::Content(_));
+
+        if in_code {
+            let st = style(code_px, theme.muted).with_family(MONO);
+            let lh = layout.lh(engine, &st);
+            let text_x = code_text_x(code_gutter_w);
+            let text_w = code_text_width(content_w, code_gutter_w);
+            let wrapped = engine.wrap(raw, &st, text_w);
+            let next_y = line_y + wrapped.len().max(1) as f32 * lh + LINE_GAP;
+            if target_y < next_y {
+                let mut y = line_y;
+                for wline in &wrapped {
+                    let visual_next_y = y + lh;
+                    if target_y < visual_next_y {
+                        let line_text = &raw[wline.lo..wline.hi];
+                        return line_hit_plain(
+                            engine,
+                            line_text,
+                            start + wline.lo,
+                            x,
+                            text_x,
+                            0,
+                            line_text,
+                            &st,
+                        );
+                    }
+                    y = visual_next_y;
+                }
+                return start + raw.len();
+            }
+            line_y = next_y;
+            continue;
+        }
+
+        // Paragraph block check: mirrors paint_note. A click inside a
+        // paragraph is resolved against the whole block (raw source line
+        // under the caret, soft-wrapped visual line elsewhere).
+        if !in_code {
+            if let Some(&para_idx) = paras_by_line.get(&line_idx) {
+                if line_idx == paragraphs[para_idx].first_line {
+                    if let Some(byte) = hit_test_paragraph(
+                        engine,
+                        theme,
+                        &paragraphs[para_idx],
+                        &source,
+                        body,
+                        &mut line_y,
+                        target_y,
+                        x,
+                        page_w,
+                        layout,
+                        caret_lc,
+                    ) {
+                        return byte;
+                    }
+                    // Click was below the paragraph's trailing gap;
+                    // `line_y` has been advanced past the paragraph, so
+                    // fall through and let the main loop continue.
+                }
+                continue;
+            }
+        }
 
         if !in_code && !on_caret_line {
             if let Some((_alt, src)) = parse_image_line(raw) {
@@ -830,22 +1374,31 @@ pub fn hit_test_note(
         let sl = classify(raw, in_code, theme, body_px);
         let lh = layout.lh(engine, &sl.style);
         let line_x = MARGIN + sl.indent;
-        let reveal_markers = on_caret_line && sl.marker_len > 0;
-        let mut next_y = line_y + lh;
-        if raw.trim().is_empty() {
-            next_y += body_px * 0.4;
-        } else if sl.marker_len > 0 && sl.indent == 0.0 && is_heading(raw) {
-            next_y += PARA_GAP;
+        let draw_x = if in_code {
+            line_x + code_gutter_w
         } else {
-            next_y += LINE_GAP;
-        }
+            line_x
+        };
+        let reveal_markers = on_caret_line && sl.marker_len > 0;
+        // Vertical advance — must match paint_note exactly or clicks drift
+        // off the line the user sees. Blank line: just PARA_GAP (no ghost
+        // line height). Heading: lh + PARA_GAP. Others: lh + LINE_GAP.
+        let next_y = if cb_idx.is_some() {
+            line_y + lh + LINE_GAP
+        } else if raw.trim().is_empty() {
+            line_y + PARA_GAP
+        } else if sl.marker_len > 0 && sl.indent == 0.0 && is_heading(raw) {
+            line_y + lh + PARA_GAP
+        } else {
+            line_y + lh + LINE_GAP
+        };
 
         if target_y < next_y {
             return if on_caret_line {
                 let (draw, draw_x) = if reveal_markers {
                     (raw, MARGIN)
                 } else {
-                    (sl.display, line_x)
+                    (sl.display, draw_x)
                 };
                 line_hit_plain(engine, raw, start, x, draw_x, 0, draw, &sl.style)
             } else if sl.inline {
@@ -855,7 +1408,7 @@ pub fn hit_test_note(
                     raw,
                     start,
                     x,
-                    line_x,
+                    draw_x,
                     sl.marker_len,
                     sl.display,
                     &sl.style,
@@ -866,7 +1419,7 @@ pub fn hit_test_note(
                     raw,
                     start,
                     x,
-                    line_x,
+                    draw_x,
                     sl.marker_len,
                     sl.display,
                     &sl.style,
@@ -1457,6 +2010,473 @@ fn reconstruct_table_line(cells: &[String]) -> String {
     s
 }
 
+/// Display representation of a paragraph in caret (editing) mode, produced
+/// by [`build_caret_display`]. Source `\n` bytes between adjacent body
+/// lines are expanded to the two-character literal `\n` (backslash + n),
+/// drawn in a muted colour so the user can see and directly delete them
+/// inline. Everything else is kept verbatim so `**bold**` / `` `code` ``
+/// markers stay editable as raw text.
+struct CaretDisplay {
+    /// Source lines joined with `\n` literals.
+    text: String,
+    /// Sorted `(disp_byte, src_byte)` anchor pairs at every transition
+    /// (after every source char and after every `\n` literal). Used by
+    /// [`caret_src_to_disp`] and [`caret_disp_to_src`] for caret and
+    /// hit-test mapping.
+    anchors: Vec<(usize, usize)>,
+    /// Display byte ranges of each `\n` literal, used by
+    /// [`draw_caret_wrapped_line`] to colour those runs differently.
+    newline_literals: Vec<(usize, usize)>,
+}
+
+/// Build the caret-mode display of a paragraph. See [`CaretDisplay`].
+///
+/// Walks the paragraph's byte range — from the start of the first body
+/// line to the **end of the last body line's content** (exclusive). This
+/// includes the `\n` bytes *between* adjacent body lines (rendered as
+/// `\n` literals so a single Enter within a paragraph stays visible and
+/// editable inline) but excludes any trailing `\n` after the last body
+/// line, so a `\n\n` paragraph boundary stays invisible and is rendered
+/// by the main loop as `PARA_GAP` instead.
+fn build_caret_display(
+    block: &ParagraphBlock,
+    source: &[(usize, &str)],
+    body: &str,
+) -> CaretDisplay {
+    // Byte range: [start_of_first_line, end_of_last_line's_content).
+    // The `\n`s between body lines fall inside this range naturally
+    // (they sit between source[i].end and source[i+1].start); the
+    // trailing `\n` after the last body line is at source[last].end,
+    // which the exclusive upper bound drops.
+    let start_byte = source[block.first_line].0;
+    let last_idx = block.last_line_exclusive - 1;
+    let end_byte = source[last_idx].0 + source[last_idx].1.len();
+
+    let mut text = String::new();
+    let mut anchors: Vec<(usize, usize)> = vec![(0, start_byte)];
+    let mut newline_literals: Vec<(usize, usize)> = Vec::new();
+    let mut disp_pos = 0usize;
+
+    let substring = &body[start_byte..end_byte];
+    for (rel_byte, ch) in substring.char_indices() {
+        let ch_len = ch.len_utf8();
+        if ch == '\n' {
+            let disp_start = disp_pos;
+            text.push('\\');
+            text.push('n');
+            disp_pos += 2;
+            newline_literals.push((disp_start, disp_pos));
+        } else {
+            text.push(ch);
+            disp_pos += ch_len;
+        }
+        // Anchor at the position *after* this character / literal.
+        let src_byte = start_byte + rel_byte + ch_len;
+        anchors.push((disp_pos, src_byte));
+    }
+
+    CaretDisplay {
+        text,
+        anchors,
+        newline_literals,
+    }
+}
+
+/// Map a source byte offset to a display byte offset in the caret-paragraph
+/// display text. Returns the display position of the first anchor whose
+/// source byte is `>= src`, so a caret just before a `\n` source byte lands
+/// before the `\` of the literal (and a caret just after lands after the
+/// `n`).
+fn caret_src_to_disp(anchors: &[(usize, usize)], src: usize) -> usize {
+    let idx = anchors.partition_point(|(_, s)| *s < src);
+    if idx < anchors.len() {
+        anchors[idx].0
+    } else {
+        // Past the last anchor: end of the display text.
+        anchors.last().map(|&(d, _)| d).unwrap_or(0)
+    }
+}
+
+/// Map a display byte offset back to a source byte offset. Used by
+/// hit-test to translate a click on the display text (which may land on a
+/// `\n` literal) into a source caret position. Clicks anywhere on the
+/// two-char `\n` literal — `\`, between `\` and `n`, or `n` itself — all
+/// map to the source `\n` byte (i.e. caret placed *before* the newline),
+/// so Backspace from the next char deletes it, and Delete from this
+/// position removes it forward.
+fn caret_disp_to_src(anchors: &[(usize, usize)], disp: usize) -> usize {
+    // Largest anchor with disp_byte <= disp.
+    let idx = anchors.partition_point(|(d, _)| *d <= disp);
+    if idx == 0 {
+        return anchors.first().map(|&(_, s)| s).unwrap_or(0);
+    }
+    anchors[idx - 1].1
+}
+
+/// Draw one wrapped line of a caret-mode paragraph, splitting the run at
+/// `\n`-literal boundaries so the literal glyphs render in a muted colour
+/// while the surrounding raw text (`**bold**` markers and all) renders in
+/// the body colour. Returns the final pen x for callers that need it
+/// (currently unused, but kept symmetrical with `draw_inline`).
+#[allow(clippy::too_many_arguments)]
+fn draw_caret_wrapped_line(
+    canvas: &flux::Canvas,
+    engine: &TextEngine,
+    x0: f32,
+    y: f32,
+    display: &str,
+    line_lo: usize,
+    line_hi: usize,
+    newline_literals: &[(usize, usize)],
+    body_style: &Style,
+    muted_style: &Style,
+) -> f32 {
+    let mut pen_x = x0;
+    let mut cursor = line_lo;
+
+    for &(nl_lo, nl_hi) in newline_literals {
+        if nl_hi <= line_lo {
+            continue;
+        }
+        if nl_lo >= line_hi {
+            break;
+        }
+
+        // Segment before the literal (clipped to this wrapped line).
+        let seg_end = nl_lo.min(line_hi);
+        if seg_end > cursor {
+            let seg = &display[cursor..seg_end];
+            engine.draw(canvas, pen_x, y, seg, body_style);
+            pen_x += engine.measure(seg, body_style).width;
+        }
+
+        // The literal itself (clipped to this wrapped line — a `\n` literal
+        // is only two bytes so it always fits on one visual line, but be
+        // defensive).
+        let lit_lo = nl_lo.max(line_lo);
+        let lit_hi = nl_hi.min(line_hi);
+        if lit_hi > lit_lo {
+            let seg = &display[lit_lo..lit_hi];
+            engine.draw(canvas, pen_x, y, seg, muted_style);
+            pen_x += engine.measure(seg, muted_style).width;
+        }
+        cursor = nl_hi;
+        if cursor >= line_hi {
+            return pen_x;
+        }
+    }
+
+    // Trailing segment after the last literal on this line.
+    if cursor < line_hi {
+        let seg = &display[cursor..line_hi];
+        engine.draw(canvas, pen_x, y, seg, body_style);
+        pen_x += engine.measure(seg, body_style).width;
+    }
+
+    let _ = display;
+    pen_x
+}
+
+/// Paint a [`ParagraphBlock`].
+///
+/// Two paths share the same vertical stride (`lh` per visual line) so the
+/// caret doesn't jump as the user types at a paragraph boundary:
+///
+/// - **Caret in this paragraph:** source lines are joined with literal `\n`
+///   separators (two chars: backslash + n) drawn in a muted colour. The
+///   whole paragraph soft-wraps as one flowing block — there are no
+///   per-source-line visual breaks. The user can see each Enter as a
+///   `\n` glyph and delete it directly. Other raw markup (`**bold**`,
+///   `` `code` ``) stays visible for editing.
+///
+/// - **Caret elsewhere:** source lines are joined with single spaces and
+///   soft-wrapped via [`TextEngine::wrap`] into flowing visual lines,
+///   rendered with inline styling (markers hidden). This matches
+///   CommonMark soft-break: a single `\n` no longer breaks the visual
+///   line, only a blank line (paragraph boundary) does.
+///
+/// Both paths add a trailing `PARA_GAP` after the paragraph.
+#[allow(clippy::too_many_arguments)]
+fn paint_paragraph(
+    canvas: &flux::Canvas,
+    engine: &TextEngine,
+    theme: Theme,
+    block: &ParagraphBlock,
+    source: &[(usize, &str)],
+    body: &str,
+    mut y: f32,
+    layout: &Layout,
+    page_w: f32,
+    caret_lc: Option<(usize, usize)>,
+    selection: Option<(usize, usize)>,
+    highlights: &[Highlight],
+    caret_box: &mut Option<(f32, f32, f32)>,
+) -> f32 {
+    let body_px = layout.body_px;
+    let st = style(body_px, theme.text);
+    let lh = layout.lh(engine, &st);
+    let text_h = layout.text_h(engine, &st);
+    let content_w = (page_w - MARGIN * 2.0).max(0.0);
+
+    let on_caret_para = caret_lc.map(|(l, _)| block.contains(l)).unwrap_or(false);
+
+    if on_caret_para {
+        // Caret path: visible `\n` literals + soft-wrap, all in one block.
+        let disp = build_caret_display(block, source, body);
+        let st_muted = style(body_px, theme.muted);
+
+        // Resolve the caret's source byte once, for x-positioning below.
+        let caret_src = caret_lc
+            .filter(|(cl, _)| block.contains(*cl))
+            .map(|(cl, cc)| source[cl].0 + cc);
+
+        let wrapped = engine.wrap(&disp.text, &st, content_w);
+        for wline in &wrapped {
+            let line_lo = wline.lo;
+            let line_hi = wline.hi;
+            let line_text = &disp.text[line_lo..line_hi];
+
+            // Selection: map source range to display range, intersect with
+            // this wrapped line, and paint the slice.
+            if let Some((sel_lo, sel_hi)) = selection {
+                let dl = caret_src_to_disp(&disp.anchors, sel_lo);
+                let dh = caret_src_to_disp(&disp.anchors, sel_hi);
+                if dh > dl && dl < line_hi && dh > line_lo {
+                    let lo = dl.max(line_lo);
+                    let hi = dh.min(line_hi);
+                    paint_line_selection(
+                        canvas,
+                        engine,
+                        line_text,
+                        line_lo,
+                        MARGIN,
+                        y,
+                        text_h,
+                        0,
+                        line_text,
+                        &st,
+                        theme.selection.to_flux(),
+                        lo,
+                        hi,
+                    );
+                }
+            }
+            // Find highlights layered under the selection.
+            for hl in highlights.iter() {
+                let dl = caret_src_to_disp(&disp.anchors, hl.lo);
+                let dh = caret_src_to_disp(&disp.anchors, hl.hi);
+                if dh > dl && dl < line_hi && dh > line_lo {
+                    let lo = dl.max(line_lo);
+                    let hi = dh.min(line_hi);
+                    paint_line_selection(
+                        canvas, engine, line_text, line_lo, MARGIN, y, text_h, 0, line_text, &st,
+                        hl.color, lo, hi,
+                    );
+                }
+            }
+
+            // Draw the wrapped line, splitting at `\n` literals so they
+            // pick up the muted style and the surrounding raw text picks
+            // up the body style.
+            let _ = draw_caret_wrapped_line(
+                canvas,
+                engine,
+                MARGIN,
+                y,
+                &disp.text,
+                line_lo,
+                line_hi,
+                &disp.newline_literals,
+                &st,
+                &st_muted,
+            );
+
+            // Track caret position when its source byte falls on this line.
+            if let Some(src) = caret_src {
+                let d = caret_src_to_disp(&disp.anchors, src);
+                if d >= line_lo && d <= line_hi {
+                    let local = d - line_lo;
+                    let offset = engine.shaper().x_for_byte(line_text, local, &st);
+                    *caret_box = Some((MARGIN + offset, y, text_h));
+                }
+            }
+
+            y += lh;
+        }
+    } else {
+        // Soft-wrap path: join body lines with single spaces (collapsing
+        // source `\n` to a soft-break space) and wrap to content width.
+        // Trailing blank lines absorbed into the paragraph by
+        // [`scan_paragraphs`] are skipped here — only the actual content
+        // contributes to the wrapped view; the blank lines exist solely
+        // so the caret paragraph next door can render their `\n`s.
+        let mut joined = String::new();
+        for &(_, raw) in source[block.first_line..block.last_line_exclusive].iter() {
+            if raw.trim().is_empty() {
+                continue;
+            }
+            if !joined.is_empty() {
+                joined.push(' ');
+            }
+            joined.push_str(raw);
+        }
+
+        let wrapped = engine.wrap(&joined, &st, content_w);
+        for wline in &wrapped {
+            let text = &joined[wline.lo..wline.hi];
+
+            // Selection / highlights on wrapped paragraphs: deferred. The
+            // caret's own paragraph uses the path above, which fully
+            // supports selection. A multi-paragraph selection that extends
+            // into a wrapped paragraph currently shows no highlight there.
+            let _ = selection;
+            let _ = highlights;
+
+            // Inline-styled draw — hides `**` / `` ` `` / `[[wikilink]]`
+            // markers. A styling span that straddles a wrap boundary won't
+            // be styled on either side (inline_spans scans a single line
+            // and won't find the closing marker). Rare in practice.
+            let _ = draw_inline(canvas, engine, MARGIN, y, text, &st, theme);
+
+            y += lh;
+        }
+    }
+
+    // Trailing gap so the next block reads as separate.
+    y + PARA_GAP
+}
+
+/// Hit-test a [`ParagraphBlock`].
+///
+/// Returns `Some(byte)` when the click lands inside the paragraph's
+/// content (its visual lines, or the trailing `PARA_GAP` immediately
+/// below them — clicking in the gap maps to the end of the paragraph,
+/// the most natural caret position). Returns `None` when the click is
+/// *below* the gap, in which case `*line_y` has been advanced past the
+/// paragraph so the caller's main loop can keep walking to the next
+/// block. Without the `None` path a click in the gap between two
+/// paragraphs would always be claimed by the upper paragraph and never
+/// reach the block the user actually aimed at.
+///
+/// Mirrors [`paint_paragraph`]'s layout exactly: same vertical stride,
+/// same caret vs. wrapped decision, so clicks land on the line the user
+/// sees.
+#[allow(clippy::too_many_arguments)]
+fn hit_test_paragraph(
+    engine: &TextEngine,
+    theme: Theme,
+    block: &ParagraphBlock,
+    source: &[(usize, &str)],
+    body: &str,
+    line_y: &mut f32,
+    target_y: f32,
+    x: f32,
+    page_w: f32,
+    layout: &Layout,
+    caret_lc: Option<(usize, usize)>,
+) -> Option<usize> {
+    let body_px = layout.body_px;
+    let st = style(body_px, theme.text);
+    let lh = layout.lh(engine, &st);
+    let content_w = (page_w - MARGIN * 2.0).max(0.0);
+
+    let on_caret_para = caret_lc.map(|(l, _)| block.contains(l)).unwrap_or(false);
+
+    if on_caret_para {
+        let disp = build_caret_display(block, source, body);
+        let wrapped = engine.wrap(&disp.text, &st, content_w);
+        let mut y = *line_y;
+        for wline in &wrapped {
+            let next_y = y + lh;
+            if target_y < next_y {
+                let local = &disp.text[wline.lo..wline.hi];
+                let local_x = (x - MARGIN).max(0.0);
+                let disp_byte = wline.lo + engine.shaper().byte_for_x(local, local_x, &st);
+                *line_y = next_y;
+                return Some(caret_disp_to_src(&disp.anchors, disp_byte));
+            }
+            y = next_y;
+        }
+        // Past the last visual line: click in trailing gap → end of
+        // paragraph; below the gap → None, advance line_y past gap.
+        let trailing_end = y + PARA_GAP;
+        let end_byte = caret_disp_to_src(&disp.anchors, disp.text.len());
+        *line_y = trailing_end;
+        if target_y < trailing_end {
+            return Some(end_byte);
+        }
+        return None;
+    }
+
+    // Soft-wrap path. Skip blank lines (only the body content contributes
+    // to the wrapped view); they're in the block only for the caret path.
+    let mut joined = String::new();
+    let mut src_mapping: Vec<(usize, usize, usize)> = Vec::new();
+    for &(start, raw) in source[block.first_line..block.last_line_exclusive].iter() {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        if !joined.is_empty() {
+            joined.push(' ');
+        }
+        let joined_start = joined.len();
+        joined.push_str(raw);
+        src_mapping.push((joined_start, start, raw.len()));
+    }
+
+    let end_byte = if let Some(&(_, last_start, last_len)) = src_mapping.last() {
+        last_start + last_len
+    } else {
+        // Paragraph with no body content (shouldn't happen —
+        // scan_paragraphs only starts a paragraph on a body line).
+        source[block.first_line].0
+    };
+
+    let wrapped = engine.wrap(&joined, &st, content_w);
+    let mut y = *line_y;
+    for wline in &wrapped {
+        let next_y = y + lh;
+        if target_y < next_y {
+            let local = &joined[wline.lo..wline.hi];
+            let local_x = (x - MARGIN).max(0.0);
+            let byte_in_joined = wline.lo + engine.shaper().byte_for_x(local, local_x, &st);
+            *line_y = next_y;
+            return Some(joined_byte_to_source(byte_in_joined, &src_mapping));
+        }
+        y = next_y;
+    }
+    // Past the last visual line: trailing gap → end of paragraph;
+    // below that → None so main loop continues.
+    let trailing_end = y + PARA_GAP;
+    *line_y = trailing_end;
+    if target_y < trailing_end {
+        return Some(end_byte);
+    }
+    None
+}
+
+/// Map a byte offset in the joined-text representation back to a source
+/// byte offset. `mapping` is the per-source-line `(joined_start, source_start,
+/// raw_len)` triple produced by [`hit_test_paragraph`].
+///
+/// Bytes in the single-space separators between source lines map to the
+/// end of the preceding source line (so clicking on the space lands the
+/// caret at the line end, where it's most natural to insert).
+fn joined_byte_to_source(joined_byte: usize, mapping: &[(usize, usize, usize)]) -> usize {
+    // Find the last source line whose joined_start <= joined_byte.
+    let mut idx = 0;
+    for (i, &(jstart, _, _)) in mapping.iter().enumerate() {
+        if jstart <= joined_byte {
+            idx = i;
+        } else {
+            break;
+        }
+    }
+    let (jstart, src_start, raw_len) = mapping[idx];
+    let offset_in_line = joined_byte.saturating_sub(jstart).min(raw_len);
+    src_start + offset_in_line
+}
+
 /// Pre-scan `body` and return a map of `line_idx -> &TableBlock` so the main
 /// paint loop can detect when it enters a table region.
 fn scan_tables(body: &str, engine: &TextEngine, body_px: f32, theme: Theme) -> Vec<TableBlock> {
@@ -1638,6 +2658,13 @@ mod tests {
     }
 
     #[test]
+    fn scan_code_blocks_keeps_language_hint() {
+        let blocks = scan_code_blocks("```shell\nsudo true\n```", None);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].lang.as_deref(), Some("shell"));
+    }
+
+    #[test]
     fn caret_on_opening_fence_marks_block_inactive() {
         // Caret on line 0 (the opening fence) → block is inactive.
         let blocks = scan_code_blocks("```sh\ncode\n```", Some(0));
@@ -1693,5 +2720,250 @@ mod tests {
         // Unterminated block: last_line falls back to the final content line.
         let blocks = scan_code_blocks("```\na\nb", None);
         assert_eq!(blocks[0].last_line(), 2);
+    }
+
+    #[test]
+    fn nested_fences_keep_inner_backticks_as_content() {
+        // A 4-backtick outer fence must not be closed by an inner 3-backtick
+        // line. The inner ``` is content; the outer closes at the second
+        // 4-backtick line.
+        let body = "````\n```\n````";
+        let blocks = scan_code_blocks(body, None);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].open_line, 0);
+        assert_eq!(blocks[0].close_line, Some(2));
+        assert_eq!(blocks[0].content_end, 2); // the inner ``` is content
+    }
+
+    #[test]
+    fn fence_line_with_info_string_is_not_a_closer() {
+        // "```rust" inside a code block has an info string, so it is content.
+        let body = "```\n```rust\n```";
+        let blocks = scan_code_blocks(body, None);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].open_line, 0);
+        assert_eq!(blocks[0].close_line, Some(2));
+        assert_eq!(blocks[0].content_end, 2);
+    }
+
+    #[test]
+    fn scan_paragraphs_groups_consecutive_body_lines() {
+        // No code blocks in this body, so code_status is all None.
+        let body = "intro line\nsecond line\n\n- bullet\n- another\n\nafter bullet";
+        let code_status = vec![CodeLineStatus::None; body.split('\n').count()];
+        let paras = scan_paragraphs(body, &code_status, None);
+        // Two paragraphs: lines 0-1 ("intro line", "second line") and
+        // line 6 ("after bullet"). Trailing blank lines are NOT absorbed
+        // — only body lines belong to a paragraph.
+        assert_eq!(paras.len(), 2);
+        assert_eq!(paras[0].first_line, 0);
+        assert_eq!(paras[0].last_line_exclusive, 2);
+        assert_eq!(paras[1].first_line, 6);
+        assert_eq!(paras[1].last_line_exclusive, 7);
+    }
+
+    #[test]
+    fn scan_paragraphs_does_not_absorb_trailing_blanks() {
+        // `\n\n` boundaries stay between paragraphs. scan_paragraphs
+        // groups only consecutive body lines.
+        let body = "abc\n\n\ndef";
+        let code_status = vec![CodeLineStatus::None; body.split('\n').count()];
+        let paras = scan_paragraphs(body, &code_status, None);
+        assert_eq!(paras.len(), 2);
+        assert_eq!(paras[0].first_line, 0);
+        assert_eq!(paras[0].last_line_exclusive, 1); // only "abc"
+        assert_eq!(paras[1].first_line, 3);
+        assert_eq!(paras[1].last_line_exclusive, 4);
+    }
+
+    #[test]
+    fn scan_paragraphs_absorbs_caret_blank_after_paragraph() {
+        // "abc\n\ndef": the blank line 1 sits one `\n` after "abc". When the
+        // caret rests on it, it is absorbed into the first paragraph so the
+        // trailing `\n` renders as a literal at the end of "abc" — no
+        // standalone half-height blank row.
+        let body = "abc\n\ndef";
+        let code_status = vec![CodeLineStatus::None; body.split('\n').count()];
+        let paras = scan_paragraphs(body, &code_status, Some(1));
+        assert_eq!(paras.len(), 2);
+        assert_eq!(paras[0].first_line, 0);
+        assert_eq!(paras[0].last_line_exclusive, 2); // "abc" + the blank line
+        assert_eq!(paras[1].first_line, 2);
+        assert_eq!(paras[1].last_line_exclusive, 3);
+    }
+
+    #[test]
+    fn scan_paragraphs_does_not_absorb_second_blank() {
+        // "abc\n\n\ndef": the caret on the *second* blank (line 2) is a real
+        // `\n\n` paragraph break, not a single trailing `\n`, so it is never
+        // absorbed — the paragraph stops at "abc".
+        let body = "abc\n\n\ndef";
+        let code_status = vec![CodeLineStatus::None; body.split('\n').count()];
+        let paras = scan_paragraphs(body, &code_status, Some(2));
+        assert_eq!(paras.len(), 2);
+        assert_eq!(paras[0].first_line, 0);
+        assert_eq!(paras[0].last_line_exclusive, 1); // only "abc"
+        assert_eq!(paras[1].first_line, 3);
+        assert_eq!(paras[1].last_line_exclusive, 4);
+    }
+
+    #[test]
+    fn scan_paragraphs_skips_headings_quotes_and_images() {
+        let body = "# heading\nbody line\n> quote\n![a](b.png)\nother body";
+        let code_status = vec![CodeLineStatus::None; body.split('\n').count()];
+        let paras = scan_paragraphs(body, &code_status, None);
+        // Only "body line" (line 1) and "other body" (line 4) qualify; the
+        // heading, quote, and image break the run, so they're two separate
+        // single-line paragraphs.
+        assert_eq!(paras.len(), 2);
+        assert_eq!(paras[0].first_line, 1);
+        assert_eq!(paras[0].last_line_exclusive, 2);
+        assert_eq!(paras[1].first_line, 4);
+        assert_eq!(paras[1].last_line_exclusive, 5);
+    }
+
+    #[test]
+    fn scan_paragraphs_ignores_lines_inside_code_blocks() {
+        // Code block on lines 1-3: body-looking lines inside it must not
+        // start a paragraph.
+        let body = "before\n```\nnot a paragraph\n```\nafter";
+        let blocks = scan_code_blocks(body, None);
+        let code_status = code_line_status(body, &blocks);
+        let paras = scan_paragraphs(body, &code_status, None);
+        assert_eq!(paras.len(), 2);
+        assert_eq!(paras[0].first_line, 0); // "before"
+        assert_eq!(paras[1].first_line, 4); // "after"
+    }
+
+    #[test]
+    fn joined_byte_to_source_maps_within_source_line() {
+        // Two source lines join as "alpha beta" (5) + " " (1) + "gamma" (5) = 11 bytes.
+        // Source: line 0 = "alpha beta" at bytes 0..10; line 1 = "gamma" at
+        // bytes 11..16 (right after the "\n" between them).
+        let mapping = [(0, 0, 10), (11, 11, 5)];
+        // Click in "alpha" of line 0: joined byte 2 → source byte 2.
+        assert_eq!(joined_byte_to_source(2, &mapping), 2);
+        // Click in "gamma" of line 1: joined byte 9 (inside "gamma"? wait)
+        // — joined[11..16] is "gamma", so joined byte 13 = 'm' (offset 2 in "gamma").
+        assert_eq!(joined_byte_to_source(13, &mapping), 13);
+        // Click on the joining space (joined byte 10) maps to the end of
+        // the preceding source line — the most natural caret spot.
+        assert_eq!(joined_byte_to_source(10, &mapping), 10);
+        // Past-the-end clamps to the last source line's end.
+        assert_eq!(joined_byte_to_source(99, &mapping), 16);
+        // Before the first atom clamps to the first source line's start.
+        assert_eq!(joined_byte_to_source(0, &mapping), 0);
+    }
+
+    #[test]
+    fn joined_byte_to_source_handles_three_line_paragraph() {
+        // Three source lines: "a" (0..1), "b" (2..3), "c" (4..5).
+        // Joined: "a b c" (5 bytes); mapping has 1-byte atoms separated by spaces.
+        let mapping = [(0, 0, 1), (2, 2, 1), (4, 4, 1)];
+        assert_eq!(joined_byte_to_source(0, &mapping), 0); // 'a'
+        assert_eq!(joined_byte_to_source(1, &mapping), 1); // space → end of 'a'
+        assert_eq!(joined_byte_to_source(2, &mapping), 2); // 'b'
+        assert_eq!(joined_byte_to_source(3, &mapping), 3); // space → end of 'b'
+        assert_eq!(joined_byte_to_source(4, &mapping), 4); // 'c'
+        assert_eq!(joined_byte_to_source(5, &mapping), 5); // past end
+    }
+
+    #[test]
+    fn build_caret_display_expands_source_newlines() {
+        // Source "ab\ncd": two body lines, one `\n` between them. The
+        // paragraph owns the byte range [0, 5) (line 0 + the `\n` + line
+        // 1), so the display text is the literal expansion of every byte
+        // in that range.
+        let body = "ab\ncd";
+        let source = [(0, "ab"), (3, "cd")];
+        let block = ParagraphBlock {
+            first_line: 0,
+            last_line_exclusive: 2,
+        };
+        let disp = build_caret_display(&block, &source, body);
+        // Display text: "ab\ncd" (literal backslash + n between them).
+        assert_eq!(disp.text, "ab\\ncd");
+        // Anchors walk (disp, src) pairs at every transition. After 'b'
+        // comes the literal (src advances by 1 for the source `\n`).
+        assert_eq!(
+            disp.anchors,
+            vec![
+                (0, 0), // before 'a'
+                (1, 1), // after 'a'
+                (2, 2), // after 'b', before '\'
+                (4, 3), // after 'n' (src jumped by 1 for the source \n)
+                (5, 4), // after 'c'
+                (6, 5), // after 'd'
+            ]
+        );
+        // One `\n` literal at display bytes [2..4).
+        assert_eq!(disp.newline_literals, vec![(2, 4)]);
+    }
+
+    #[test]
+    fn build_caret_display_includes_only_intra_paragraph_newlines() {
+        // Source "abc\n\ndef": para 1 covers only line 0 ("abc"). The
+        // byte range is [0, 3) = "abc" — the trailing `\n\n` boundary
+        // is OUTSIDE the paragraph and must NOT be rendered as a
+        // visible literal (it's the paragraph break, rendered as
+        // `PARA_GAP` by the main loop).
+        let body = "abc\n\ndef";
+        let source = [(0, "abc"), (4, ""), (5, "def")];
+        let block = ParagraphBlock {
+            first_line: 0,
+            last_line_exclusive: 1, // only "abc"
+        };
+        let disp = build_caret_display(&block, &source, body);
+        assert_eq!(disp.text, "abc");
+        assert!(disp.newline_literals.is_empty());
+    }
+
+    #[test]
+    fn build_caret_display_renders_single_newline_between_body_lines() {
+        // Source "line one\nline two": one paragraph with two body
+        // lines. The single `\n` between them IS within the paragraph's
+        // byte range, so it must render as a `\n` literal.
+        let body = "line one\nline two";
+        let source = [(0, "line one"), (9, "line two")];
+        let block = ParagraphBlock {
+            first_line: 0,
+            last_line_exclusive: 2,
+        };
+        let disp = build_caret_display(&block, &source, body);
+        assert_eq!(disp.text, "line one\\nline two");
+        assert_eq!(disp.newline_literals, vec![(8, 10)]);
+        // Caret just before the source `\n` (byte 8) lands before the
+        // literal in display.
+        assert_eq!(caret_src_to_disp(&disp.anchors, 8), 8);
+        // Caret just after the source `\n` (byte 9) lands after the
+        // literal.
+        assert_eq!(caret_src_to_disp(&disp.anchors, 9), 10);
+    }
+
+    #[test]
+    fn caret_src_to_disp_maps_around_literal() {
+        let anchors = vec![(0, 0), (1, 1), (2, 2), (4, 3), (5, 4), (6, 5)];
+        // src=2 (before source `\n`) → disp=2 (before literal). Caret
+        // renders just before the `\`.
+        assert_eq!(caret_src_to_disp(&anchors, 2), 2);
+        // src=3 (after source `\n`) → disp=4 (after `n`). Caret skips
+        // past the whole 2-char literal.
+        assert_eq!(caret_src_to_disp(&anchors, 3), 4);
+        // src past all anchors → last disp.
+        assert_eq!(caret_src_to_disp(&anchors, 99), 6);
+    }
+
+    #[test]
+    fn caret_disp_to_src_collapses_literal_to_newline_byte() {
+        let anchors = vec![(0, 0), (1, 1), (2, 2), (4, 3), (5, 4), (6, 5)];
+        // Click on '\' (disp=2) → src=2 (before `\n`).
+        assert_eq!(caret_disp_to_src(&anchors, 2), 2);
+        // Click between '\' and 'n' (disp=3) → still src=2 (treats the
+        // entire literal as the source `\n` byte).
+        assert_eq!(caret_disp_to_src(&anchors, 3), 2);
+        // Click just after 'n' (disp=4) → src=3 (after `\n`).
+        assert_eq!(caret_disp_to_src(&anchors, 4), 3);
+        // Click on 'c' (disp=5) → src=4.
+        assert_eq!(caret_disp_to_src(&anchors, 5), 4);
     }
 }

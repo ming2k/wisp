@@ -23,10 +23,10 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use weave::{key, mods, Frame, Input, MouseButton, Rect, TextBuf};
-use wisp_core::{Aliases, Editor, Note, NoteId, Settings, StartupMode, Store};
+use wisp_core::{Aliases, Editor, Groups, Note, NoteId, Settings, StartupMode, Store};
 use wisp_render::{flux, ImageCache, TextEngine, Theme};
 
-use crate::chrome::{self, Action, NoteRow, SaveState, View};
+use crate::chrome::{self, Action, NoteRow, PanelTab, SaveState, View};
 use crate::page;
 
 /// How long after the last edit the autosave timer waits before writing
@@ -38,7 +38,6 @@ const CARET_BLINK_PERIOD: Duration = Duration::from_millis(500);
 const SCROLLBAR_W: f32 = 10.0;
 const SCROLLBAR_THUMB_MIN_H: f32 = 28.0;
 const SCROLLBAR_MARGIN: f32 = 3.0;
-const MAX_EDITOR_LEFT_OFFSET: f32 = 128.0;
 
 /// Everything the per-frame closures share. Held in `Rc<RefCell<App>>`
 /// because weave takes two separate closures (build + paint) that both
@@ -85,9 +84,35 @@ pub struct App {
     viewport_height: f32,
     /// Caret byte offset at the last paint — only re-anchor scroll on caret moves.
     last_caret: usize,
+    /// Caret pixel position (x, y, line-height) at the last paint, in
+    /// absolute (unscrolled) coordinates. Used by the visual-line
+    /// Up/Down arrow navigation so it can target the previous/next
+    /// wrapped visual line without repainting first. `None` until the
+    /// first paint completes.
+    last_caret_rect: Option<(f32, f32, f32)>,
+    /// "Goal x" for consecutive visual-line Up/Down presses. Arrow Up/Down
+    /// normally preserve the caret's horizontal pixel position across
+    /// multiple presses; any other movement clears it so the next Up/Down
+    /// starts fresh from the new caret x.
+    goal_x: Option<f32>,
     /// Sidebar quick-filter state.
     sidebar_search: chrome::SidebarSearch,
     sidebar_search_buf: TextBuf,
+    /// Which sidebar panel tab is active (Notes / Search / Favorites).
+    /// Mirrored into ChromeState per frame; the strip-icon handlers and
+    /// the panel dispatch both read/write through this.
+    panel_tab: PanelTab,
+    /// User-defined note groups (favorites), persisted at the data root.
+    /// Refreshed from `Store::load_groups` whenever a group action mutates
+    /// the set.
+    groups: Groups,
+    /// Persistent edit buffer for the favorites-panel "new group" textfield.
+    group_edit_buf: TextBuf,
+    /// True when the favorites-panel "new group" textfield holds focus.
+    /// Set by chrome during `build`; read by `consume_input` to decide
+    /// whether to route keystrokes to the editor (it skips them while the
+    /// group field is focused, matching the sidebar-search field).
+    group_edit_focused: bool,
     /// Note-switcher palette (Ctrl+P).
     palette: chrome::PaletteState,
     /// In-note find/replace bar (Ctrl+F / Ctrl+H).
@@ -272,6 +297,7 @@ impl App {
         };
 
         let aliases = store.as_ref().map(|s| s.load_aliases()).unwrap_or_default();
+        let groups = store.as_ref().map(|s| s.load_groups()).unwrap_or_default();
         let data_dir = store
             .as_ref()
             .map(|s| s.data_root().display().to_string())
@@ -322,8 +348,14 @@ impl App {
             content_height: 0.0,
             viewport_height: 0.0,
             last_caret: 0,
+            last_caret_rect: None,
+            goal_x: None,
             sidebar_search: chrome::SidebarSearch::new(),
             sidebar_search_buf: TextBuf::new(256, ""),
+            panel_tab: PanelTab::default(),
+            groups,
+            group_edit_buf: TextBuf::new(128, ""),
+            group_edit_focused: false,
             palette: chrome::PaletteState::new(),
             find: chrome::FindState::new(),
             find_field: chrome::FindField::Query,
@@ -492,7 +524,9 @@ impl App {
             self.stash.remove(&cur_id);
         }
 
-        let Some(store) = self.store.as_ref() else { return };
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
         let Ok(mut note) = store.load(id) else { return };
 
         // Restore in-flight edits from the stash first, then fall back to
@@ -531,6 +565,10 @@ impl App {
                 self.sidebar_expanded = !self.sidebar_expanded;
                 if !self.sidebar_expanded {
                     self.sidebar_search.close();
+                    // "Collapse always lands on Notes" invariant: the next
+                    // expand starts on the Notes tab unless the user clicks
+                    // another strip icon.
+                    self.panel_tab = PanelTab::Notes;
                 }
                 // Persist the new state so it survives restart.
                 self.settings.sidebar_expanded = self.sidebar_expanded;
@@ -573,6 +611,11 @@ impl App {
             Action::NewNote => {
                 self.new_note();
             }
+            Action::CreateGroup(name) => self.create_group(&name),
+            Action::RenameGroup(old, new) => self.rename_group(&old, &new),
+            Action::DeleteGroup(name) => self.delete_group(&name),
+            Action::AddToGroup(id, name) => self.add_to_group(id, &name),
+            Action::RemoveFromGroup(id, name) => self.remove_from_group(id, &name),
         }
     }
 
@@ -585,11 +628,10 @@ impl App {
     }
 
     /// Given the full editor region width, return the (possibly narrowed)
-    /// text-column width and the left offset for it. Wide windows keep the
-    /// column near the sidebar instead of fully centring it across all slack.
+    /// text-column width and the left offset for it.
     fn editor_column(&self, full_w: f32) -> (f32, f32) {
         let page_w = full_w.min(self.settings.page_width.max(1.0));
-        let x_off = ((full_w - page_w) / 2.0).clamp(0.0, MAX_EDITOR_LEFT_OFFSET);
+        let x_off = ((full_w - page_w) / 2.0).max(0.0);
         (page_w, x_off)
     }
 
@@ -636,6 +678,109 @@ impl App {
         self.editor_note_unsaved = true;
         self.viewing_trash = false;
         self.scroll_y = 0.0;
+    }
+
+    // ---- Favorites (user-defined groups) -------------------------------
+    //
+    // Groups are pure presentation over the note store: joining or leaving
+    // a group never moves a note on disk. Each helper persists the mutated
+    // `Groups` map through the store, then reloads it so the sidebar's next
+    // frame reflects the truth on disk.
+
+    fn create_group(&mut self, name: &str) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        let name = name.trim();
+        if name.is_empty() {
+            return;
+        }
+        match store.create_group(name, &mut self.groups) {
+            Ok(true) => self.groups = store.load_groups(),
+            Ok(false) => log::info!("group {name:?} already exists; ignored"),
+            Err(e) => log::warn!("could not create group {name:?}: {e}"),
+        }
+    }
+
+    fn rename_group(&mut self, old: &str, new: &str) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        let new = new.trim();
+        if new.is_empty() {
+            return;
+        }
+        match store.rename_group(old, new, &mut self.groups) {
+            Ok(true) => self.groups = store.load_groups(),
+            Ok(false) => log::info!("rename {old:?} -> {new:?} was a no-op"),
+            Err(e) => log::warn!("could not rename group {old:?}: {e}"),
+        }
+    }
+
+    fn delete_group(&mut self, name: &str) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        match store.delete_group(name, &mut self.groups) {
+            Ok(true) => self.groups = store.load_groups(),
+            Ok(false) => log::info!("delete of absent group {name:?} ignored"),
+            Err(e) => log::warn!("could not delete group {name:?}: {e}"),
+        }
+    }
+
+    fn add_to_group(&mut self, id: NoteId, name: &str) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        match store.add_to_group(name, id, &mut self.groups) {
+            Ok(_) => self.groups = store.load_groups(),
+            Err(e) => log::warn!("could not add {id} to group {name:?}: {e}"),
+        }
+    }
+
+    fn remove_from_group(&mut self, id: NoteId, name: &str) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        match store.remove_from_group(name, id, &mut self.groups) {
+            Ok(_) => self.groups = store.load_groups(),
+            Err(e) => log::warn!("could not remove {id} from group {name:?}: {e}"),
+        }
+    }
+
+    /// Build the favorites-panel group list: one entry per group, each
+    /// carrying the `NoteRow`s of its members (filtered to active notes,
+    /// most-recently-modified first). Trashed or missing notes are dropped
+    /// so the panel never offers a row whose click would land in a
+    /// read-only trash preview by accident.
+    fn group_rows(&self) -> Vec<chrome::GroupRow> {
+        // Build a lookup of active note titles so we can resolve group
+        // members to display rows without an extra Store::list round-trip.
+        let active: std::collections::HashMap<NoteId, &str> = self
+            .notes
+            .iter()
+            .map(|(id, title)| (*id, title.as_str()))
+            .collect();
+        self.groups
+            .iter()
+            .map(|(name, ids)| {
+                let notes: Vec<NoteRow> = ids
+                    .iter()
+                    .filter_map(|&id| {
+                        active.get(&id).map(|title| NoteRow {
+                            id,
+                            title: title.to_string(),
+                            alias: self.aliases.get(id).map(|s| s.to_string()),
+                            dirty: self.is_note_dirty(id),
+                        })
+                    })
+                    .collect();
+                chrome::GroupRow {
+                    name: name.to_string(),
+                    notes,
+                }
+            })
+            .collect()
     }
 
     /// Persist the current active-note id to the session file so the next
@@ -1058,11 +1203,10 @@ impl App {
         }
 
         // ---- Right-click in panel empty space → new note ---------------
-        // If the user right-clicks inside the sidebar panel area (and the
-        // panel is expanded), flag it. After chrome::build runs, if no
-        // row captured the right-click (context_menu.target stays None),
-        // treat it as an empty-space right-click and create a new note.
-        if raw.mouse_pressed[MouseButton::Right as usize]
+        // Note rows report right-clicks on the release edge, so the panel
+        // background must use the same edge. That gives chrome::build one
+        // pass to let a row claim the click before the empty-space menu opens.
+        if raw.mouse_released[MouseButton::Right as usize]
             && self.sidebar_expanded
             && raw.cursor.x < sidebar_w
         {
@@ -1121,6 +1265,10 @@ impl App {
             // snapshot; nothing for the host to do beyond what loom did.
             // Just mirror the live buffer into the search state.
             self.sidebar_search.query = self.sidebar_search_buf.as_str().to_string();
+        } else if self.group_edit_focused {
+            // The favorites-panel "new group" textfield owns keystrokes
+            // (loom handles them via the input snapshot). The host commits
+            // the name when the user clicks +.
         } else if self.view == View::Editor && !self.viewing_trash {
             self.handle_editor_keys(input, ctrl, shift);
             // Capture the per-frame preedit for the paint closure to draw.
@@ -1301,6 +1449,69 @@ impl App {
         ))
     }
 
+    /// Move the caret one **visual** line up (`direction == -1`) or down
+    /// (`direction == +1`), preserving its horizontal pixel position
+    /// across consecutive presses via `self.goal_x`. Visual lines are
+    /// what the user sees — wrapped display lines in the caret's
+    /// paragraph, source-line rows elsewhere. The editor's own
+    /// [`Editor::move_up`] / [`Editor::move_down`] navigate by source
+    /// line, which jumps over wrapped lines and lands mid-paragraph;
+    /// this method replaces them for the Arrow handler.
+    ///
+    /// Implementation: take the caret's pixel rect cached at the last
+    /// paint, compute the target y one line-height away, and hit-test.
+    /// `shift` extends the selection instead of clearing it.
+    fn move_visual_line(&mut self, direction: i32, shift: bool) {
+        let (cx, cy_abs, ch) = match self.last_caret_rect {
+            Some(r) => r,
+            None => {
+                // First frame or caret offscreen: fall back to source-line
+                // nav. Once a paint fires, subsequent presses take the
+                // visual path.
+                if shift {
+                    if direction < 0 {
+                        self.editor.move_up_extending();
+                    } else {
+                        self.editor.move_down_extending();
+                    }
+                } else if direction < 0 {
+                    self.editor.move_up();
+                } else {
+                    self.editor.move_down();
+                }
+                return;
+            }
+        };
+
+        let goal_x = self.goal_x.unwrap_or(cx);
+        // `last_caret_rect` stores absolute (unscrolled) coordinates;
+        // editor_hit_test takes screen-local y. Convert by subtracting
+        // the current scroll offset.
+        let target_y_local = (cy_abs - self.scroll_y) + (direction as f32) * ch;
+        let sidebar_w = chrome::sidebar_width(self.sidebar_expanded);
+        let full_w = (self.display_size.0 - sidebar_w).max(1.0);
+        let (page_w, _x_off) = self.editor_column(full_w);
+
+        if let Some(new_byte) = self.editor_hit_test(goal_x, target_y_local, page_w) {
+            if shift {
+                self.editor.set_caret_extending(new_byte);
+            } else {
+                self.editor.set_caret(new_byte);
+            }
+            // Preserve the goal so the next Up/Down stays at this x even
+            // if the new caret lands on a narrower line.
+            self.goal_x = Some(goal_x);
+            // Optimistically advance the cached caret rect by one line
+            // height in the movement direction. The next paint will
+            // recompute the true rect, but this keeps rapid same-batch
+            // key repeats moving in the right direction (otherwise the
+            // second press would re-target the old y and stall).
+            if let Some((_, cy_abs, ch)) = self.last_caret_rect {
+                self.last_caret_rect = Some((goal_x, cy_abs + (direction as f32) * ch, ch));
+            }
+        }
+    }
+
     /// Editor keyboard: caret moves, deletion, save / new / undo / find /
     /// palette shortcuts. The text + IME preedit are routed separately.
     fn handle_editor_keys(&mut self, input: &Input, ctrl: bool, shift: bool) {
@@ -1309,6 +1520,14 @@ impl App {
             let ke = &raw.keys[i];
             if !ke.pressed || ke.repeat {
                 continue;
+            }
+            // Visual-line Up/Down preserve the caret's horizontal pixel
+            // position across consecutive presses (stored in `goal_x`).
+            // Any other movement invalidates that "goal", so the next
+            // Up/Down picks up the caret's new x.
+            let is_vertical = ke.key == key::UP || ke.key == key::DOWN;
+            if !is_vertical {
+                self.goal_x = None;
             }
             match ke.key {
                 // Ctrl+letter shortcuts. weave's xkb path delivers the
@@ -1323,7 +1542,11 @@ impl App {
                     self.find.show_replace = true;
                 }
                 k if ctrl && k == 'z' as i32 => {
-                    if shift { self.editor.redo(); } else { self.editor.undo(); }
+                    if shift {
+                        self.editor.redo();
+                    } else {
+                        self.editor.undo();
+                    }
                 }
                 k if ctrl && k == 'y' as i32 => {
                     self.editor.redo();
@@ -1341,14 +1564,18 @@ impl App {
                 }
                 k if k == key::BACKSPACE => {
                     if ctrl {
-                        if self.editor.delete_word_backward() { self.note_edit(); }
+                        if self.editor.delete_word_backward() {
+                            self.note_edit();
+                        }
                     } else if self.editor.backspace() {
                         self.note_edit();
                     }
                 }
                 k if k == key::DELETE => {
                     if ctrl {
-                        if self.editor.delete_word_forward() { self.note_edit(); }
+                        if self.editor.delete_word_forward() {
+                            self.note_edit();
+                        }
                     } else if self.editor.delete_forward() {
                         self.note_edit();
                     }
@@ -1388,18 +1615,10 @@ impl App {
                     }
                 }
                 k if k == key::UP => {
-                    if shift {
-                        self.editor.move_up_extending();
-                    } else {
-                        self.editor.move_up();
-                    }
+                    self.move_visual_line(-1, shift);
                 }
                 k if k == key::DOWN => {
-                    if shift {
-                        self.editor.move_down_extending();
-                    } else {
-                        self.editor.move_down();
-                    }
+                    self.move_visual_line(1, shift);
                 }
                 k if k == key::HOME => {
                     if shift {
@@ -1548,6 +1767,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             // after the build.
             let note_rows = app.note_rows();
             let trash_rows = app.trash_notes.clone();
+            // Group rows borrow the NoteRows inside `note_rows`, so build
+            // them after `note_rows` is bound and keep both alive through
+            // the chrome build.
+            let group_rows = app.group_rows();
             let save_state = if app.store.is_none() {
                 SaveState::InMemory
             } else if app.dirty {
@@ -1576,8 +1799,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             // constructing ChromeState (which borrows context_menu
             // mutably). If a row captured the right-click, context_menu
             // will have a target; otherwise the panel menu opens.
-            let panel_menu_pending = app.pending_panel_right_click
-                && app.context_menu.target.is_none();
+            let panel_menu_pending =
+                app.pending_panel_right_click && app.context_menu.target.is_none();
             {
                 let app_ref = &mut *app;
                 let view = &mut app_ref.view;
@@ -1596,10 +1819,16 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 let sidebar_search = &mut app_ref.sidebar_search;
                 let sidebar_search_buf = &mut app_ref.sidebar_search_buf;
+                let panel_tab = &mut app_ref.panel_tab;
+                let group_edit_buf = &mut app_ref.group_edit_buf;
+                let group_edit_focused = &mut app_ref.group_edit_focused;
                 let palette = &mut app_ref.palette;
                 let find = &mut app_ref.find;
                 let context_menu = &mut app_ref.context_menu;
                 let note_bodies = &app_ref.note_bodies;
+                // Reset the per-frame focus flag before the build; chrome
+                // ORs into it if its textfield gains focus this frame.
+                *group_edit_focused = false;
                 let mut st = chrome::ChromeState {
                     view,
                     expanded: app_ref.sidebar_expanded,
@@ -1617,6 +1846,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     palette,
                     sidebar_search,
                     sidebar_search_buf,
+                    panel_tab,
+                    groups: group_rows,
+                    group_edit_buf,
+                    group_edit_focused,
                     context_menu,
                     find,
                     actions: &mut actions,
@@ -1847,6 +2080,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 // value and pushes the scrollbar thumb off-track.
                 app.content_height = metrics.content_height;
                 app.viewport_height = viewport_h;
+                // Cache the caret's pixel rect for the keyboard handler,
+                // so visual-line Up/Down can target the adjacent wrapped
+                // line without waiting for a repaint. Absolute (page)
+                // coordinates; the handler adds scroll_y for hit-testing.
+                app.last_caret_rect = match (metrics.caret_x, metrics.caret_y) {
+                    (Some(cx), Some(cy)) => Some((cx, cy, metrics.caret_h)),
+                    _ => None,
+                };
                 let max_scroll = (metrics.content_height + page::MARGIN - viewport_h).max(0.0);
                 app.scroll_y = app.scroll_y.clamp(0.0, max_scroll);
                 app.scroll_thumb = paint_scrollbar(

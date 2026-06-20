@@ -86,6 +86,22 @@ pub enum View {
     Settings,
 }
 
+/// Which sidebar panel tab is active. The strip icons act as tab selectors;
+/// the panel renders whichever view is current. Owned by the host (`App`)
+/// and reflected through [`ChromeState::panel_tab`] so chrome can both read
+/// it (to dispatch the build) and mutate it (when the user clicks a strip
+/// icon).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PanelTab {
+    /// `FileText` — every active note, most-recent-first.
+    #[default]
+    Notes,
+    /// `Search` — quick title/alias/body filter over the same note list.
+    Search,
+    /// `Star` — user-defined groups, each a collapsible section of notes.
+    Favorites,
+}
+
 /// Logical x where the editor/content region begins, for the given sidebar
 /// state. The strip is always present; the panel only when expanded.
 pub fn sidebar_width(expanded: bool) -> f32 {
@@ -154,9 +170,28 @@ pub enum Action {
     SettingsReset,
     /// Create a fresh blank note (from the panel context menu or Ctrl+N).
     NewNote,
+    /// Favorites: create a new empty group named `name`.
+    CreateGroup(String),
+    /// Favorites: rename group `old` to `new`. The host ignores empty/blank
+    /// `new` names (clears the inline editor without persisting).
+    ///
+    /// *Deferred:* the host handler is wired but no UI emits this yet.
+    /// Inline rename-from-header lands in a follow-up; the variant stays so
+    /// the host's match arm doesn't bit-rot in the meantime.
+    #[allow(dead_code)]
+    RenameGroup(String, String),
+    /// Favorites: delete group `name` and all its memberships. Notes
+    /// themselves are untouched.
+    DeleteGroup(String),
+    /// Favorites: add note `id` to group `name` (creating the group if it
+    /// doesn't exist yet).
+    AddToGroup(NoteId, String),
+    /// Favorites: remove note `id` from group `name`.
+    RemoveFromGroup(NoteId, String),
 }
 
 /// One note row rendered by the sidebar. `alias` overrides `title` when shown.
+#[derive(Clone)]
 pub struct NoteRow {
     pub id: NoteId,
     pub title: String,
@@ -169,6 +204,20 @@ impl NoteRow {
     pub fn display_title(&self) -> &str {
         self.alias.as_deref().unwrap_or(&self.title)
     }
+}
+
+/// One user-defined group rendered by the Favorites panel: the group's name
+/// plus the notes that belong to it (in the order the host prefers —
+/// typically most-recently-modified first, matching the notes list). Notes
+/// that were trashed are filtered out by the host so the panel never offers
+/// a row whose click would land in a read-only trash preview by accident.
+///
+/// Owns its `name` so a `Vec<GroupRow>` can move across borrow boundaries
+/// (built before the mutable borrow in `chrome::build`, consumed inside it).
+#[derive(Clone)]
+pub struct GroupRow {
+    pub name: String,
+    pub notes: Vec<NoteRow>,
 }
 
 /// Note-search palette state. Lives on `ChromeState` so the build closure can
@@ -326,6 +375,12 @@ pub struct ContextMenuState {
     /// When `true`, `target` lives in the trash directory. The menu then
     /// offers Restore / Delete permanently instead of Alias / Trash.
     pub target_in_trash: bool,
+    /// When `Some(name)`, `target` was right-clicked inside the Favorites
+    /// panel under group `name`. The menu then offers
+    /// "Remove from <name>" instead of "Add to <name>". `None` for rows in
+    /// the Notes / Search panels (or for trashed rows, where group
+    /// operations don't apply).
+    pub target_group: Option<String>,
     /// Anchor rect (last-frame geometry of the right-clicked row), in UI
     /// logical pixels. Used to position the overlay.
     pub anchor: Rect,
@@ -347,6 +402,11 @@ pub struct ContextMenuState {
     /// This distinguishes a deliberate open from loom's click-outside
     /// dismissal, which otherwise leaves `target` set until chrome resyncs.
     pub open_overlay: bool,
+    /// `true` when a row's right-click opened the context menu THIS frame.
+    /// Checked by `build_panel_menu` to suppress the empty-space menu —
+    /// a single right-click should only ever open one menu. Cleared at
+    /// the end of `chrome::build`.
+    pub opened_this_frame: bool,
 }
 
 impl ContextMenuState {
@@ -354,6 +414,7 @@ impl ContextMenuState {
         ContextMenuState {
             target: None,
             target_in_trash: false,
+            target_group: None,
             anchor: Rect {
                 x: 0.0,
                 y: 0.0,
@@ -366,6 +427,7 @@ impl ContextMenuState {
             preedit_caret: None,
             close_overlay: false,
             open_overlay: false,
+            opened_this_frame: false,
         }
     }
 
@@ -384,15 +446,20 @@ impl ContextMenuState {
 
     /// Open the menu for `id`, anchored at `rect`, in action-list mode.
     /// `in_trash` switches the menu to Restore / Delete permanently.
-    pub fn open(&mut self, id: NoteId, in_trash: bool, rect: Rect) {
+    /// `in_group` is `Some(name)` when the row lives under a Favorites
+    /// panel group — the menu then offers "Remove from <name>" instead of
+    /// "Add to <name>".
+    pub fn open(&mut self, id: NoteId, in_trash: bool, in_group: Option<&str>, rect: Rect) {
         self.target = Some(id);
         self.target_in_trash = in_trash;
+        self.target_group = in_group.map(|s| s.to_string());
         self.anchor = rect;
         self.editing = false;
         self.buf.clear();
         self.preedit.clear();
         self.preedit_caret = None;
         self.open_overlay = true;
+        self.opened_this_frame = true;
     }
 
     /// Tear down everything (after Trash, click-outside, or Escape-while-
@@ -400,6 +467,7 @@ impl ContextMenuState {
     pub fn close(&mut self) {
         self.target = None;
         self.target_in_trash = false;
+        self.target_group = None;
         self.editing = false;
         self.buf.clear();
         self.preedit.clear();
@@ -702,13 +770,32 @@ pub struct ChromeState<'a> {
     /// textfield owns the cursor/selection and edits this in place across
     /// frames; the host feeds keystrokes/IME via the per-frame `Input`.
     pub sidebar_search_buf: &'a mut TextBuf,
+    /// Which sidebar panel tab is active (Notes / Search / Favorites). The
+    /// strip icons mutate this; the panel dispatches on it. The host owns
+    /// the persistent copy so the active tab survives collapse/expand.
+    pub panel_tab: &'a mut PanelTab,
+    /// User-defined groups + their notes, in the order the host prefers
+    /// (lexicographic by name is the natural default). Only read by the
+    /// Favorites panel.
+    pub groups: Vec<GroupRow>,
+    /// Persistent edit buffer for the favorites-panel "new group" inline
+    /// editor. Owned by the host so keystrokes route through the same
+    /// path as the search field.
+    pub group_edit_buf: &'a mut TextBuf,
+    /// Output: set by the favorites panel's "new group" textfield when it
+    /// holds focus. The host reads this to decide whether to route printable
+    /// keystrokes to the editor (it skips them while the group field is
+    /// focused, matching the sidebar-search field's behaviour). The host
+    /// zeroes it before each build; chrome only ever ORs into it.
+    pub group_edit_focused: &'a mut bool,
     pub context_menu: &'a mut ContextMenuState,
     pub find: &'a mut FindState,
     pub actions: &'a mut Vec<Action>,
     /// Set by the host when a right-click landed in the panel's empty
     /// space (not on a row). chrome::build opens a small context menu
-    /// anchored at this rect; clicking "New Note" pushes Action::NewNote.
-    /// The host clears this after the build.
+    /// anchored at this rect; clicking "New Note" pushes Action::NewNote,
+    /// clicking "New Group" pushes Action::CreateGroup. The host clears
+    /// this after the build.
     pub panel_menu_open: bool,
     pub panel_menu_anchor: Rect,
     /// Output: set to `true` by the build when the cursor is over a
@@ -734,13 +821,17 @@ pub fn build(f: &mut Frame, st: &mut ChromeState<'_>) {
     f.row(|f| {
         // --- activity strip (always visible) -------------------------------
         // The strip icons act as tabs for the sidebar panel: FileText opens
-        // the notes list, Search opens the quick-filter view. Clicking the
-        // active tab collapses the panel; clicking the inactive one switches
-        // the view in place. Settings is separate — it swaps the main region
-        // and has no panel of its own, so entering it also collapses any
-        // open panel.
-        let panel_search = *st.view == View::Editor && st.sidebar_search.open;
-        let panel_notes = *st.view == View::Editor && !st.sidebar_search.open;
+        // the notes list, Search opens the quick-filter view, Star opens the
+        // user-defined groups (favorites). Clicking the active tab collapses
+        // the panel; clicking an inactive one switches the view in place
+        // (or expands the panel if it was collapsed). Settings is separate —
+        // it swaps the main region and has no panel of its own, so entering
+        // it also collapses any open panel.
+        let active_tab = if *st.view == View::Editor {
+            *st.panel_tab
+        } else {
+            PanelTab::Notes
+        };
         f.size_next(STRIP_W, 0.0);
         f.column_ex(
             &LayoutOpts {
@@ -749,46 +840,16 @@ pub fn build(f: &mut Frame, st: &mut ChromeState<'_>) {
             },
             |f| {
                 f.size_next(STRIP_W, STRIP_W);
-                if f.icon_button_active(Icon::FileText, panel_notes) {
-                    if *st.view != View::Editor {
-                        *st.view = View::Editor;
-                        st.sidebar_search.close();
-                        if !st.expanded {
-                            st.actions.push(Action::ToggleSidebar);
-                        }
-                    } else if !st.expanded {
-                        st.actions.push(Action::ToggleSidebar);
-                        st.sidebar_search.close();
-                    } else if st.sidebar_search.open {
-                        // Switching from Search view to Notes view, panel stays.
-                        st.sidebar_search.close();
-                    } else {
-                        // Already in Notes view → collapse.
-                        st.actions.push(Action::ToggleSidebar);
-                    }
+                if f.icon_button_active(Icon::FileText, active_tab == PanelTab::Notes) {
+                    select_panel_tab(st, PanelTab::Notes);
                 }
                 f.size_next(STRIP_W, STRIP_W);
-                if f.icon_button_active(Icon::Search, panel_search) {
-                    if *st.view != View::Editor {
-                        *st.view = View::Editor;
-                        st.sidebar_search.open = true;
-                        st.sidebar_search.focus();
-                        if !st.expanded {
-                            st.actions.push(Action::ToggleSidebar);
-                        }
-                    } else if !st.expanded {
-                        st.actions.push(Action::ToggleSidebar);
-                        st.sidebar_search.open = true;
-                        st.sidebar_search.focus();
-                    } else if !st.sidebar_search.open {
-                        // Switch from Notes view to Search view, panel stays.
-                        st.sidebar_search.open = true;
-                        st.sidebar_search.focus();
-                    } else {
-                        // Already in Search view → collapse (and reset filter).
-                        st.actions.push(Action::ToggleSidebar);
-                        st.sidebar_search.close();
-                    }
+                if f.icon_button_active(Icon::Search, active_tab == PanelTab::Search) {
+                    select_panel_tab(st, PanelTab::Search);
+                }
+                f.size_next(STRIP_W, STRIP_W);
+                if f.icon_button_active(Icon::Star, active_tab == PanelTab::Favorites) {
+                    select_panel_tab(st, PanelTab::Favorites);
                 }
                 f.spacer(6.0);
                 // Push the settings gear to the bottom of the strip.
@@ -798,9 +859,9 @@ pub fn build(f: &mut Frame, st: &mut ChromeState<'_>) {
                 if f.icon_button_active(Icon::Settings, *st.view == View::Settings) {
                     // Settings replaces the main region; it has no sidebar
                     // panel of its own. Collapse any open panel so the
-                    // notes/search list doesn't sit next to the settings
-                    // page. Leaving Settings via FileText/Search re-expands
-                    // the panel (see those handlers above).
+                    // notes/search/favorites list doesn't sit next to the
+                    // settings page. Leaving Settings via a panel tab
+                    // re-expands the panel (see `select_panel_tab`).
                     if *st.view != View::Settings {
                         *st.view = View::Settings;
                         if st.expanded {
@@ -812,12 +873,13 @@ pub fn build(f: &mut Frame, st: &mut ChromeState<'_>) {
         );
 
         // --- sidebar panel (collapsible) ----------------------------------
-        // Two mutually-exclusive views share the panel: the notes list
-        // (FileText tab) and the quick-filter results (Search tab). The
-        // strip owns the switch; the panel just renders whichever view is
-        // active. When the panel is collapsed `sidebar_search` is closed
-        // (the host resets it on collapse), so re-expanding always lands in
-        // the notes view unless the user clicks Search.
+        // Three mutually-exclusive views share the panel: the notes list
+        // (FileText tab), the quick-filter results (Search tab), and the
+        // user-defined groups (Star tab). The strip owns the switch; the
+        // panel just renders whichever view is active. When the panel is
+        // collapsed the host resets `panel_tab` to Notes (and closes the
+        // search field), so re-expanding always lands in the notes view
+        // unless the user clicks another strip icon.
         if st.expanded {
             f.size_next(PANEL_W, 0.0);
             f.column_ex(
@@ -825,12 +887,10 @@ pub fn build(f: &mut Frame, st: &mut ChromeState<'_>) {
                     bg: surfaces.panel,
                     ..Default::default()
                 },
-                |f| {
-                    if st.sidebar_search.open && *st.view == View::Editor {
-                        build_search_panel(f, st);
-                    } else {
-                        build_notes_panel(f, st);
-                    }
+                |f| match active_tab {
+                    PanelTab::Search => build_search_panel(f, st),
+                    PanelTab::Favorites => build_favorites_panel(f, st),
+                    PanelTab::Notes => build_notes_panel(f, st),
                 },
             );
         }
@@ -867,7 +927,64 @@ pub fn build(f: &mut Frame, st: &mut ChromeState<'_>) {
 
         // --- panel empty-space context menu (right-click in sidebar bg) ----
         build_panel_menu(f, st);
+
+        // Clear the one-frame mutual-exclusion flag so next frame starts
+        // clean. If no row was right-clicked, it's already false.
+        st.context_menu.opened_this_frame = false;
     });
+}
+
+/// Handle a strip-icon click for `tab`. Shared by FileText / Search / Star.
+///
+/// Behaviour matrix:
+/// - **Settings view active** → switch to Editor, expand the panel, activate
+///   `tab`. (Leaving Settings via a panel tab re-opens the panel.)
+/// - **Panel collapsed** → expand the panel and activate `tab`.
+/// - **Panel expanded, different tab active** → switch the panel to `tab`
+///   in place.
+/// - **Panel expanded, `tab` already active** → collapse the panel (and
+///   reset to Notes so the next expand lands there, matching the long-
+///   standing behaviour).
+///
+/// `SidebarSearch.open` is kept in sync with `panel_tab == Search` so the
+/// host's keyboard-dispatch and cursor-hover checks (which still read it)
+/// keep working.
+fn select_panel_tab(st: &mut ChromeState<'_>, tab: PanelTab) {
+    if *st.view != View::Editor {
+        *st.view = View::Editor;
+        activate_panel_tab(st, tab);
+        if !st.expanded {
+            st.actions.push(Action::ToggleSidebar);
+        }
+        return;
+    }
+    if !st.expanded {
+        st.actions.push(Action::ToggleSidebar);
+        activate_panel_tab(st, tab);
+        return;
+    }
+    if *st.panel_tab != tab {
+        activate_panel_tab(st, tab);
+        return;
+    }
+    // Already on this tab → collapse. Reset to Notes so the next expand
+    // matches the "collapse always lands on Notes" invariant.
+    st.actions.push(Action::ToggleSidebar);
+    activate_panel_tab(st, PanelTab::Notes);
+}
+
+/// Flip `panel_tab` to `tab` and bring `SidebarSearch` into sync. Centralised
+/// so every strip-icon click routes through one place; the host's
+/// `Action::ToggleSidebar` handler assumes the invariant
+/// `sidebar_search.open == (panel_tab == Search)`.
+fn activate_panel_tab(st: &mut ChromeState<'_>, tab: PanelTab) {
+    *st.panel_tab = tab;
+    if tab == PanelTab::Search {
+        st.sidebar_search.open = true;
+        st.sidebar_search.focus();
+    } else {
+        st.sidebar_search.close();
+    }
 }
 
 /// The notes-list view of the sidebar panel — the FileText tab. Renders a
@@ -875,16 +992,6 @@ pub fn build(f: &mut Frame, st: &mut ChromeState<'_>) {
 /// supplied by the host) followed by the trashed-note group. Dirty rows
 /// carry an `*`; the row matching `st.current` is highlighted.
 fn build_notes_panel(f: &mut Frame, st: &mut ChromeState<'_>) {
-    // Snapshot first_frame before entering the closures (ChromeState is
-    // borrowed mutably inside them). The actual collapsing_set_open calls
-    // must happen INSIDE the scroll("note-list") scope — loom generates
-    // widget ids from the id stack, so "WORKING" at the panel top level
-    // and "WORKING" inside "note-list" are different nodes. Calling
-    // set_open at the wrong scope seeds a node the collapsing widget
-    // never reads.
-    let first_frame = st.first_frame;
-    st.first_frame = false;
-
     panel_title(f, "NOTES");
     f.column_ex(
         &LayoutOpts {
@@ -897,12 +1004,15 @@ fn build_notes_panel(f: &mut Frame, st: &mut ChromeState<'_>) {
         |f| {
             f.flex(1.0);
             f.scroll("note-list", |f| {
-                // Seed the collapsing sections from the same scope where
-                // `collapsing` runs so the widget ids match.
-                if first_frame {
-                    f.collapsing_set_open("NOTES", true);
-                    f.collapsing_set_open("TRASH", false);
-                }
+                // Seed collapsing defaults every frame. The C side
+                // (loom_collapsing_set_open) only applies the value when
+                // the node is freshly created (no prev_rect), so user
+                // toggles are never overridden. This handles the panel-
+                // switch case: when the user leaves the Notes strip and
+                // comes back, loom recreates the nodes (has_prev=false),
+                // and the defaults are re-applied.
+                f.collapsing_set_open("NOTES", true);
+                f.collapsing_set_open("TRASH", false);
                 f.collapsing("NOTES", |f| {
                     if st.notes.is_empty() {
                         sidebar_child_label(f, "No notes yet");
@@ -916,6 +1026,7 @@ fn build_notes_panel(f: &mut Frame, st: &mut ChromeState<'_>) {
                             &label,
                             st.current == Some(note.id),
                             false,
+                            None,
                         ) {
                             st.actions.push(Action::OpenNote(note.id));
                         }
@@ -933,14 +1044,8 @@ fn build_notes_panel(f: &mut Frame, st: &mut ChromeState<'_>) {
                         } else {
                             title.as_str()
                         };
-                        if sidebar_note_row(
-                            f,
-                            st,
-                            *id,
-                            label,
-                            st.current == Some(*id),
-                            true,
-                        ) {
+                        if sidebar_note_row(f, st, *id, label, st.current == Some(*id), true, None)
+                        {
                             st.actions.push(Action::OpenNote(*id));
                         }
                     }
@@ -1027,6 +1132,7 @@ fn build_search_panel(f: &mut Frame, st: &mut ChromeState<'_>) {
                         &label,
                         st.current == Some(note.id),
                         false,
+                        None,
                     ) {
                         st.actions.push(Action::OpenNote(note.id));
                     }
@@ -1046,6 +1152,132 @@ fn panel_title(f: &mut Frame, title: &str) {
         },
         |f| {
             f.label_sized(title, 12.0);
+        },
+    );
+}
+
+/// The favorites view of the sidebar panel — the Star tab. Renders one
+/// collapsible section per user-defined group; each section lists the notes
+/// that belong to it (most-recently-modified first, supplied by the host).
+/// Right-click a row offers "Remove from <group>"; right-click the panel's
+/// empty space offers "New Note" (the regular sidebar action). A small
+/// textfield at the top creates new groups. Groups themselves are pure
+/// presentation over the same note store — joining or leaving a group never
+/// moves a note on disk.
+fn build_favorites_panel(f: &mut Frame, st: &mut ChromeState<'_>) {
+    // Snapshot first_frame before entering the closures (ChromeState is
+    // borrowed mutably inside them). Same scoping rule as build_notes_panel:
+    // collapsing_set_open must run inside the same scroll scope as collapsing.
+    let first_frame = st.first_frame;
+    st.first_frame = false;
+
+    panel_title(f, "FAVORITES");
+    f.column_ex(
+        &LayoutOpts {
+            flex: 1.0,
+            gap: PANEL_ROW_GAP,
+            pad: PANEL_PAD,
+            cross: Align::Stretch,
+            ..Default::default()
+        },
+        |f| {
+            // Inline "new group" field. loom's textfield owns the editing
+            // (cursor, selection, IME); the host forwards keystrokes to it
+            // each frame via the per-frame `Input`. The Create button
+            // commits the buffer; an empty name is a no-op (the host
+            // validates).
+            f.row(|f| {
+                f.size_next(SEARCH_FIELD_W, 0.0);
+                f.textfield("New group", st.group_edit_buf);
+                if f.response().hovered {
+                    *st.cursor_over_text_input = true;
+                }
+                if f.response().focused {
+                    *st.group_edit_focused = true;
+                } else if !*st.cursor_over_text_input {
+                    // If nothing text-input-shaped is hovered and the field
+                    // lost focus, mirror that. Cheap to do every frame.
+                    *st.group_edit_focused = false;
+                }
+                if f.icon_button(Icon::Plus) {
+                    let name = st.group_edit_buf.as_str().to_string();
+                    if !name.trim().is_empty() {
+                        st.actions.push(Action::CreateGroup(name));
+                        st.group_edit_buf.set("");
+                    }
+                }
+            });
+
+            f.flex(1.0);
+            f.scroll("favorites-list", |f| {
+                if st.groups.is_empty() {
+                    sidebar_child_label(f, "No groups yet");
+                    sidebar_child_label(f, "Type a name above and press +");
+                    return;
+                }
+                // Seed every group section expanded on the first frame so the
+                // user sees the contents immediately on first visit. The
+                // collapsing id is the group name itself (scoped via
+                // `collapsing_scoped`'s push_id), so it stays stable across
+                // count-suffix changes in the label.
+                if first_frame {
+                    for grp in &st.groups {
+                        f.collapsing_scoped_set_open(&grp.name, &grp.name, true);
+                    }
+                }
+                // Snapshot each group's render data up front so the
+                // collapsing closure can capture `st` mutably (it pushes to
+                // `st.actions`) without fighting the immutable borrow from
+                // `&st.groups`. The snapshot is small (titles + flags).
+                let group_snapshots: Vec<(String, Vec<NoteRow>)> = st
+                    .groups
+                    .iter()
+                    .map(|grp| (grp.name.clone(), grp.notes.clone()))
+                    .collect();
+                let current = st.current;
+                let mut last = true;
+                for (name, notes) in &group_snapshots {
+                    if !last {
+                        f.spacer(PANEL_GROUP_GAP);
+                    }
+                    last = false;
+                    let header = if notes.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{name} ({})", notes.len())
+                    };
+                    let name_clone = name.clone();
+                    let notes_clone = notes.clone();
+                    f.collapsing_scoped(name, &header, |f| {
+                        if notes_clone.is_empty() {
+                            sidebar_child_label(f, "Empty group");
+                        }
+                        for note in &notes_clone {
+                            let label = note_label(note.display_title(), note.dirty);
+                            if sidebar_note_row(
+                                f,
+                                st,
+                                note.id,
+                                &label,
+                                current == Some(note.id),
+                                false,
+                                Some(name_clone.as_str()),
+                            ) {
+                                st.actions.push(Action::OpenNote(note.id));
+                            }
+                        }
+                    });
+                    // Right-click on the collapsing header (the response
+                    // carries the header's prev-frame interaction flags) →
+                    // push a Delete-group action. Rename is deferred until a
+                    // dedicated inline-edit flow lands; the host accepts the
+                    // action but no UI emits it yet.
+                    let r = f.response();
+                    if r.right_clicked {
+                        st.actions.push(Action::DeleteGroup(name.clone()));
+                    }
+                }
+            });
         },
     );
 }
@@ -1222,7 +1454,9 @@ fn build_find_bar(f: &mut Frame, st: &mut ChromeState<'_>) {
 /// dismissed by loom's click-outside / the host's Escape handler).
 ///
 /// `in_trash` flips the context menu between Alias / Trash (active notes) and
-/// Restore / Delete permanently (trashed notes).
+/// Restore / Delete permanently (trashed notes). `in_group` is `Some(name)`
+/// when the row lives under a Favorites panel group — the menu then offers
+/// "Remove from <name>" alongside the standard entries.
 fn sidebar_note_row(
     f: &mut Frame,
     st: &mut ChromeState<'_>,
@@ -1230,6 +1464,7 @@ fn sidebar_note_row(
     label: &str,
     selected: bool,
     in_trash: bool,
+    in_group: Option<&str>,
 ) -> bool {
     if st.context_menu.is_editing() && st.context_menu.target == Some(id) {
         let label = alias_edit_label(st.context_menu);
@@ -1259,7 +1494,7 @@ fn sidebar_note_row(
             // Record the target and anchor; the actual overlay_open happens
             // in `build_context_menu` so the overlay id is hashed in the same
             // scope where the overlay is rendered (loom ids are scoped).
-            st.context_menu.open(id, in_trash, r.rect);
+            st.context_menu.open(id, in_trash, in_group, r.rect);
         }
     });
     clicked
@@ -1325,11 +1560,13 @@ pub const PANEL_MENU_ID: &str = "panel-context-menu";
 /// `panel_menu_anchor`; this opens the overlay, renders "New Note", and
 /// pushes [`Action::NewNote`] on click. loom dismisses on click-outside.
 fn build_panel_menu(f: &mut Frame, st: &mut ChromeState<'_>) {
-    // Open the overlay when the host flagged an empty-space right-click.
-    if st.panel_menu_open {
+    // Mutual exclusion: if a row's right-click opened the context menu
+    // this frame, suppress the empty-space menu. A single right-click
+    // should only ever open one menu.
+    if st.panel_menu_open && !st.context_menu.opened_this_frame {
         f.overlay_open(PANEL_MENU_ID);
-        st.panel_menu_open = false;
     }
+    st.panel_menu_open = false;
     let opts = OverlayOpts::default();
     f.overlay(PANEL_MENU_ID, st.panel_menu_anchor, &opts, |f| {
         if f.button("New Note") {
@@ -1405,19 +1642,13 @@ fn build_context_menu(f: &mut Frame, st: &mut ChromeState<'_>) {
         // usual Alias / Trash pair.
         if st.context_menu.target_in_trash {
             if f.selectable("Restore", false) {
-                let id = st
-                    .context_menu
-                    .target
-                    .expect("menu requires a target note");
+                let id = st.context_menu.target.expect("menu requires a target note");
                 st.actions.push(Action::RestoreNote(id));
                 st.context_menu.close();
                 st.context_menu.close_overlay = true;
             }
             if f.selectable("Delete permanently", false) {
-                let id = st
-                    .context_menu
-                    .target
-                    .expect("menu requires a target note");
+                let id = st.context_menu.target.expect("menu requires a target note");
                 st.actions.push(Action::DeletePermanently(id));
                 st.context_menu.close();
                 st.context_menu.close_overlay = true;
@@ -1426,21 +1657,43 @@ fn build_context_menu(f: &mut Frame, st: &mut ChromeState<'_>) {
             if f.selectable("Alias", false) {
                 // Pre-fill with the existing alias (or the row's derived
                 // title) so the user starts from something recognizable.
-                let id = st
-                    .context_menu
-                    .target
-                    .expect("menu requires a target note");
+                let id = st.context_menu.target.expect("menu requires a target note");
                 let initial = note_title_for(st, id).unwrap_or_default();
                 st.context_menu.begin_editing(&initial);
             }
             if f.selectable("Trash", false) {
-                let id = st
-                    .context_menu
-                    .target
-                    .expect("menu requires a target note");
+                let id = st.context_menu.target.expect("menu requires a target note");
                 st.actions.push(Action::TrashNote(id));
                 st.context_menu.close();
                 st.context_menu.close_overlay = true;
+            }
+            // Favorites group entries. If the row was right-clicked inside a
+            // group, offer "Remove from <group>"; otherwise offer "Add to
+            // <group>" for every existing group. A trashed row never gets
+            // these — group membership is for active notes.
+            let id = st.context_menu.target.expect("menu requires a target note");
+            if let Some(group) = st.context_menu.target_group.as_deref() {
+                let label = format!("Remove from {group}");
+                if f.selectable(&label, false) {
+                    st.actions
+                        .push(Action::RemoveFromGroup(id, group.to_string()));
+                    st.context_menu.close();
+                    st.context_menu.close_overlay = true;
+                }
+            } else {
+                for grp in &st.groups {
+                    let in_group = grp.notes.iter().any(|n| n.id == id);
+                    let label = if in_group {
+                        format!("✓ Add to {}", grp.name)
+                    } else {
+                        format!("Add to {}", grp.name)
+                    };
+                    if f.selectable(&label, false) {
+                        st.actions.push(Action::AddToGroup(id, grp.name.clone()));
+                        st.context_menu.close();
+                        st.context_menu.close_overlay = true;
+                    }
+                }
             }
         }
     });
@@ -1630,4 +1883,16 @@ fn settings_page(f: &mut Frame, st: &mut ChromeState<'_>) {
             },
         );
     });
+}
+
+#[cfg(test)]
+mod favorites_tests {
+    use super::*;
+
+    #[test]
+    fn panel_tab_defaults_to_notes() {
+        // Re-expanding after a collapse always lands on Notes; the host
+        // relies on `Default` producing that value.
+        assert_eq!(PanelTab::default(), PanelTab::Notes);
+    }
 }

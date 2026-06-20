@@ -16,7 +16,7 @@ mod theme;
 
 pub use color::Rgba;
 pub use image::{CachedImage, ImageCache};
-pub use text::{style, Family, Metrics, Style, TextEngine, XRange};
+pub use text::{style, Family, Metrics, Style, TextEngine, WrappedLine, XRange};
 pub use theme::Theme;
 
 /// Convenience: a [`flux::Device`] suitable for offscreen rendering (no

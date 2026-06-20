@@ -6,7 +6,7 @@
 //! [`TextEngine::frame_reset`] once per frame, then [`TextEngine::draw`] for
 //! each run; [`TextEngine::measure`] is available for layout without painting.
 
-pub use flux::text::{Family, Metrics, Style, XRange};
+pub use flux::text::{Family, Metrics, Style, WrappedLine, XRange};
 
 use crate::color::Rgba;
 
@@ -49,6 +49,13 @@ impl TextEngine {
     /// Shaped extent of `s` in `style`, logical pixels.
     pub fn measure(&self, s: &str, style: &Style) -> Metrics {
         self.text.measure(s, style)
+    }
+
+    /// Greedy word-wrap `s` to fit `max_width`. See `flux::text::Text::wrap`
+    /// for the full contract; this forwards so callers don't need to thread
+    /// the inner shaper just to wrap.
+    pub fn wrap(&self, s: &str, style: &Style, max_width: f32) -> Vec<WrappedLine> {
+        self.text.wrap(s, style, max_width)
     }
 
     /// Paint `s` with its top-left at `(x, y)` (logical pixels).

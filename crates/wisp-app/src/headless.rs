@@ -122,6 +122,10 @@ pub fn render_chrome_to_png(out: &Path) -> Result<(), Box<dyn std::error::Error>
     let note_bodies = std::collections::HashMap::new();
     let mut find = chrome::FindState::new();
     let mut chrome_cursor_over_text = false;
+    let mut panel_tab = chrome::PanelTab::Notes;
+    let mut group_edit_buf = TextBuf::new(128, "");
+    let mut group_edit_focused = false;
+    let groups: Vec<chrome::GroupRow> = Vec::new();
     for _ in 0..2 {
         ui.frame(&input, |f| {
             let mut st = chrome::ChromeState {
@@ -141,13 +145,22 @@ pub fn render_chrome_to_png(out: &Path) -> Result<(), Box<dyn std::error::Error>
                 palette: &mut palette,
                 sidebar_search: &mut sidebar_search,
                 sidebar_search_buf: &mut sidebar_search_buf,
+                panel_tab: &mut panel_tab,
+                groups: groups.clone(),
+                group_edit_buf: &mut group_edit_buf,
+                group_edit_focused: &mut group_edit_focused,
                 context_menu: &mut context_menu,
                 find: &mut find,
                 actions: &mut actions,
-                    cursor_over_text_input: &mut chrome_cursor_over_text,
-                    panel_menu_open: false,
-                    panel_menu_anchor: Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
-                    first_frame: true,
+                cursor_over_text_input: &mut chrome_cursor_over_text,
+                panel_menu_open: false,
+                panel_menu_anchor: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 0.0,
+                    h: 0.0,
+                },
+                first_frame: true,
             };
             chrome::build(f, &mut st);
         });

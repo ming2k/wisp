@@ -7,6 +7,26 @@ pre-1.0, minor versions may include breaking changes.
 
 ### Sidebar
 
+- **User-defined groups (Favorites).** A new **Star** icon on the activity
+  strip opens a third sidebar tab — **Favorites** — where you collect notes
+  into named groups of your own. Type a name in the panel's "New group"
+  field and click **+** to create one; right-click any note (in any panel)
+  for an **Add to \<group\>** entry per existing group; right-click a note
+  inside a group for **Remove from \<group\>**; right-click a group header
+  to delete it. Groups are pure presentation over the existing note store —
+  joining or leaving one never moves a note on disk — so the feature layers
+  on top of the durable plain-Markdown format without changing it. A note
+  may belong to any number of groups (or none), and trashed notes are
+  filtered out of the panel automatically.
+- **Plain-text `groups` sidecar.** Membership lives in a single
+  `groups` file at the data root, mirroring `aliases`: one line per group
+  as `name=id,id,…`. Missing files and unparseable lines are skipped, so a
+  hand-edited file can't brick the store. Empty groups survive the
+  round-trip; groups that lose their last member auto-evict.
+- **Renamed notes panel title.** The Notes tab's panel header is now
+  **ALL NOTES** instead of the redundant **NOTES** (the activity strip's
+  FileText icon already carries the "notes" meaning; the panel title now
+  describes the view — every active note, most-recent-first).
 - **Unified notes list.** The sidebar's separate **Working** and **History**
   groups are merged into one flat list, sorted most-recently-modified first.
   Every note you start appears in the list immediately on first edit (no more
@@ -22,6 +42,19 @@ pre-1.0, minor versions may include breaking changes.
   shows "Trash preview · read-only") so you can confirm what you're about
   to lose. Right-click a trashed row for **Restore** (move back to active
   notes) or **Delete permanently** (irreversible).
+
+### loom
+
+- **`Icon::Star`** added to the safe Rust wrapper (the C side already had
+  `LOOM_ICON_STAR`; only the binding was missing).
+- **`Frame::collapsing_scoped`** and **`Frame::collapsing_scoped_set_open`**
+  added — like the existing `collapsing` / `collapsing_set_open` pair but
+  with a separate identity (`id`) and visible `label`. Use these when the
+  label is dynamic (e.g. a count suffix) so the open/collapsed state stays
+  stable across label changes.
+- **`Frame::push_id` / `Frame::pop_id`** exposed — the underlying id-stack
+  primitives that `collapsing_scoped` is built on. Useful for disambiguating
+  same-labelled widgets in a loop.
 
 ## 0.1.0 — 2026-06-20
 

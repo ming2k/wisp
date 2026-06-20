@@ -175,7 +175,7 @@ impl Default for Settings {
             line_height: DEFAULT_LINE_HEIGHT,
             page_width: DEFAULT_PAGE_WIDTH,
             tab_width: DEFAULT_TAB_WIDTH,
-            code_line_numbers: false,
+            code_line_numbers: true,
             show_invisibles: false,
             auto_pair: true,
             show_word_count: true,

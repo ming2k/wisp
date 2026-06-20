@@ -27,12 +27,40 @@ pub enum Block {
     Image { alt: String, src: String },
 }
 
+/// Number of backticks in an opening code fence on `line`, or `None` if the
+/// line isn't a fence opener. A fence opener is a line whose first
+/// non-whitespace run is three or more backticks. (CommonMark only allows up
+/// to three leading spaces of indent; we accept any indent to stay lenient
+/// with partially typed input and to match the historical behaviour.)
+pub fn opening_fence(line: &str) -> Option<usize> {
+    let rest = line.trim_start();
+    let backticks = rest.bytes().take_while(|&b| b == b'`').count();
+    if backticks >= 3 {
+        Some(backticks)
+    } else {
+        None
+    }
+}
+
+/// True if `line` closes a code block opened with `open_backticks` backticks.
+/// A closing fence must begin with at least as many backticks as the opener
+/// and carry no info string — only whitespace after the backticks. That
+/// second rule is what lets nested fences work: writing a 4-backtick block
+/// around a 3-backtick block keeps the inner ``` as content rather than
+/// prematurely closing the outer block.
+pub fn is_closing_fence(line: &str, open_backticks: usize) -> bool {
+    let rest = line.trim_start();
+    let backticks = rest.bytes().take_while(|&b| b == b'`').count();
+    backticks >= open_backticks && rest[backticks..].trim().is_empty()
+}
+
 /// Parse a note body into blocks.
 pub fn parse(body: &str) -> Vec<Block> {
     let mut blocks = Vec::new();
     let mut para: Vec<String> = Vec::new();
     let mut code: Vec<String> = Vec::new();
     let mut in_code = false;
+    let mut open_backticks: usize = 0;
 
     let flush_para = |para: &mut Vec<String>, blocks: &mut Vec<Block>| {
         if !para.is_empty() {
@@ -43,16 +71,19 @@ pub fn parse(body: &str) -> Vec<Block> {
     };
 
     for line in body.lines() {
-        if line.trim_start().starts_with("```") {
-            if in_code {
-                blocks.push(Block::Code {
-                    lines: std::mem::take(&mut code),
-                });
-                in_code = false;
-            } else {
+        if !in_code {
+            if let Some(ticks) = opening_fence(line) {
                 flush_para(&mut para, &mut blocks);
                 in_code = true;
+                open_backticks = ticks;
+                continue;
             }
+        } else if is_closing_fence(line, open_backticks) {
+            blocks.push(Block::Code {
+                lines: std::mem::take(&mut code),
+            });
+            in_code = false;
+            open_backticks = 0;
             continue;
         }
         if in_code {
@@ -529,6 +560,31 @@ mod tests {
             blocks,
             vec![Block::Code {
                 lines: vec!["stuck open".into(), "more".into()]
+            }]
+        );
+    }
+
+    #[test]
+    fn nested_fences_use_backtick_count() {
+        // A 4-backtick outer fence keeps the inner ``` as content. The line
+        // "```rust" has an info string, so it isn't a closer even at 3 ticks.
+        let blocks = parse("````\n```rust\nlet x = 5;\n```\n````");
+        assert_eq!(
+            blocks,
+            vec![Block::Code {
+                lines: vec!["```rust".into(), "let x = 5;".into(), "```".into(),]
+            }]
+        );
+    }
+
+    #[test]
+    fn closing_fence_with_info_string_is_content() {
+        // ```ruby after the opener has trailing text, so it isn't a closer.
+        let blocks = parse("```rust\ncode\n```ruby\n```");
+        assert_eq!(
+            blocks,
+            vec![Block::Code {
+                lines: vec!["code".into(), "```ruby".into()]
             }]
         );
     }
