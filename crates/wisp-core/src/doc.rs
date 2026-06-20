@@ -4,13 +4,13 @@
 //! This is a pragmatic, line-based parse covering the WYSIWYG subset wisp
 //! renders today (headings, paragraphs, bullet items, fenced code). It is not
 //! a full CommonMark tree — inline styling (`**bold**`, `code`, links) and
-//! nested structure arrive with the editor (M5) and, for export, flux-md. The
-//! note's Markdown source stays the source of truth; this is a derived view,
-//! cheap to recompute.
+//! nested structure arrive with the editor (M5). The note's Markdown source
+//! stays the source of truth; this is a derived view, cheap to recompute.
 //!
-//! Soft-wrapping is intentionally *not* done here: flux-text's Layer-0 shapes
-//! single runs, so a paragraph keeps its source lines and the renderer draws
-//! them as written. Reflow lands when flux-text grows a wrapping layer.
+//! Soft-wrapping is intentionally *not* done here: `flux::text`'s Layer-0
+//! shapes single runs, so a paragraph keeps its source lines and the renderer
+//! draws them as written. Reflow lands when `flux::text` grows a wrapping
+//! layer.
 
 /// One renderable block.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -46,7 +46,7 @@ GitHub Actions runs two tracks on every push and pull request (see
 | Track | Coverage | Needs |
 |-------|----------|-------|
 | `core` | `cargo fmt --check`, `cargo clippy -p wisp-core`, `cargo test -p wisp-core`, `cargo doc -p wisp-core` | Rust toolchain only — no flux, no Vulkan. Fast feedback for model/store/editor changes. |
-| `full` | `cargo build/clippy/test --workspace` plus the headless render smoke test | The full flux + Vulkan + FreeType / HarfBuzz / Wayland and X11 stack. Built against a sibling flux checkout via Clang 19. Software Vulkan via lavapipe so no GPU is required. `continue-on-error: true` while the flux pin stabilises. |
+| `full` | `cargo build/clippy/test --workspace` plus the headless render smoke test | The full flux + Vulkan + FreeType / HarfBuzz / Wayland stack. Built against a sibling flux checkout via Clang 19. Software Vulkan via lavapipe so no GPU is required. `continue-on-error: true` while the flux pin stabilises. |
 
 The `full` track uses lavapipe (Mesa's software Vulkan) so it can run on
 CI runners without a discrete GPU.
@@ -91,7 +91,7 @@ configuration and run the relevant wisp command against that build directory.
 
 To verify rendering changes by eye, run a headless render and open the PNG, or
 run the window (`cargo run -p wisp-app`) on a Linux desktop with a Vulkan
-device (Wayland or X11). The window and headless paths share one page
+device (Wayland). The window and headless paths share one page
 painter, so a correct PNG implies a correct window frame.
 
 ## See Also

@@ -24,7 +24,7 @@ the gear is pushed to the bottom edge and the navigation icons sit at the top.
 
 ## Note-list panel
 
-The collapsible column to the right of the strip (`PANEL_W` = 210 px), shown
+The collapsible column to the right of the strip (`PANEL_W` = 232 px), shown
 only when `expanded`. It paints a panel background distinct from the strip and
 editor region, then renders a compact title row (`NOTES` for the note list or
 `SEARCH` for quick-filter mode). The note-list body contains three
@@ -62,7 +62,7 @@ already shown, while the palette is a `Ctrl+P` modal over *all* notes.
 ## Settings page
 
 The main-region content when `View::Settings` is active. Built by
-`settings_page`, it groups preferences under labeled sections using flux-ui
+`settings_page`, it groups preferences under labeled sections using loom
 widgets:
 
 | Section | Widget | Bound state |
@@ -95,7 +95,7 @@ short context cue.
 
 The right cue is `Ctrl+S save · Ctrl+F find` in the editor and
 `Esc back to editor` in settings. Both labels are kept short because a
-single-row label in flux-ui overflows instead of truncating; a flex spacer
+single-row label in loom overflows instead of truncating; a flex spacer
 absorbs the slack between them.
 
 ## Note palette
@@ -132,7 +132,7 @@ map.
 ## Context menu
 
 `ContextMenuState` is a right-click menu over a sidebar note row, rendered as a
-flux-ui **overlay** anchored at the row's rect. It is a small state machine:
+loom **overlay** anchored at the row's rect. It is a small state machine:
 
 | State | `target` | `editing` | Shown |
 |-------|----------|-----------|-------|
@@ -145,7 +145,7 @@ title; the row shows a caret, IME pre-edit text, and an Enter/Esc hint. Enter
 commits through the host (empty text clears the alias). `Close` pushes
 `Action::CloseWorkingNote(id)` from Working rows only. `Trash` pushes
 `Action::TrashNote(id)`. The overlay's open/close lifecycle is owned by chrome
-via `Frame::overlay_open` / `overlay_close` keyed `CTX_MENU_ID`; flux-ui
+via `Frame::overlay_open` / `overlay_close` keyed `CTX_MENU_ID`; loom
 auto-dismisses it on click-outside, which chrome detects and resyncs from.
 Aliases themselves are documented in
 [ADR-0005](../../adr/0005-aliases-sidecar.md).

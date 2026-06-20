@@ -6,8 +6,8 @@ but library APIs and the UI may change between minor versions.
 ## Preconditions
 
 - The working tree is clean and on the default branch.
-- A sibling `flux` checkout is built (see [Setup](setup.md)) and the flux
-  versions wisp pins are tagged.
+- Sibling `flux` and `loom` checkouts are built (see [Setup](setup.md)) and
+  the versions wisp pins are tagged.
 - `cargo build` and `cargo test` pass, and CI is green on all platforms.
 
 ## Versioning and changelog
@@ -30,45 +30,48 @@ cargo run -p wisp-app -- --png scratch/release-check.png
 The `--png` render is a smoke check that the flux pipeline links and runs in
 the release profile.
 
-## Distributable binaries (linking installed flux)
+## Distributable binaries (linking installed flux + loom)
 
 The default `cargo build` bakes an rpath into the binary that points at the
-local flux `build-rs` directories (so a dev checkout "just runs"). That binary
-will not load `libflux*.so` on any other machine. For a distributable build,
-install flux into a system prefix first, then build with the two release flags
-so neither wisp nor the flux `-sys` crates emit a dev-tree rpath:
+sibling `build/` directories (so a dev checkout "just runs"). That binary
+will not load `libflux.so` / `libloom.so` on any other machine. For a
+distributable build, install flux and loom into a system prefix first, then
+build with the release flags so neither wisp nor the `-sys` crates emit a
+dev-tree rpath:
 
 ```bash
-# 1. Install the flux stack into a prefix (once, per flux revision wisp pins).
-#    Order matters: core → text → ui → md (each depends on the previous).
+# 1. Install flux and loom into a prefix (once, per revision wisp pins).
+#    loom depends on flux, so install flux first.
 PREFIX=/usr/local   # or /usr, or a staging dir for packaging
-for d in core text ui md; do
-  meson setup ../flux/$d ../flux/$d/build-install --prefix="$PREFIX"
-  meson compile   -C ../flux/$d/build-install
-  meson install   -C ../flux/$d/build-install
-done
+meson setup --prefix="$PREFIX" ../flux/build
+meson compile -C ../flux/build && meson install -C ../flux/build
+meson setup --prefix="$PREFIX" ../loom/build
+meson compile -C ../loom/build && meson install -C ../loom/build
 
-# 2. Build wisp against the installed flux. PKG_CONFIG_PATH lets pkg-config
-#    find flux.pc (only needed for non-standard prefixes like /opt or a
-#    staging dir; /usr and /usr/local are searched by default).
+# 2. Build wisp against the installed libraries. PKG_CONFIG_PATH lets
+#    pkg-config find flux.pc / loom.pc (only needed for non-standard
+#    prefixes like /opt or a staging dir; /usr and /usr/local are searched
+#    by default).
 PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig" \
-WISP_RELEASE=1 FLUX_USE_INSTALLED=1 \
+WISP_RELEASE=1 FLUX_USE_INSTALLED=1 LOOM_USE_INSTALLED=1 \
   cargo build --release -p wisp-app
 ```
 
 - `WISP_RELEASE=1` makes wisp's own `build.rs` skip its dev-tree rpath.
-- `FLUX_USE_INSTALLED=1` makes every flux `-sys` build script ignore the
-  sibling build trees and link the system-installed flux via pkg-config, with
-  no rpath baked in. (It's also chosen automatically when the build trees are
-  absent, so a clean build environment needs no flag.)
+- `FLUX_USE_INSTALLED=1` / `LOOM_USE_INSTALLED=1` make each `-sys` build
+  script ignore the sibling build trees and link the system-installed
+  libraries via pkg-config, with no rpath baked in. (They are also chosen
+  automatically when the build trees are absent, so a clean build
+  environment needs no flag.)
 
-The resulting binary resolves `libflux*.so` through the loader's standard
-search path (`ldconfig` for `/usr`/`/usr/local`; a packaging step can set a
-fixed install rpath/runpath via its own tooling). Verify with:
+The resulting binary resolves `libflux.so` / `libloom.so` through the
+loader's standard search path (`ldconfig` for `/usr`/`/usr/local`; a
+packaging step can set a fixed install rpath/runpath via its own tooling).
+Verify with:
 
 ```bash
 readelf -d target/release/wisp | rg -i 'rpath|runpath'   # expect nothing
-ldd target/release/wisp | rg flux                         # resolves to $PREFIX
+ldd target/release/wisp | rg 'flux|loom'                 # resolves to $PREFIX
 ```
 
 ## Artifacts

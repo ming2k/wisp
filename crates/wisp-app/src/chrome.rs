@@ -1,14 +1,14 @@
 //! The app chrome — a VS Code-style collapsible sidebar and a settings page —
-//! built with flux-ui (immediate mode) on top of the same flux canvas the
+//! built with loom (immediate mode) on top of the same flux canvas the
 //! editor paints into.
 //!
-//! flux-ui owns the sidebar (an always-visible activity strip plus a note-list
+//! loom owns the sidebar (an always-visible activity strip plus a note-list
 //! panel toggled from the notes icon) and the settings page; wisp's own page
 //! painter draws the document into the region to the right (see
 //! [`crate::page`]). The split is by fixed widths so the app knows the editor's
-//! origin without querying flux-ui's layout: [`sidebar_width`].
+//! origin without querying loom's layout: [`sidebar_width`].
 
-use flux_ui::{Align, Color, Frame, Icon, LayoutOpts, OverlayOpts, Rect, TextBuf, Theme};
+use loom::{Align, Color, Frame, Icon, LayoutOpts, OverlayOpts, Rect, TextBuf, Theme};
 
 use std::collections::HashMap;
 
@@ -20,17 +20,18 @@ use crate::page::Highlight;
 /// Width of the always-visible activity strip, logical pixels.
 pub const STRIP_W: f32 = 48.0;
 /// Width of the note-list panel shown when the sidebar is expanded.
-pub const PANEL_W: f32 = 210.0;
+pub const PANEL_W: f32 = 232.0;
 /// Height of the bottom status bar in the editor view. The editor's
 /// viewport is shortened by this so the bar never overlaps the page.
 ///
-/// flux-ui labels currently paint with the theme's built-in 8px text inset,
+/// loom labels currently paint with the theme's built-in 8px text inset,
 /// so this must be tall enough for 11px status text plus that inset.
 pub const STATUS_BAR_H: f32 = 30.0;
-const PANEL_PAD: f32 = 8.0;
-const PANEL_ROW_GAP: f32 = 4.0;
-const PANEL_TITLE_H: f32 = 38.0;
-const SEARCH_FIELD_W: f32 = 152.0;
+const PANEL_PAD: f32 = 12.0;
+const PANEL_ROW_GAP: f32 = 6.0;
+const PANEL_GROUP_GAP: f32 = 10.0;
+const PANEL_TITLE_H: f32 = 44.0;
+const SEARCH_FIELD_W: f32 = 168.0;
 const NOTE_ROW_INDENT: f32 = 14.0;
 const NOTE_ROW_W: f32 = PANEL_W - PANEL_PAD * 2.0 - NOTE_ROW_INDENT;
 
@@ -105,12 +106,13 @@ pub fn chrome_theme(dark: bool) -> Theme {
 }
 
 fn chrome_surfaces(theme: Theme) -> ChromeSurfaces {
-    let panel = theme.bg();
-    let strip = if theme.is_dark() {
-        shift_color(panel, -8)
-    } else {
-        Color::rgba(0xff, 0xff, 0xff, 0xff)
-    };
+    // Keep the sidebar surfaces close enough that the strip and panel read as
+    // one piece of chrome, while the strip remains identifiable by the icon
+    // column. Stronger deltas create a visible gutter between the two columns.
+    let bg = theme.bg();
+    let (panel_delta, strip_delta) = if theme.is_dark() { (-4, -8) } else { (4, -3) };
+    let panel = shift_color(bg, panel_delta);
+    let strip = shift_color(bg, strip_delta);
     ChromeSurfaces { strip, panel }
 }
 
@@ -179,7 +181,7 @@ impl NoteRow {
 }
 
 /// Note-search palette state. Lives on `ChromeState` so the build closure can
-/// paint it as a flux-ui overlay without poking the store itself.
+/// paint it as a loom overlay without poking the store itself.
 pub struct PaletteState {
     pub open: bool,
     pub query: String,
@@ -236,10 +238,14 @@ impl SidebarSearch {
         self.focused = true;
     }
 
+    #[allow(dead_code)]
     pub fn blur(&mut self) {
         self.focused = false;
     }
+}
 
+#[allow(dead_code)]
+impl SidebarSearch {
     pub fn is_focused(&self) -> bool {
         self.focused
     }
@@ -347,7 +353,7 @@ pub struct ContextMenuState {
     /// scope that opens/renders the overlay) so the hashed overlay id matches.
     pub close_overlay: bool,
     /// Set when a sidebar row right-click has requested a fresh overlay open.
-    /// This distinguishes a deliberate open from flux-ui's click-outside
+    /// This distinguishes a deliberate open from loom's click-outside
     /// dismissal, which otherwise leaves `target` set until chrome resyncs.
     pub open_overlay: bool,
 }
@@ -380,6 +386,7 @@ impl ContextMenuState {
         self.target.is_some() && self.editing
     }
 
+    #[allow(dead_code)]
     pub fn is_composing(&self) -> bool {
         self.is_editing() && !self.preedit.is_empty()
     }
@@ -420,16 +427,19 @@ impl ContextMenuState {
         self.close_overlay = true;
     }
 
+    #[allow(dead_code)]
     pub fn set_preedit(&mut self, text: String, caret: Option<(usize, usize)>) {
         self.preedit = text;
         self.preedit_caret = caret;
     }
 
+    #[allow(dead_code)]
     pub fn clear_preedit(&mut self) {
         self.preedit.clear();
         self.preedit_caret = None;
     }
 
+    #[allow(dead_code)]
     pub fn commit_preedit(&mut self, text: &str) {
         self.buf.push_str(text);
         self.clear_preedit();
@@ -447,7 +457,7 @@ impl Default for ContextMenuState {
 /// `apply_action(CloseWorkingNote)` when the targeted Working note is dirty.
 ///
 /// The dialog is a true modal: the overlay layer is sized to the whole window
-/// (see `build_confirm_dialog`) so flux-ui eclipses all base widgets and there
+/// (see `build_confirm_dialog`) so loom eclipses all base widgets and there
 /// is no click-outside dismissal — the user must pick a button (or press Esc,
 /// handled by the host, which cancels).
 pub struct ConfirmCloseState {
@@ -753,7 +763,7 @@ pub struct ChromeState<'a> {
     pub char_count: usize,
     pub palette: &'a mut PaletteState,
     pub sidebar_search: &'a mut SidebarSearch,
-    /// Persistent edit buffer for the sidebar search field. flux-ui's
+    /// Persistent edit buffer for the sidebar search field. loom's
     /// textfield owns the cursor/selection and edits this in place across
     /// frames; the host feeds keystrokes/IME via the per-frame `Input`.
     pub sidebar_search_buf: &'a mut TextBuf,
@@ -907,7 +917,7 @@ pub fn build(f: &mut Frame, st: &mut ChromeState<'_>) {
 
         // --- context menu overlay (drawn last so it sits on top) -----------
         // `build_context_menu` gates itself on `overlay_is_open`, so calling
-        // it unconditionally lets it resync chrome state when flux-ui
+        // it unconditionally lets it resync chrome state when loom
         // auto-dismissed the overlay (click-outside).
         build_context_menu(f, st);
 
@@ -951,7 +961,7 @@ fn build_notes_panel(f: &mut Frame, st: &mut ChromeState<'_>) {
                     }
                 });
 
-                f.separator();
+                f.spacer(PANEL_GROUP_GAP);
                 f.collapsing("HISTORY", |f| {
                     if st.history_notes.is_empty() {
                         sidebar_child_label(f, "No saved history");
@@ -975,7 +985,7 @@ fn build_notes_panel(f: &mut Frame, st: &mut ChromeState<'_>) {
                     }
                 });
 
-                f.separator();
+                f.spacer(PANEL_GROUP_GAP);
                 f.collapsing("TRASH", |f| {
                     if st.trash_notes.is_empty() {
                         sidebar_child_label(f, "Trash is empty");
@@ -1000,7 +1010,7 @@ fn build_notes_panel(f: &mut Frame, st: &mut ChromeState<'_>) {
 /// on dirty rows; History notes follow, deduped against Working so a note in
 /// the window's working set doesn't appear twice.
 ///
-/// flux-ui's textfield owns the editing (cursor, selection, IME preedit); the
+/// loom's textfield owns the editing (cursor, selection, IME preedit); the
 /// host forwards keystrokes/IME to it each frame via the `Input`. Chrome reads
 /// the buffer back to filter the list.
 fn build_search_panel(f: &mut Frame, st: &mut ChromeState<'_>) {
@@ -1132,7 +1142,7 @@ fn panel_title(f: &mut Frame, title: &str) {
 }
 
 /// The note-switcher panel. Drawn inline at the top of the main region (a
-/// modal-like floating layer would require flux-ui overlay plumbing; an
+/// modal-like floating layer would require loom overlay plumbing; an
 /// inline panel keeps the input model in wisp's hands and still reads as a
 /// command palette).
 fn build_palette(f: &mut Frame, st: &mut ChromeState<'_>) {
@@ -1169,7 +1179,7 @@ fn build_palette(f: &mut Frame, st: &mut ChromeState<'_>) {
 /// region column so the chrome's layout naturally reserves space for it;
 /// the page painter's viewport is shortened by [`STATUS_BAR_H`] to match.
 ///
-/// The text is intentionally short: a single row in flux-ui overflows
+/// The text is intentionally short: a single row in loom overflows
 /// instead of truncating when its content exceeds the column width, so we
 /// keep the left and right labels each well under half a typical window
 /// and let the flex spacer absorb the slack.
@@ -1218,7 +1228,7 @@ fn build_status_bar(f: &mut Frame, st: &mut ChromeState<'_>) {
                 &LayoutOpts {
                     gap: 8.0,
                     pad: 0.0,
-                    cross: flux_ui::Align::Center,
+                    cross: loom::Align::Center,
                     ..Default::default()
                 },
                 |f| {
@@ -1292,7 +1302,7 @@ fn build_find_bar(f: &mut Frame, st: &mut ChromeState<'_>) {
 /// Render one borderless selectable row. Returns `true` on left-click (so the
 /// caller can open the note). Right-click opens the context menu overlay in
 /// place: chrome owns the overlay lifecycle (open via [`Frame::overlay_open`],
-/// dismissed by flux-ui's click-outside / the host's Escape handler).
+/// dismissed by loom's click-outside / the host's Escape handler).
 fn sidebar_note_row(
     f: &mut Frame,
     st: &mut ChromeState<'_>,
@@ -1322,13 +1332,13 @@ fn sidebar_note_row(
         f.size_next(NOTE_ROW_W, 0.0);
         clicked = f.selectable(label, selected);
         // `f.response()` carries the *just-built* selectable's interaction
-        // flags, including `right_clicked`. flux-ui fires it on the release
+        // flags, including `right_clicked`. loom fires it on the release
         // edge inside the row's prev-frame rect.
         let r = f.response();
         if r.right_clicked {
             // Record the target and anchor; the actual overlay_open happens
             // in `build_context_menu` so the overlay id is hashed in the same
-            // scope where the overlay is rendered (flux-ui ids are scoped).
+            // scope where the overlay is rendered (loom ids are scoped).
             st.context_menu.open(id, r.rect, source);
         }
     });
@@ -1398,21 +1408,21 @@ pub const CTX_MENU_ID: &str = "note-context-menu";
 /// Single-instance. Exposed so the host can close it outside the frame.
 pub const CONFIRM_DIALOG_ID: &str = "wisp-confirm-close";
 
-/// Render the right-click context menu as a flux-ui overlay. The overlay is
+/// Render the right-click context menu as a loom overlay. The overlay is
 /// anchored at `context_menu.anchor` (the row's rect) and shows Alias / Trash.
 ///
 /// Open/close is owned by chrome via [`Frame::overlay_open`] /
-/// [`Frame::overlay_close`]; flux-ui dismisses the overlay automatically on
+/// [`Frame::overlay_close`]; loom dismisses the overlay automatically on
 /// click-outside, which we detect here to resync `context_menu`. The host
 /// handles `Escape` (closing the overlay) and the editing keystrokes (since
-/// wisp routes keyboard input itself, not through flux-ui's textfield).
+/// wisp routes keyboard input itself, not through loom's textfield).
 fn build_context_menu(f: &mut Frame, st: &mut ChromeState<'_>) {
-    // Open only for an explicit sidebar-row right-click. If flux-ui closed
+    // Open only for an explicit sidebar-row right-click. If loom closed
     // the overlay via click-outside, `target` may still be set at the start
     // of the next frame; blindly reopening here would undo that dismissal.
     if st.context_menu.open_overlay {
         if st.context_menu.is_open() && !f.overlay_is_open(CTX_MENU_ID) {
-            // Open the overlay from the same scope that renders it. flux-ui's
+            // Open the overlay from the same scope that renders it. loom's
             // overlay id is `hash(id_stack.top, CTX_MENU_ID)`, so
             // `overlay_open` and `overlay` must be called under the same
             // scope to address the same slot.
@@ -1430,7 +1440,7 @@ fn build_context_menu(f: &mut Frame, st: &mut ChromeState<'_>) {
         return;
     }
 
-    // If flux-ui dismissed the overlay (click-outside) but our state still
+    // If loom dismissed the overlay (click-outside) but our state still
     // thinks it's open, resync so the next right-click starts clean.
     if !overlay_open {
         if st.context_menu.is_open() {
@@ -1438,7 +1448,7 @@ fn build_context_menu(f: &mut Frame, st: &mut ChromeState<'_>) {
         }
         return;
     }
-    // Overlay is open in flux-ui — make sure our state matches. (Can happen
+    // Overlay is open in loom — make sure our state matches. (Can happen
     // if `context_menu.close()` ran on this frame but the overlay was still
     // open from a prior frame.)
     if !st.context_menu.is_open() {
@@ -1450,7 +1460,7 @@ fn build_context_menu(f: &mut Frame, st: &mut ChromeState<'_>) {
     let opts = OverlayOpts {
         gap: 2.0,
         pad: 4.0,
-        cross: flux_ui::Align::Stretch,
+        cross: loom::Align::Stretch,
         bg: f.theme().bg(),
         border: f.theme().border(),
         border_width: 1.0,
@@ -1492,7 +1502,7 @@ fn build_context_menu(f: &mut Frame, st: &mut ChromeState<'_>) {
 
 /// Render the "save changes before closing?" confirm dialog as a centred modal
 /// overlay. The overlay layer is forced to the full window size (a transparent
-/// dimming backdrop) so flux-ui eclipses every base widget: the user can't
+/// dimming backdrop) so loom eclipses every base widget: the user can't
 /// interact with the sidebar/editor while the dialog is up, and there's no
 /// click-outside dismissal — only the three buttons (or Esc on the host, which
 /// cancels) close it.
@@ -1504,7 +1514,7 @@ fn build_confirm_dialog(f: &mut Frame, st: &mut ChromeState<'_>) {
         st.confirm_close.open_overlay = false;
     }
 
-    // If flux-ui closed the overlay (shouldn't happen for a full-window layer,
+    // If loom closed the overlay (shouldn't happen for a full-window layer,
     // but be defensive) but our state still thinks it's open, resync.
     if !f.overlay_is_open(CONFIRM_DIALOG_ID) {
         if st.confirm_close.is_open() {

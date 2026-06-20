@@ -1,6 +1,6 @@
 # Theming
 
-flux-ui renders from a **token set** — a `Theme` value that carries colours,
+loom renders from a **token set** — a `Theme` value that carries colours,
 sizes, and radii. wisp does not pick colours per widget; it selects one of two
 built-in sets and tunes two shape tokens, then every widget inherits the
 result.
@@ -8,7 +8,7 @@ result.
 ## The two themes
 
 wisp tracks the user choice as `Settings::dark` (a boolean). Each frame,
-`chrome_theme(dark)` resolves it to a flux-ui `Theme`:
+`chrome_theme(dark)` resolves it to a loom `Theme`:
 
 ```text
 Theme::light()  when dark == false   (also the Default)
@@ -31,7 +31,7 @@ widget:
 | Border width | 1.0 logical px | `Theme::with_border_width` |
 
 These apply to every rounded/bordered control — buttons, checkboxes, radios,
-the overlay panels — because flux-ui reads them from the active theme at draw
+the overlay panels — because loom reads them from the active theme at draw
 time.
 
 ## Colour tokens
@@ -66,4 +66,4 @@ render `Theme` and produces two alpha levels of `accent()`:
 
 Both flow to the page painter as `Highlight` ranges, so the editor — not the
 chrome — paints them over the document. The render theme is separate from the
-flux-ui theme; see the [API reference](../../reference/api.md) for `wisp_render::Theme`.
+loom theme; see the [API reference](../../reference/api.md) for `wisp_render::Theme`.

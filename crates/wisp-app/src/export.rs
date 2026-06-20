@@ -4,10 +4,9 @@
 //!   plain Markdown on disk, so this is a copy-out.
 //! - **HTML**: a self-contained document via [`wisp_core::to_html`].
 //! - **PDF**: the note is rendered to pixels (offscreen flux surface) and
-//!   embedded in a one-page PDF via [`printpdf`]. Higher-fidelity layout via
-//!   flux-md is a future switch.
-//!
-//! These are headless paths: no window, no event loop.
+//!   embedded in a one-page PDF via [`printpdf`].
+//!   
+//!   These are headless paths: no window, no event loop.
 
 use std::fs;
 use std::io::BufWriter;

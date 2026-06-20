@@ -25,8 +25,8 @@ pub const MIN_LINE_HEIGHT: f32 = 1.0;
 pub const MAX_LINE_HEIGHT: f32 = 2.0;
 
 /// Default / bounds for the maximum editor text-column width, logical pixels.
-/// The column is centred within the window when the window is wider than this;
-/// narrower windows use their full width.
+/// Wide windows cap the column width and keep it near the sidebar; narrower
+/// windows use their full width.
 pub const DEFAULT_PAGE_WIDTH: f32 = 720.0;
 pub const MIN_PAGE_WIDTH: f32 = 480.0;
 pub const MAX_PAGE_WIDTH: f32 = 1600.0;

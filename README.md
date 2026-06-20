@@ -1,7 +1,7 @@
 # wisp
 
 A what-you-see-is-what-you-get note-taking app built in Rust on the
-[flux](../flux) graphics stack.
+[flux](../flux) / [loom](../loom) graphics stack.
 
 ## What It Is
 
@@ -16,18 +16,18 @@ while they think.
 
 ## Quick Start
 
-wisp links the flux C libraries, so build a sibling `../flux` checkout once,
-then run wisp. Full prerequisites are in [Setup](docs/dev/setup.md).
+wisp links the C libraries from sibling `flux` and `loom` checkouts, so build
+each once, then run wisp. Full prerequisites are in [Setup](docs/dev/setup.md).
 
 ```bash
-# Build flux (once)
-cd ../flux/core && meson setup build-rs -Dexamples=false -Dtests=false \
-  && meson compile -C build-rs
-cd ../text && PKG_CONFIG_PATH="$PWD/../core/build-rs/meson-uninstalled" \
-  meson setup build-rs -Dshaping=fthb && meson compile -C build-rs
+# Build flux (once) — Vulkan + canvas + text in one library since v0.1
+cd ../flux && meson setup build -Dshaping=fthb && meson compile -C build
+
+# Build loom (once) — the UI engine (formerly flux-ui)
+cd ../loom && meson setup build && meson compile -C build
 
 # Run wisp
-cd ../../wisp
+cd ../wisp
 cargo run -p wisp-app                          # open the editor window
 cargo run -p wisp-app -- --png scratch/a.png   # or render a note headlessly
 ```

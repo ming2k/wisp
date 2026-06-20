@@ -61,6 +61,9 @@ versions.
   strip and panel background layers so the activity strip, panel, and editor
   region read as separate areas. Collapsible section headers now sit on the
   panel surface at rest and only lift on hover.
+- **Roomier editor chrome.** The sidebar panel is wider with consistent
+  group spacing, and wide editor windows keep the document column closer to
+  the sidebar instead of centring it across all available space.
 - **Sidebar search view.** The activity strip's new search icon (below the
   notes icon) is a second tab for the sidebar panel: click it to switch the
   panel from the notes list (Working/History) to a search-box view. Type to

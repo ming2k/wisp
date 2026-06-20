@@ -173,13 +173,13 @@ line is still honoured on load and maps onto `theme`.
 Implements `Copy`, `PartialEq`, and `Default`. `ThemeMode`, `StartupMode`,
 and `FontFamily` implement `Copy`, `Default`, `PartialEq`, and `Eq`.
 
-The body family is mapped onto a flux-text family at the render seam
+The body family is mapped onto a `flux::text` family at the render seam
 (`wisp_render::Family`); fenced code always renders monospace regardless of
 the chosen body family.
 
 ## `wisp-render`
 
-Re-exports the `flux` and `flux_text` crates, so flux's own types are
+Re-exports the `flux` crate, so flux's own types are
 reachable as `wisp_render::flux::*` (for example `wisp_render::flux::Format`,
 the pixel format enum).
 
@@ -201,16 +201,16 @@ the pixel format enum).
 
 | Item | Signature | Notes |
 |------|-----------|-------|
-| `TextEngine::new` | `fn(&flux::Device) -> Result<TextEngine, Box<dyn Error>>` | Pairs a flux-text context with a per-frame arena |
+| `TextEngine::new` | `fn(&flux::Device) -> Result<TextEngine, Box<dyn Error>>` | Pairs a `flux::text` context with a per-frame arena |
 | `TextEngine::set_scale` | `fn(&self, f32)` | Device-pixel (HiDPI) scale for measuring; drawing uses the canvas's content scale |
 | `TextEngine::frame_reset` | `fn(&self)` | Reclaim glyph scratch; call once per frame |
 | `TextEngine::measure` | `fn(&self, &str, &Style) -> Metrics` | Shaped extent, logical pixels |
 | `TextEngine::draw` | `fn(&self, &flux::Canvas, f32, f32, &str, &Style)` | Paint a run at a top-left position |
-| `TextEngine::shaper` | `fn(&self) -> &flux_text::Text` | Underlying context for caret mapping |
+| `TextEngine::shaper` | `fn(&self) -> &flux::text::Text` | Underlying context for caret mapping |
 | `style` | `fn(f32, Rgba) -> Style` | Build a `Style` from a size and colour |
 | `headless_device` | `fn() -> Result<flux::Device, flux::Error>` | A headless flux device for offscreen rendering |
 
-`Style`, `Metrics`, and `XRange` are re-exported from `flux_text`.
+`Style`, `Metrics`, and `XRange` are re-exported from `flux::text`.
 
 ### Images
 

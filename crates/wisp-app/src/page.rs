@@ -25,7 +25,7 @@ pub struct Preedit<'a> {
 }
 
 /// Left/right text margin, logical pixels.
-pub const MARGIN: f32 = 56.0;
+pub const MARGIN: f32 = 40.0;
 
 /// Default body text size, logical pixels (see `wisp_core::settings`).
 pub const BODY_PX: f32 = 17.0;
@@ -117,9 +117,12 @@ struct Styled<'a> {
 pub struct PageMetrics {
     /// Total content height — the y just past the last line.
     pub content_height: f32,
-    /// Absolute y of the caret's line top, if a caret was drawn.
+    /// Absolute y of the caret's line top, if a caret was drawn. Used by
+    /// the deferred caret-auto-scroll-into-view logic.
+    #[allow(dead_code)]
     pub caret_y: Option<f32>,
     /// Height of the caret's line.
+    #[allow(dead_code)]
     pub caret_h: f32,
 }
 
@@ -487,6 +490,7 @@ pub fn paint_note(
             } else {
                 (sl.display, x, sl.marker_len)
             };
+            let sel_h = layout.text_h(engine, &sl.style);
             for hl in highlights
                 .iter()
                 .filter(|h| h.lo < line_end && h.hi > start)
@@ -498,7 +502,7 @@ pub fn paint_note(
                     start,
                     hl_x,
                     y,
-                    lh,
+                    sel_h,
                     hl_marker_len,
                     hl_draw,
                     &sl.style,
@@ -531,7 +535,7 @@ pub fn paint_note(
                     start,
                     sel_x,
                     y,
-                    lh,
+                    layout.text_h(engine, &sl.style),
                     sel_marker_len,
                     sel_draw,
                     &sl.style,
@@ -682,7 +686,7 @@ pub fn paint_note(
 
 /// Paint the selection highlight for the source range `[lo, hi)` on a single
 /// line. `raw`/`start`/`marker_len`/`display` come from the line's
-/// classification; `x`/`y`/`lh` are its pixel position and line height.
+/// classification; `x`/`y`/`h` are its pixel position and highlight height.
 #[allow(clippy::too_many_arguments)]
 fn paint_line_selection(
     canvas: &flux::Canvas,
@@ -691,7 +695,7 @@ fn paint_line_selection(
     start: usize,
     x: f32,
     y: f32,
-    lh: f32,
+    h: f32,
     marker_len: usize,
     display: &str,
     st: &Style,
@@ -713,7 +717,7 @@ fn paint_line_selection(
         // a stripped marker prefix, or covers an empty line). Draw a thin bar
         // at the line's left edge so multi-line selections stay continuous.
         let pen_x = engine.shaper().x_for_byte(display, disp_lo, st);
-        canvas.fill_rect(x + pen_x, y, 2.0, lh, color);
+        canvas.fill_rect(x + pen_x, y, 2.0, h, color);
         return;
     }
     for r in engine
@@ -721,7 +725,7 @@ fn paint_line_selection(
         .selection_rects(display, disp_lo, disp_hi, st)
     {
         if r.x1 > r.x0 {
-            canvas.fill_rect(x + r.x0, y, r.x1 - r.x0, lh, color);
+            canvas.fill_rect(x + r.x0, y, r.x1 - r.x0, h, color);
         }
     }
     // Suppress unused-warning when there's nothing else to do with `raw`.
@@ -1180,7 +1184,7 @@ fn draw_inline(
             st.color = theme.muted.to_flux();
         }
         // Wikilinks render in the accent colour so they read as clickable.
-        // (flux-text's `Style` doesn't expose underline yet — once it does,
+        // (`flux::text`'s `Style` doesn't expose underline yet — once it does,
         // we'll add one here for clearer link affordance.)
         if span.link.is_some() {
             st.color = theme.accent.to_flux();
@@ -1366,6 +1370,7 @@ fn paint_code_block_raw(
     let body_px = layout.body_px;
     let st = style(body_px, theme.text).with_family(MONO);
     let lh = layout.lh(engine, &st);
+    let sel_h = layout.text_h(engine, &st);
     let last = block.last_line();
 
     for line_idx in block.open_line..=last {
@@ -1383,7 +1388,7 @@ fn paint_code_block_raw(
                     start,
                     MARGIN,
                     y,
-                    lh,
+                    sel_h,
                     0,
                     raw,
                     &st,
@@ -1405,7 +1410,7 @@ fn paint_code_block_raw(
                 start,
                 MARGIN,
                 y,
-                lh,
+                sel_h,
                 0,
                 raw,
                 &st,

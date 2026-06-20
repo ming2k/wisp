@@ -1,11 +1,12 @@
-//! Text rendering for wisp, over flux-text.
+//! Text rendering for wisp, over `flux::text` (formerly libflux-text, merged
+//! into libflux as the `text` module in flux v0.1).
 //!
-//! [`TextEngine`] bundles a flux-text shaping context with the per-frame arena
+//! [`TextEngine`] bundles a flux text shaping context with the per-frame arena
 //! its glyph quads are allocated from. The render loop calls
 //! [`TextEngine::frame_reset`] once per frame, then [`TextEngine::draw`] for
 //! each run; [`TextEngine::measure`] is available for layout without painting.
 
-pub use flux_text::{Family, Metrics, Style, XRange};
+pub use flux::text::{Family, Metrics, Style, XRange};
 
 use crate::color::Rgba;
 
@@ -15,14 +16,14 @@ const ARENA_BYTES: usize = 1 << 20; // 1 MiB
 
 /// A shaping + drawing context paired with its per-frame scratch arena.
 pub struct TextEngine {
-    text: flux_text::Text,
+    text: flux::text::Text,
     arena: flux::Arena,
 }
 
 impl TextEngine {
     /// Create an engine that uploads its glyph atlas through `device`.
     pub fn new(device: &flux::Device) -> Result<TextEngine, Box<dyn std::error::Error>> {
-        let text = flux_text::Text::new(device)?;
+        let text = flux::text::Text::new(device)?;
         let arena = flux::Arena::with_capacity(ARENA_BYTES)?;
         Ok(TextEngine { text, arena })
     }
@@ -55,13 +56,13 @@ impl TextEngine {
         self.text.draw(canvas, &self.arena, x, y, s, style);
     }
 
-    /// Access the underlying flux-text context for caret/selection mapping.
-    pub fn shaper(&self) -> &flux_text::Text {
+    /// Access the underlying flux text context for caret/selection mapping.
+    pub fn shaper(&self) -> &flux::text::Text {
         &self.text
     }
 }
 
-/// Build a flux-text [`Style`] from a size and a wisp [`Rgba`] colour.
+/// Build a flux text [`Style`] from a size and a wisp [`Rgba`] colour.
 pub fn style(size_px: f32, color: Rgba) -> Style {
     Style::new(size_px, color.to_flux())
 }

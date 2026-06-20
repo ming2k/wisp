@@ -1,6 +1,6 @@
 # UI Widget Reference
 
-Exact lookup for the chrome layout constants and the flux-ui widget surface
+Exact lookup for the chrome layout constants and the loom widget surface
 wisp builds the chrome from. All geometry is in logical pixels. For the
 conceptual treatment, see [User Interface](../explanation/ui/index.md).
 
@@ -11,7 +11,7 @@ Defined in `wisp_app::chrome`.
 | Constant | Value | Meaning |
 |----------|-------|---------|
 | `STRIP_W` | 48.0 | Width of the always-visible activity strip |
-| `PANEL_W` | 210.0 | Width of the note-list panel when expanded |
+| `PANEL_W` | 232.0 | Width of the note-list panel when expanded |
 | `STATUS_BAR_H` | 30.0 | Height of the bottom status bar |
 | `CTX_MENU_ID` | `"note-context-menu"` | Overlay id for the note context menu |
 
@@ -34,9 +34,9 @@ and `chrome::build` consumes it.
 | `ContextMenuState` | Right-click menu and inline alias edit: `target`, `anchor`, `editing`, `buf`, `preedit` |
 | `FindState` | Find/replace: `query`, `replace`, `matches`, `current`, `show_replace` |
 
-## flux-ui widgets
+## loom widgets
 
-All methods on `flux_ui::Frame`, valid only inside the `Ui::frame` build
+All methods on `loom::Frame`, valid only inside the `Ui::frame` build
 closure. Return values are `true` on the frame the interaction fires.
 
 ### Containers
@@ -93,7 +93,7 @@ between frames (for example from a keyboard handler).
 
 ## Theme tokens
 
-`flux_ui::Theme`, constructed with `Theme::light()` / `Theme::dark()` and tuned
+`loom::Theme`, constructed with `Theme::light()` / `Theme::dark()` and tuned
 with `with_*` builders. wisp applies `with_corner_radius(4.0)` and
 `with_border_width(1.0)` in `chrome_theme`.
 
@@ -110,7 +110,7 @@ with `with_*` builders. wisp applies `with_corner_radius(4.0)` and
 
 ## Icons
 
-`flux_ui::Icon` (`#[non_exhaustive]`), used by `icon`, `icon_button`, and
+`loom::Icon` (`#[non_exhaustive]`), used by `icon`, `icon_button`, and
 `icon_button_active`. wisp uses these in the activity strip:
 
 | Variant | Used for |

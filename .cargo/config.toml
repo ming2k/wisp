@@ -1,11 +1,15 @@
-# wisp builds against a sibling flux checkout. flux's Rust bindings probe the
-# meson *uninstalled* pkg-config in $FLUX_BUILD_DIR; we point at a dedicated
-# build dir (`build-rs`) so we never disturb flux's own `build/`.
+# wisp builds against sibling flux + loom + weave checkouts (split-repo layout
+# since flux v0.1 — formerly a single flux monorepo with core/text/ui subdirs).
 #
-# If you relocate flux, update this path (must be absolute for the build
-# script's pkg-config probe).
+# Each `-sys` crate probes its library's meson *uninstalled* pkg-config file
+# in the build dir, so we link the freshly-built C libraries directly with no
+# `meson install` step. weave-sys also reads LOOM_BUILD_DIR and FLUX_BUILD_DIR
+# so its `Requires: loom >= 0.1.0` (and loom's `Requires: flux >= 0.1.0`)
+# resolve to the matching freshly-built libraries, not any stale system copy.
+#
+# If you relocate a checkout, update these paths together with the hardcoded
+# rpath dirs in `crates/wisp-app/build.rs`.
 [env]
-FLUX_BUILD_DIR = { value = "../flux/core/build-rs", relative = true, force = true }
-FLUX_TEXT_BUILD_DIR = { value = "../flux/text/build-rs", relative = true, force = true }
-FLUX_UI_BUILD_DIR = { value = "../flux/ui/build-rs", relative = true, force = true }
-FLUX_MD_BUILD_DIR = { value = "../flux/md/build-rs", relative = true, force = true }
+FLUX_BUILD_DIR = { value = "../flux/build", relative = true, force = true }
+LOOM_BUILD_DIR = { value = "../loom/build", relative = true, force = true }
+WEAVE_BUILD_DIR = { value = "../weave/build", relative = true, force = true }

@@ -2,13 +2,12 @@
 //!
 //! This crate re-exports flux's RAII handles (device, surface, canvas, …) and
 //! adds wisp-specific drawing on top: a colour palette, a theme, and block
-//! painters. As wisp grows it gains a glyph-run cache backed by flux-text.
+//! painters. As wisp grows it gains a glyph-run cache backed by `flux::text`.
 //!
 //! It deliberately knows nothing about the document *model* (that is
 //! `wisp-core`); it only knows how to turn geometry + text into pixels.
 
 pub use flux;
-pub use flux_text;
 
 mod color;
 mod image;

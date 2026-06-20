@@ -9,9 +9,13 @@ license = "GPL-3.0-or-later"
 rust-version = "1.80"
 
 [workspace.dependencies]
-# flux graphics stack (sibling checkout, in active development).
-flux = { path = "../flux/core/bindings/rust/flux" }
-flux-text = { path = "../flux/text/bindings/rust/flux-text" }
+# flux graphics stack — split repos (sibling checkouts, in active development):
+#   L1 flux   → ../flux   (rendering engine + text, single library since v0.1)
+#   L2 loom   → ../loom   (immediate-mode UI engine, formerly flux-ui)
+#   L3 weave  → ../weave  (application toolkit: window, event loop, a11y)
+flux = { path = "../flux/crates/flux" }
+loom = { path = "../loom/crates/loom" }
+weave = { path = "../weave/crates/weave" }
 
 # Cross-crate logging facade. wisp-core logs through `log`; wisp-app installs
 # `env_logger` so `RUST_LOG=wisp=info` (or `=debug`) surfaces everything.

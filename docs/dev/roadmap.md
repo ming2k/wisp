@@ -7,21 +7,22 @@ verified, not a layer left dangling. Status legend: ✅ done · 🚧 in progress
 ## M0 — Foundation ✅
 - Cargo workspace (`wisp-core`, `wisp-render`, `wisp-app`).
 - Architecture + roadmap docs.
-- flux core binding wired in; build reproducible via `FLUX_BUILD_DIR`.
+- flux binding wired in; build reproducible via `FLUX_BUILD_DIR`.
 - Added offscreen surface + `read_pixels` to the safe `flux` crate.
 
 ## M1 — Headless canvas → PNG ✅
 - `wisp-app` renders to an **offscreen** flux surface, reads pixels back,
-  writes a PNG. Full Rust ↔ flux-core pipeline proven with no window.
+  writes a PNG. Full Rust ↔ flux pipeline proven with no window.
 - Basis for pixel-level visual tests.
 
 ## M3 — Text on the canvas ✅
-- Rust bindings for **flux-text** landed in `flux/text/bindings/rust`
-  (`flux-text-sys` + safe `flux-text`).
-- `wisp-render::TextEngine` pairs a flux-text context with a per-frame arena.
+- flux's text module exposed through the safe `flux::text` submodule
+  (`flux/crates/flux/src/text.rs`).
+- `wisp-render::TextEngine` pairs a `flux::text` context with a per-frame
+  arena.
 - Real shaped text renders headlessly: headings, body, code block (see
   `scratch/wisp-note.png`).
-- (Soft-wrapping deferred until flux-text grows a Layer-1 wrapping API.)
+- (Soft-wrapping deferred until `flux::text` grows a Layer-1 wrapping API.)
 
 ## M4 — Document model + store (wisp-core) ✅
 - `Note` (Markdown source-of-truth) + `doc::parse` → flat `Block` model
@@ -38,7 +39,7 @@ verified, not a layer left dangling. Status legend: ✅ done · 🚧 in progress
   wrapped by `flux::Surface::from_vk`.
 - flux swapchain frame loop on screen; resize + HiDPI scale handling.
 - Reuses the M3/M4 page painter; `wisp` opens the window, `wisp --png`
-  renders headlessly. Verified live on Wayland and X11 (see `scratch/wisp-window.png`).
+  renders headlessly. Verified live on Wayland (see `scratch/wisp-window.png`).
 
 ## M5 — WYSIWYG editor ✅
 Done:
@@ -56,7 +57,7 @@ Done:
 - ✅ Mouse click → caret via hit-testing.
 - ✅ Selection: drag, double-click word, triple-click line, `Shift+arrow`
   (incl. `Shift+Ctrl+arrow` word jumps), `Ctrl+A` select-all. Selection is
-  rendered via `flux_text_selection_rects` and is replaced/deleted by
+  rendered via `flux::text::Text::selection_rects` and is replaced/deleted by
   typing/`Backspace`/`Delete`. Word boundaries + selection model are
   unit-tested in `wisp-core`.
 - ✅ Undo/redo (`Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z`): a ring of editor
@@ -65,7 +66,7 @@ Done:
 - ✅ IME pre-edit display: winit's `WindowEvent::Ime` drives an in-line
   preedit string rendered at the caret with an underline + caret bar.
   `window.set_ime_cursor_area` follows the caret so the OS candidate window
-  tracks it. (No flux-text API change was needed — `measure` + `draw` +
+  tracks it. (No `flux::text` API change was needed — `measure` + `draw` +
   `fill_rect` cover it.)
 - ✅ Richer blocks: nested bullets (indent-based), GFM task lists
   (`- [ ]` / `- [x]` with checkbox glyph), blockquotes (left bar + muted
@@ -109,23 +110,19 @@ Done:
   writes the current note. Markdown is the body verbatim; HTML is a
   self-contained document emitted by `wisp_core::to_html` (8 unit tests);
   PDF rasterizes the page offscreen and embeds it via `printpdf`.
-- ✅ flux-md Rust bindings: `flux-md-sys` (bindgen over `<flux/md.h>`) and
-  `flux-md` (safe `Md` renderer with `Theme`) live in
-  `flux/md/bindings/rust/`. They build against the same sibling flux + flux-text
-  `.so` files wisp uses; the flux-text meson bug that blocked them
-  (subproject include propagation) is fixed at `flux/text/meson.build`.
 
 Remaining:
 - ⬜ Code signing / notarisation for macOS distribution; MSI / flatpak for
   Linux distribution.
-- ⬜ Switch PDF export to flux-md for word-wrapped, multi-page output.
+- ⬜ Multi-page word-wrapped PDF export (needs a wrapping layout layer in
+  `flux::text` or in wisp's page painter).
 
 ## Decisions still needed before 1.0
 
 Production-readiness work that requires a product / maintainer call (or
 external credentials) before it can land — captured here so it isn't lost:
 
-- **macOS support (M6).** wisp targets Linux (Wayland + X11). If macOS is ever
+- **macOS support (M6).** wisp targets Linux (Wayland). If macOS is ever
   in scope, `packaging/macos/bundle.sh` would need signing / notarisation and
   MoltenVK bundling — currently it wraps the binary in a `.app` without either.
 - **Linux packaging format.** Choose the distribution format(s): `.deb`,
@@ -140,11 +137,14 @@ external credentials) before it can land — captured here so it isn't lost:
 No auto-update or telemetry is planned: wisp is a Linux desktop app that
 ships through the OS package manager, which owns updates.
 
-## Flux contributions expected along the way
-These belong in the flux repos, landed as wisp needs them:
-- core: grow the safe `flux` crate (done: offscreen/read_pixels; next: paint,
+## Flux / loom contributions expected along the way
+These belong in the sibling repos, landed as wisp needs them:
+- flux: grow the safe `flux` crate (done: offscreen/read_pixels; next: paint,
   paths, gradients, glyph-run wrappers, image update).
-- text: create the Rust bindings crate; possibly italic + per-run font-family
-  if the editor needs them before flux-text grows them.
-- md: not blocking wisp's editor, but image/table/interaction support there
-  benefits the export path.
+- flux::text: possibly italic + per-run font-family, and a Layer-1 wrapping
+  API the editor can consume for soft-wrapping.
+- loom: widget coverage the chrome still grows on demand (icons, layout
+  helpers, overlay patterns).
+- weave: candidates for incremental adoption in wisp-app are the system
+  colour-scheme watcher (currently wisp reads `gsettings` itself) and the
+  portal file picker (for export / media ingest).

@@ -48,9 +48,9 @@ Any other argument prints a usage message and exits with status 2.
 
 | Variable | Effect |
 |----------|--------|
-| `FLUX_BUILD_DIR` | flux-core meson build dir whose uninstalled pkg-config the bindings probe. Set in `.cargo/config.toml`. |
-| `FLUX_TEXT_BUILD_DIR` | flux-text meson build dir, likewise. |
-| `FLUX_UI_BUILD_DIR` | flux-ui meson build dir, likewise. |
+| `FLUX_BUILD_DIR` | flux meson build dir whose uninstalled pkg-config the bindings probe. Set in `.cargo/config.toml`. |
+| `FLUX_BUILD_DIR` | flux meson build dir, used by flux-sys's dev-mode pkg-config probe. Set by `.cargo/config.toml`; override only if your build tree is elsewhere. |
+| `LOOM_BUILD_DIR` | loom meson build dir, used by loom-sys's dev-mode pkg-config probe. Set by `.cargo/config.toml`; override only if your build tree is elsewhere. |
 | `XDG_DATA_HOME` | Overrides the store location (`$XDG_DATA_HOME/wisp`). Falls back to `~/.local/share/wisp`. |
 
 ## See Also

@@ -1,6 +1,9 @@
 # ADR-0004: wisp owns the flux-text Rust bindings
 
-- Status: Accepted
+- Status: Superseded by [ADR-0007](0007-split-flux-stack.md) — flux-text was
+  merged into `libflux` as the `flux::text` module for flux v0.1, so there is
+  no longer a separate library or `-sys` crate to own. The body below is
+  preserved verbatim as historical record.
 - Date: 2026-06-16
 
 ## Context

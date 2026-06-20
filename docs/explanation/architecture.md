@@ -1,9 +1,9 @@
 # Architecture
 
 wisp is a what-you-see-is-what-you-get note-taking application written in
-Rust. It renders through the flux graphics stack and keeps notes in a
-built-in, auto-managed store so the user never thinks about files. This page
-is the system overview; the sibling pages cover the
+Rust. It renders through the [flux](../flux) / [loom](../loom) graphics stack
+and keeps notes in a built-in, auto-managed store so the user never thinks
+about files. This page is the system overview; the sibling pages cover the
 [rendering pipeline](rendering-pipeline.md), the
 [storage model](storage-model.md), and [the flux stack](flux-stack.md) in
 depth.
@@ -28,13 +28,14 @@ depth.
 
 wisp is a Cargo workspace of three crates with a strict dependency direction:
 `wisp-app` depends on `wisp-render` and `wisp-core`; `wisp-render` depends on
-flux; `wisp-core` depends on nothing graphical.
+flux; `wisp-app` additionally depends on loom for the chrome; `wisp-core`
+depends on nothing graphical.
 
 | Crate | Responsibility | Depends on |
 |-------|----------------|------------|
 | `wisp-core` | Document model, Markdown parsing, editor, and the note store. No GPU. | std only |
-| `wisp-render` | Drawing over flux: colour, theme, text shaping, image upload. | `flux`, `flux-text` |
-| `wisp-app` | The binary: windowing, the frame loop, page layout, the flux-ui chrome (sidebar + settings), input, and save shortcuts. | `wisp-core`, `wisp-render`, `flux-ui` |
+| `wisp-render` | Drawing over flux: colour, theme, text shaping, image upload. | `flux` (incl. `flux::text`) |
+| `wisp-app` | The binary: the weave `Application::run` entry point, the per-frame input routing, the page painter invocation, the chrome build, and the Editor state. | `wisp-core`, `wisp-render`, `loom`, `weave` |
 
 Because `wisp-core` has no graphics dependency, the model, parser, editor, and
 store are fully unit-testable without a GPU and reusable for headless tooling.
@@ -52,13 +53,13 @@ See [Project Layout](../dev/project-layout.md) for the module map.
 Sharing one painter means a correct headless image implies a correct window
 frame. The mechanics are in [Rendering Pipeline](rendering-pipeline.md).
 
-## Why the editor does not just use flux-md
+## Why the editor carries its own render path
 
-flux-md renders Markdown read-only and defers caret, selection, and editing. A
-Typora-style surface needs a caret model, exact hit mapping, and live inline
-styling, so wisp builds its own line-based layout over flux-text and the flux
-canvas. flux-md remains useful for static export and as a styling reference.
-See [The WYSIWYG Editor](wysiwyg-editor.md) for the full boundary and
+A Typora-style surface needs a caret model, exact hit mapping, and live inline
+styling on top of a read-only Markdown renderer. Rather than wire those into a
+separate rendering library, wisp builds its own line-based layout directly
+over `flux::text` and the flux canvas. See
+[The WYSIWYG Editor](wysiwyg-editor.md) for the full boundary and
 [The flux Stack](flux-stack.md).
 
 ## Current limits

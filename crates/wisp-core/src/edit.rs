@@ -352,6 +352,74 @@ impl Editor {
         true
     }
 
+    /// Delete the word before the caret (Ctrl+Backspace). If a selection is
+    /// active, it is deleted instead (same affordance as plain Backspace).
+    /// The word boundary is [`prev_word_start`], which skips any whitespace
+    /// immediately before the caret and then deletes through the previous
+    /// word's trailing edge. Returns whether anything changed.
+    pub fn delete_word_backward(&mut self) -> bool {
+        let sel = self.selection();
+        if let Some((lo, hi)) = sel {
+            if hi > lo {
+                self.begin_op(OpTag::Delete);
+                self.note.body.replace_range(lo..hi, "");
+                self.caret = lo;
+                self.anchor = None;
+                self.goal_col = None;
+                self.touch();
+                return true;
+            }
+        }
+        if self.caret == 0 {
+            return false;
+        }
+        let target = prev_word_start(&self.note.body, self.caret);
+        if target >= self.caret {
+            return false;
+        }
+        self.begin_op(OpTag::Delete);
+        self.note.body.replace_range(target..self.caret, "");
+        self.caret = target;
+        self.anchor = None;
+        self.goal_col = None;
+        self.touch();
+        true
+    }
+
+    /// Delete the word after the caret (Ctrl+Delete). If a selection is
+    /// active, it is deleted instead. The word boundary is
+    /// [`next_word_end`], which skips whitespace immediately after the
+    /// caret and then deletes through the next word's trailing edge.
+    /// Returns whether anything changed.
+    pub fn delete_word_forward(&mut self) -> bool {
+        let sel = self.selection();
+        if let Some((lo, hi)) = sel {
+            if hi > lo {
+                self.begin_op(OpTag::Delete);
+                self.note.body.replace_range(lo..hi, "");
+                self.caret = lo;
+                self.anchor = None;
+                self.goal_col = None;
+                self.touch();
+                return true;
+            }
+        }
+        let n = self.note.body.len();
+        if self.caret >= n {
+            return false;
+        }
+        let target = next_word_end(&self.note.body, self.caret);
+        if target <= self.caret {
+            return false;
+        }
+        self.begin_op(OpTag::Delete);
+        self.note.body.replace_range(self.caret..target, "");
+        self.anchor = None;
+        self.goal_col = None;
+        self.touch();
+        true
+    }
+
     // ---- movement -----------------------------------------------------
 
     pub fn move_left(&mut self) {
@@ -1170,5 +1238,79 @@ mod tests {
             past_bytes <= HISTORY_BYTES_CAP,
             "undo retained {past_bytes} bytes, budget is {HISTORY_BYTES_CAP}"
         );
+    }
+
+    // ---- word-delete (Ctrl+Backspace / Ctrl+Delete) ------------------
+
+    #[test]
+    fn delete_word_backward_removes_word_and_leading_whitespace() {
+        // Caret at end: skip the trailing space, then delete "world".
+        // The space before "world" is what gets removed along with the
+        // word (prev_word_start lands at the start of the run after
+        // skipping whitespace); the trailing space stays.
+        let mut e = Editor::new(Note::from_markdown("hello world"));
+        e.set_caret("hello world".len());
+        assert!(e.delete_word_backward());
+        assert_eq!(e.body(), "hello ");
+    }
+
+    #[test]
+    fn delete_word_backward_in_middle_of_word() {
+        // Caret inside "wo|rld": deletes back to the start of the word
+        // ("wo"), leaving the rest ("rld").
+        let mut e = Editor::new(Note::from_markdown("world"));
+        e.set_caret("wo".len());
+        assert!(e.delete_word_backward());
+        assert_eq!(e.body(), "rld");
+    }
+
+    #[test]
+    fn delete_word_backward_at_start_is_noop() {
+        let mut e = Editor::new(Note::from_markdown("hello"));
+        e.set_caret(0);
+        assert!(!e.delete_word_backward());
+        assert_eq!(e.body(), "hello");
+    }
+
+    #[test]
+    fn delete_word_backward_with_active_selection_deletes_selection() {
+        // Same affordance as plain Backspace: an active selection takes
+        // precedence over word-deletion, so Ctrl+Backspace with a
+        // selection just removes the selection (no surprise word-extend).
+        let mut e = Editor::new(Note::from_markdown("hello world"));
+        e.select_range("hel".len(), "hello".len());
+        assert!(e.delete_word_backward());
+        // Selection [3, 5) is "lo" → "hel" + " world" = "hel world".
+        assert_eq!(e.body(), "hel world");
+    }
+
+    #[test]
+    fn delete_word_forward_removes_word_only() {
+        // Caret at start: next_word_end lands at the end of "hello"
+        // (the following space is a different class), so only "hello" is
+        // deleted; the space remains.
+        let mut e = Editor::new(Note::from_markdown("hello world"));
+        e.set_caret(0);
+        assert!(e.delete_word_forward());
+        assert_eq!(e.body(), " world");
+    }
+
+    #[test]
+    fn delete_word_forward_at_end_is_noop() {
+        let mut e = Editor::new(Note::from_markdown("hello"));
+        e.set_caret("hello".len());
+        assert!(!e.delete_word_forward());
+        assert_eq!(e.body(), "hello");
+    }
+
+    #[test]
+    fn delete_word_backward_is_one_undo_step() {
+        // A word-delete should be a single undo step, not one per byte.
+        let mut e = Editor::new(Note::from_markdown("hello brave world"));
+        e.set_caret("hello brave ".len());
+        e.delete_word_backward(); // deletes "brave "
+        assert_eq!(e.body(), "hello world");
+        assert!(e.undo());
+        assert_eq!(e.body(), "hello brave world");
     }
 }

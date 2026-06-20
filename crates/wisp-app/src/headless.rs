@@ -63,10 +63,10 @@ pub fn render_to_png(
 }
 
 /// Render the app chrome (activity strip + note-list panel) to a PNG via
-/// flux-ui, so the sidebar styling can be eyeballed without a window/display
+/// loom, so the sidebar styling can be eyeballed without a window/display
 /// server. Builds one quiescent frame (no input) over a sample note list.
 pub fn render_chrome_to_png(out: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    use flux_ui::{Input, TextBuf, Ui};
+    use loom::{Input, TextBuf, Ui};
     use wisp_core::{NoteId, Settings};
 
     use crate::chrome;

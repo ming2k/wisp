@@ -1,7 +1,7 @@
 # Rendering Pipeline
 
 How a note becomes pixels. wisp renders through flux's 2D canvas and
-flux-text's glyph runs, with one page painter shared by the windowed and
+`flux::text`'s glyph runs, with one page painter shared by the windowed and
 headless paths.
 
 ## The per-frame loop
@@ -47,26 +47,27 @@ instead.
 
 ## Text
 
-Text goes through `wisp_render::TextEngine`, which pairs a flux-text shaping
-context with a per-frame arena for the glyph quads. `measure` reports a run's
-extent for layout; `draw` shapes and paints it as one batched glyph run.
-flux-text owns shaping, kerning, BiDi, and the glyph atlas. See
+Text goes through `wisp_render::TextEngine`, which pairs a `flux::text`
+shaping context with a per-frame arena for the glyph quads. `measure` reports
+a run's extent for layout; `draw` shapes and paints it as one batched glyph
+run. `flux::text` owns shaping, kerning, BiDi, and the glyph atlas. See
 [The flux Stack](flux-stack.md).
 
-Soft-wrapping is not done yet: flux-text's current layer shapes single runs,
-so the painter draws source lines as written. Wrapping arrives when flux-text
-grows a wrapping layer; see [ADR-0004](../adr/0004-own-flux-text-bindings.md).
+Soft-wrapping is not done yet: `flux::text`'s current layer shapes single
+runs, so the painter draws source lines as written. Wrapping arrives when
+`flux::text` grows a wrapping layer.
 
 ## Chrome
 
-The window composites two renderers onto one flux canvas each frame: wisp's own
-page painter for the document, and **flux-ui** (an immediate-mode toolkit, used
-in embedded mode) for the chrome — the collapsible sidebar (activity strip +
-note-list panel) and the settings page. The sidebar has a fixed width, so the
-app knows where the editor region begins without querying flux-ui's layout: it
-paints the note into the space to the right, and flux-ui draws the sidebar (and,
-in settings view, the settings widgets) over the rest. flux-ui draws through the
-same `flux::Canvas`, so there is still one frame envelope and one present.
+The window composites two renderers onto one flux canvas each frame: wisp's
+own page painter for the document, and **loom** (an immediate-mode UI engine,
+used in embedded mode) for the chrome — the collapsible sidebar (activity
+strip + note-list panel) and the settings page. The sidebar has a fixed
+width, so the app knows where the editor region begins without querying
+loom's layout: it paints the note into the space to the right, and loom draws
+the sidebar (and, in settings view, the settings widgets) over the rest. loom
+draws through the same `flux::Canvas`, so there is still one frame envelope
+and one present.
 
 ## Anti-aliasing
 
@@ -85,7 +86,7 @@ The painter works entirely in **logical pixels** — DPI-independent units. The
 canvas owns the **content scale** (the surface's device-pixel ratio): the
 window sets it once with `canvas.set_scale(scale)` and on each
 scale-factor change, and flux maps logical coordinates onto the physical
-surface from there. flux-text reads that same scale from the canvas to
+surface from there. `flux::text` reads that same scale from the canvas to
 rasterise glyphs at the device resolution, so text stays crisp at any scale
 without the painter knowing the ratio. The headless path leaves the scale at
 `1.0`, where logical and physical pixels coincide.
