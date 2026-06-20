@@ -900,8 +900,7 @@ fn build_notes_panel(f: &mut Frame, st: &mut ChromeState<'_>) {
                 // Seed the collapsing sections from the same scope where
                 // `collapsing` runs so the widget ids match.
                 if first_frame {
-                    f.collapsing_set_open("WORKING", true);
-                    f.collapsing_set_open("HISTORY", true);
+                    f.collapsing_set_open("NOTES", true);
                     f.collapsing_set_open("TRASH", false);
                 }
                 f.collapsing("NOTES", |f| {
