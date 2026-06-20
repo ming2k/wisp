@@ -1757,7 +1757,6 @@ dependencies = [
  "env_logger",
  "image 0.25.10",
  "log",
- "loom",
  "png 0.18.1",
  "printpdf",
  "syntect",

@@ -27,36 +27,39 @@ the gear is pushed to the bottom edge and the navigation icons sit at the top.
 The collapsible column to the right of the strip (`PANEL_W` = 232 px), shown
 only when `expanded`. It paints a panel background distinct from the strip and
 editor region, then renders a compact title row (`NOTES` for the note list or
-`SEARCH` for quick-filter mode). The note-list body contains three
-`collapsing` groups, all inside one `scroll` keyed `"note-list"`:
+`SEARCH` for quick-filter mode). The note-list body contains two `collapsing`
+groups inside one `scroll` keyed `"note-list"`:
 
-- **WORKING** — notes opened in the current window's working set; dirty rows
-  carry `NoteRow::dirty` and render with `*`.
-- **HISTORY** — saved notes, as `(NoteId, String)` title pairs.
+- **NOTES** — every active note, most-recently-modified first. The host
+  supplies them as `NoteRow`s; dirty rows carry `NoteRow::dirty` and render
+  with `*`.
 - **TRASH** — trashed notes, as `(NoteId, String)` title pairs.
 
 Each note renders as a fixed-width `selectable` row via `sidebar_note_row`, so
 hover fills align with the panel instead of shrinking to the title text. The
-currently open note is highlighted (`working_current` / `history_current`). A
-left click pushes `Action::OpenNote(id)`; a right click opens the
+row matching `current` (the note open in the editor) is highlighted. A left
+click pushes `Action::OpenNote(id)`; a right click opens the
 [context menu](#context-menu) overlay anchored at that row's rect.
 
-Trash rows render as flat selectable rows but are display-only.
+Trash rows render the same way and pass `in_trash = true` to
+`sidebar_note_row`. Left click opens the trashed note as a read-only preview
+(the host's `viewing_trash` flag suppresses edits; the status bar shows
+"Trash preview · read-only"). Right click opens the context menu with
+**Restore** / **Delete permanently** instead of **Alias** / **Trash**.
 
 When a group has no visible rows the panel shows a muted child label —
-`"No open notes"`, `"No saved history"`, `"Trash is empty"`, or
-`"No matches"` if a filter is active.
+`"No notes yet"`, `"Trash is empty"`, or `"No matches"` if a filter is active.
 
 ### Sidebar quick-filter
 
 `SidebarSearch` is an inline filter toggled from the strip's search icon. While
 the search field is focused, the host routes printable keystrokes, IME preedit,
-IME commits, and `Backspace` into `query`, and the panel filters both groups
-through `matches_query` (case-insensitive substring; empty query keeps the
-results area blank). The search view has its own `SEARCH` title row and a
-bordered search field; a close `✕` in the field row dismisses it without
-reaching back to the strip. It is distinct from the
-[palette](#note-palette): the filter stays inline and only narrows the rows
+IME commits, and `Backspace` into `query`, and the panel filters the unified
+notes list through `matches_query` (case-insensitive substring over title,
+alias, and body; empty query keeps the results area blank). The search view has
+its own `SEARCH` title row and a bordered search field; a close `✕` in the
+field row dismisses it without reaching back to the strip. It is distinct from
+the [palette](#note-palette): the filter stays inline and only narrows the rows
 already shown, while the palette is a `Ctrl+P` modal over *all* notes.
 
 ## Settings page
@@ -132,20 +135,23 @@ map.
 ## Context menu
 
 `ContextMenuState` is a right-click menu over a sidebar note row, rendered as a
-loom **overlay** anchored at the row's rect. It is a small state machine:
+loom **overlay** anchored at the row's rect. The `target_in_trash` flag picks
+which set of entries the menu shows. It is a small state machine:
 
 | State | `target` | `editing` | Shown |
 |-------|----------|-----------|-------|
 | Closed | `None` | — | Nothing |
-| Menu | `Some(id)` | `false` | Flat `Close` (Working only) / `Alias` / `Trash` rows |
+| Menu (active note) | `Some(id)` | `false` | Flat `Alias` / `Trash` rows |
+| Menu (trashed note) | `Some(id)` | `false` | Flat `Restore` / `Delete permanently` rows |
 | Editing | `Some(id)` | `true` | Inline alias editor in the sidebar row |
 
 `Alias` pre-fills the inline editor with the existing alias or the derived
 title; the row shows a caret, IME pre-edit text, and an Enter/Esc hint. Enter
-commits through the host (empty text clears the alias). `Close` pushes
-`Action::CloseWorkingNote(id)` from Working rows only. `Trash` pushes
-`Action::TrashNote(id)`. The overlay's open/close lifecycle is owned by chrome
-via `Frame::overlay_open` / `overlay_close` keyed `CTX_MENU_ID`; loom
-auto-dismisses it on click-outside, which chrome detects and resyncs from.
-Aliases themselves are documented in
+commits through the host (empty text clears the alias). `Trash` pushes
+`Action::TrashNote(id)`. `Restore` pushes `Action::RestoreNote(id)` (moves
+the note back to `notes/`); `Delete permanently` pushes
+`Action::DeletePermanently(id)` (removes `trash/<id>.md`, irreversible). The
+overlay's open/close lifecycle is owned by chrome via `Frame::overlay_open` /
+`overlay_close` keyed `CTX_MENU_ID`; loom auto-dismisses it on click-outside,
+which chrome detects and resyncs from. Aliases themselves are documented in
 [ADR-0005](../../adr/0005-aliases-sidecar.md).

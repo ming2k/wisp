@@ -3,6 +3,26 @@
 User-visible changes to wisp. This project follows semantic versioning; while
 pre-1.0, minor versions may include breaking changes.
 
+## Unreleased
+
+### Sidebar
+
+- **Unified notes list.** The sidebar's separate **Working** and **History**
+  groups are merged into one flat list, sorted most-recently-modified first.
+  Every note you start appears in the list immediately on first edit (no more
+  "I created a note but can't find it"), and unsaved edits still show a `*`.
+  The per-window "Working set" concept is gone — the close action and the
+  "save before closing?" confirm dialog are removed with it. Trashing a note
+  is now the only way to remove it from the list.
+- **Session file simplification.** The `session` file no longer persists a
+  `working=` line; only the last-active note id (`current=`) is recorded.
+  Old session files migrate cleanly (the legacy line is ignored).
+- **Trash preview and management.** Trashed notes are now left-clickable in
+  the sidebar: they open in the editor as a read-only preview (status bar
+  shows "Trash preview · read-only") so you can confirm what you're about
+  to lose. Right-click a trashed row for **Restore** (move back to active
+  notes) or **Delete permanently** (irreversible).
+
 ## 0.1.0 — 2026-06-20
 
 The first tagged release. wisp remains pre-1.0: the on-disk format and CLI

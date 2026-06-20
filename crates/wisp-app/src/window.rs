@@ -5,7 +5,7 @@
 //! closures:
 //!
 //! 1. **build** — inside an open `loom_begin/end` pair. wisp consumes the
-//!    per-frame [`loom::Input`] snapshot (Editor routing, scroll, shortcuts)
+//!    per-frame [`weave::Input`] snapshot (Editor routing, scroll, shortcuts)
 //!    and then builds the chrome through [`chrome::build`].
 //! 2. **paint** — inside an open `flux_canvas_begin/end` pair, *before*
 //!    `loom_render`. wisp draws the page with [`page::paint_note`] so it
@@ -22,7 +22,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use loom::{key, mods, Input, MouseButton, TextBuf};
+use weave::{key, mods, Frame, Input, MouseButton, Rect, TextBuf};
 use wisp_core::{Aliases, Editor, Note, NoteId, Settings, StartupMode, Store};
 use wisp_render::{flux, ImageCache, TextEngine, Theme};
 
@@ -40,13 +40,6 @@ const SCROLLBAR_THUMB_MIN_H: f32 = 28.0;
 const SCROLLBAR_MARGIN: f32 = 3.0;
 const MAX_EDITOR_LEFT_OFFSET: f32 = 128.0;
 
-/// A working note slot in the sidebar.
-#[derive(Clone)]
-struct WorkingNote {
-    note: Note,
-    dirty: bool,
-}
-
 /// Everything the per-frame closures share. Held in `Rc<RefCell<App>>`
 /// because weave takes two separate closures (build + paint) that both
 /// need this state.
@@ -59,15 +52,29 @@ pub struct App {
     store_warning: Option<String>,
     /// Set when the most recent save failed; surfaced in the status bar.
     save_error: Option<String>,
-    /// Notes open in the sidebar's Working group.
-    working_notes: Vec<WorkingNote>,
+    /// In-memory dirty bodies for notes that aren't currently in the editor,
+    /// keyed by note id. Preserves unsaved edits across note switches without
+    /// auto-saving: switching back to a stashed id restores the in-flight body.
+    /// A note is shown with `*` in the sidebar when it is stashed here, or
+    /// when it is the current editor note and `dirty` is true.
+    stash: std::collections::HashMap<NoteId, String>,
+    /// True while the editor holds a fresh blank buffer that has not yet been
+    /// saved (and therefore has no row in `notes/`). The first edit triggers
+    /// an eager save so the new note appears in the sidebar immediately.
+    editor_note_unsaved: bool,
     settings: Settings,
     view: View,
     sidebar_expanded: bool,
-    /// Saved History rows (id, title), most-recent-first.
+    /// Active notes (id, title), most-recent-first. Refreshed from
+    /// [`Store::list`] whenever the set or ordering changes.
     notes: Vec<(NoteId, String)>,
     /// Trashed notes (id, title).
     trash_notes: Vec<(NoteId, String)>,
+    /// True while the editor is previewing a trashed note read-only. While
+    /// set, keyboard / mouse / IME input that would mutate the editor is
+    /// suppressed; opening an active note, restoring, or permanently
+    /// deleting clears it.
+    viewing_trash: bool,
     /// Config + data root, for display in the settings page.
     data_dir: String,
     /// Vertical scroll offset of the editor region, logical pixels.
@@ -89,8 +96,6 @@ pub struct App {
     find_field: chrome::FindField,
     /// Right-click context menu (alias / trash) for sidebar rows.
     context_menu: chrome::ContextMenuState,
-    /// "Save changes before closing?" confirm dialog.
-    confirm_close: chrome::ConfirmCloseState,
     /// In-progress Settings edits, staged while the Settings page is open.
     settings_draft: Option<Settings>,
     /// Note bodies cached for sidebar full-text search.
@@ -154,12 +159,24 @@ pub struct App {
     /// kept for the future "defer to end of frame" model.)
     #[allow(dead_code)]
     pending_actions: Vec<Action>,
+    /// Set by consume_input when a right-click lands in the panel area but
+    /// NOT on a sidebar row. After chrome::build (which would have opened
+    /// a row's context menu if the click hit one), checked: if no row
+    /// captured the click, treat it as an empty-space right-click → new
+    /// note.
+    pending_panel_right_click: bool,
+    /// The cursor position at the moment of the panel right-click. Frozen
+    /// so the menu stays anchored there instead of following the mouse.
+    panel_menu_pos: (f32, f32),
+    /// `true` on the first build frame so chrome can seed collapsing
+    /// section defaults; chrome sets it `false` after seeding.
+    first_frame: bool,
 }
 
 impl App {
     /// Initialise from the default store: load settings, aliases, notes
-    /// list, and pick the startup note (most-recent with crash-recovery
-    /// draft, or blank).
+    /// list, and pick the startup note (session-current with crash-recovery
+    /// draft applied, most-recent saved, or blank).
     fn from_store() -> Self {
         let opened = Store::open_default();
         let settings = opened
@@ -168,40 +185,89 @@ impl App {
             .map(|s| s.load_settings())
             .unwrap_or_default();
 
-        let (store, editor, store_warning) = match opened {
+        let (store, editor, dirty, stash, editor_note_unsaved, store_warning) = match opened {
             Ok(mut store) => match store.acquire_lock() {
                 Ok(()) => {
                     let aliases = store.load_aliases();
-                    let list = store.list(&aliases).unwrap_or_default();
-                    let pick = if matches!(settings.startup, StartupMode::NewNote) {
-                        None
-                    } else {
-                        list.first().map(|m| m.id)
-                    };
-                    let editor = match pick {
-                        Some(id) => {
-                            let mut note = store.load(id).unwrap_or_else(|_| Note::new());
-                            if let Some(draft_body) = store.load_draft(id) {
-                                if draft_body != note.body {
-                                    note.body = draft_body;
+                    // Restore the last-active note from the session file.
+                    let session_current = store.load_session();
+
+                    // Pick the note to activate. Prefer session_current,
+                    // then the startup-mode fallback (most-recent saved),
+                    // then a blank buffer.
+                    let (editor, dirty, unsaved) = if let Some(id) = session_current {
+                        if let Ok(mut note) = store.load(id) {
+                            let mut dirty = false;
+                            if let Some(draft) = store.load_draft(id) {
+                                if draft != note.body {
+                                    note.body = draft;
+                                    dirty = true;
                                 }
                             }
-                            Editor::new(note)
+                            (Editor::new(note), dirty, false)
+                        } else {
+                            // Session id is stale (trashed / deleted); fall
+                            // back to a fresh blank buffer.
+                            (Editor::new(Note::new()), false, true)
                         }
-                        None => Editor::empty(),
+                    } else if matches!(settings.startup, StartupMode::LastNote) {
+                        let list = store.list(&aliases).unwrap_or_default();
+                        if let Some(meta) = list.first() {
+                            let mut note = store.load(meta.id).unwrap_or_else(|_| Note::new());
+                            let mut dirty = false;
+                            if let Some(draft) = store.load_draft(meta.id) {
+                                if draft != note.body {
+                                    note.body = draft;
+                                    dirty = true;
+                                }
+                            }
+                            (Editor::new(note), dirty, false)
+                        } else {
+                            (Editor::new(Note::new()), false, true)
+                        }
+                    } else {
+                        (Editor::new(Note::new()), false, true)
                     };
-                    (Some(store), editor, None)
+                    (
+                        Some(store),
+                        editor,
+                        dirty,
+                        std::collections::HashMap::new(),
+                        unsaved,
+                        None,
+                    )
                 }
                 Err(e) => {
-                    let msg = format!("could not open note store ({e}); editing in memory only");
+                    // The advisory lock failed (another wisp owns it).
+                    // Keep the store handle — settings, session, and
+                    // aliases live in config_root (not the locked
+                    // data_root), so we can still load and persist them.
+                    // We just can't safely save NOTES (which would race
+                    // with the other instance); save_current checks
+                    // store_warning to gate that.
+                    let msg = format!("could not lock note store ({e}); notes won't be saved");
                     log::warn!("{msg}");
-                    (None, Editor::empty(), Some(msg))
+                    (
+                        Some(store),
+                        Editor::new(Note::new()),
+                        false,
+                        std::collections::HashMap::new(),
+                        true,
+                        Some(msg),
+                    )
                 }
             },
             Err(e) => {
                 let msg = format!("could not open note store ({e}); editing in memory only");
                 log::warn!("{msg}");
-                (None, Editor::empty(), Some(msg))
+                (
+                    None,
+                    Editor::new(Note::new()),
+                    false,
+                    std::collections::HashMap::new(),
+                    true,
+                    Some(msg),
+                )
             }
         };
 
@@ -235,25 +301,22 @@ impl App {
         let mut note_bodies = std::collections::HashMap::new();
         note_bodies.insert(editor.note().id, editor.body().to_string());
 
-        let working_notes = vec![WorkingNote {
-            note: editor.note().clone(),
-            dirty: false,
-        }];
-
         let dark = settings.is_dark(None);
 
         App {
             store,
             editor,
-            dirty: false,
+            dirty,
             store_warning,
             save_error: None,
-            working_notes,
+            stash,
+            editor_note_unsaved,
             settings,
             view: View::Editor,
-            sidebar_expanded: true,
+            sidebar_expanded: settings.sidebar_expanded,
             notes,
             trash_notes,
+            viewing_trash: false,
             data_dir,
             scroll_y: 0.0,
             content_height: 0.0,
@@ -265,7 +328,6 @@ impl App {
             find: chrome::FindState::new(),
             find_field: chrome::FindField::Query,
             context_menu: chrome::ContextMenuState::new(),
-            confirm_close: chrome::ConfirmCloseState::new(),
             settings_draft: None,
             note_bodies,
             aliases,
@@ -289,6 +351,9 @@ impl App {
             last_frame: Instant::now(),
             clipboard: None,
             pending_actions: Vec::new(),
+            pending_panel_right_click: false,
+            panel_menu_pos: (0.0, 0.0),
+            first_frame: true,
         }
     }
 
@@ -308,50 +373,94 @@ impl App {
         }
     }
 
-    fn working_note_rows(&self) -> Vec<NoteRow> {
-        self.working_notes
+    /// Build the sidebar row list for the chrome: every active note (most-
+    /// recently-modified first), with `dirty` set on rows whose in-flight
+    /// edits differ from disk — either the current editor note when
+    /// `self.dirty` is true, or any note with a stashed body in `stash`.
+    /// Titles come from the store listing so they reflect the latest save
+    /// and any alias edits.
+    fn note_rows(&self) -> Vec<NoteRow> {
+        self.notes
             .iter()
-            .map(|w| NoteRow {
-                id: w.note.id,
-                title: w.note.title().to_string(),
-                alias: self.aliases.get(w.note.id).map(|s| s.to_string()),
-                dirty: w.dirty,
+            .map(|(id, title)| NoteRow {
+                id: *id,
+                title: title.clone(),
+                alias: self.aliases.get(*id).map(|s| s.to_string()),
+                dirty: self.is_note_dirty(*id),
             })
             .collect()
+    }
+
+    /// Whether `id` has unsaved in-flight edits (current editor dirty, or a
+    /// stashed body from a previous edit session on this note).
+    fn is_note_dirty(&self, id: NoteId) -> bool {
+        (self.editor.note().id == id && self.dirty) || self.stash.contains_key(&id)
     }
 
     fn save_current(&mut self) {
         let Some(store) = self.store.as_ref() else {
             return;
         };
+        // When the store is locked by another wisp instance, we can still
+        // edit in memory but must NOT write notes to disk (would race).
+        // Settings and session are in config_root and are unaffected.
+        if self.store_warning.is_some() {
+            log::warn!("note not saved: store is locked by another instance");
+            return;
+        }
         let id = self.editor.note().id;
         let mut note_snapshot = self.editor.note().clone();
         note_snapshot.body = self.editor.body().to_string();
         match store.save(&mut note_snapshot) {
             Ok(()) => {
                 self.dirty = false;
+                self.editor_note_unsaved = false;
                 self.save_error = None;
-                if let Some(w) = self.working_notes.iter_mut().find(|w| w.note.id == id) {
-                    w.dirty = false;
-                    w.note = note_snapshot;
-                }
+                self.stash.remove(&id);
+                let _ = store.discard_draft(id);
                 self.last_edit_at = None;
+                self.refresh_notes();
             }
             Err(e) => self.save_error = Some(format!("save failed: {e}")),
         }
     }
 
-    /// Mark the body as just-edited; reset the autosave debounce.
+    /// Mark the body as just-edited; reset the autosave debounce. If the
+    /// editor holds a brand-new blank buffer that has never been saved, the
+    /// first edit eagerly persists it so the note appears in the sidebar
+    /// list immediately ("every created note is visible").
     fn note_edit(&mut self) {
         self.dirty = true;
         let id = self.editor.note().id;
-        if let Some(w) = self.working_notes.iter_mut().find(|w| w.note.id == id) {
-            w.dirty = true;
-            w.note.body = self.editor.body().to_string();
+        let body = self.editor.body().to_string();
+
+        if self.editor_note_unsaved {
+            // First edit of a brand-new note: persist immediately so it
+            // shows up in `store.list()` and survives a crash. Subsequent
+            // edits follow the normal dirty flow (draft after 2.5s idle,
+            // explicit save on Ctrl+S).
+            if let Some(store) = self.store.as_ref() {
+                let mut note_snapshot = self.editor.note().clone();
+                note_snapshot.body = body.clone();
+                match store.save(&mut note_snapshot) {
+                    Ok(()) => {
+                        self.editor_note_unsaved = false;
+                        self.refresh_notes();
+                        self.save_session();
+                    }
+                    Err(e) => {
+                        self.save_error = Some(format!("save failed: {e}"));
+                    }
+                }
+            } else {
+                // No store: the note lives in memory only; can't persist.
+                self.editor_note_unsaved = false;
+            }
         }
+
         self.last_edit_at = Some(Instant::now());
         self.autosave_done_since_last_edit = false;
-        self.note_bodies.insert(id, self.editor.body().to_string());
+        self.note_bodies.insert(id, body);
         // Reset caret blink so the bar stays visible while typing.
         self.caret_visible = true;
         self.caret_blink_next = Instant::now() + CARET_BLINK_PERIOD;
@@ -368,28 +477,54 @@ impl App {
         }
     }
 
-    /// Open a different note by id (sidebar click / palette).
+    /// Open a different note by id (sidebar click / palette). Stashes the
+    /// current note's in-flight body so switching back restores the unsaved
+    /// edits; restores the target's stashed body if one exists.
     fn open_note(&mut self, id: NoteId) {
-        let Some(store) = self.store.as_ref() else {
+        if id == self.editor.note().id && !self.viewing_trash {
             return;
-        };
-        let Ok(note) = store.load(id) else { return };
-        // Stash the current note's body into its Working slot first.
-        let cur_id = self.editor.note().id;
-        if let Some(w) = self.working_notes.iter_mut().find(|w| w.note.id == cur_id) {
-            w.note.body = self.editor.body().to_string();
         }
+        // Stash the current note's body if it has unsaved edits.
+        let cur_id = self.editor.note().id;
+        if self.dirty {
+            self.stash.insert(cur_id, self.editor.body().to_string());
+        } else {
+            self.stash.remove(&cur_id);
+        }
+
+        let Some(store) = self.store.as_ref() else { return };
+        let Ok(mut note) = store.load(id) else { return };
+
+        // Restore in-flight edits from the stash first, then fall back to
+        // the on-disk draft (crash-recovery shadow).
+        let dirty = if let Some(body) = self.stash.remove(&id) {
+            note.body = body;
+            true
+        } else if let Some(draft) = store.load_draft(id) {
+            if draft != note.body {
+                note.body = draft;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
         self.editor = Editor::new(note);
-        self.dirty = false;
+        self.dirty = dirty;
+        self.editor_note_unsaved = false;
+        self.viewing_trash = false;
         self.scroll_y = 0.0;
         self.note_bodies
             .insert(self.editor.note().id, self.editor.body().to_string());
+        self.save_session();
     }
 
     /// Apply a chrome-emitted action that needs host state.
     /// Ported from the pre-migration window.rs; the only change is that
-    /// sidebar_search / palette / find / context_menu / confirm_close
-    /// live on `App` itself rather than being temporarily swapped.
+    /// sidebar_search / palette / find / context_menu live on `App` itself
+    /// rather than being temporarily swapped.
     fn apply_action(&mut self, action: Action) {
         match action {
             Action::ToggleSidebar => {
@@ -397,31 +532,24 @@ impl App {
                 if !self.sidebar_expanded {
                     self.sidebar_search.close();
                 }
+                // Persist the new state so it survives restart.
+                self.settings.sidebar_expanded = self.sidebar_expanded;
+                self.persist_settings();
             }
             Action::OpenNote(id) => {
-                self.open_note(id);
+                // If the id matches a trashed note, open it read-only from
+                // the trash directory. Otherwise open it as a normal
+                // editable note.
+                if self.trash_notes.iter().any(|(tid, _)| *tid == id) {
+                    self.open_trash_note(id);
+                } else {
+                    self.open_note(id);
+                }
                 self.close_palette();
             }
-            Action::CloseWorkingNote(id) => {
-                if self.is_working_note_dirty(id) && self.store.is_some() {
-                    let title = self.working_note_display_title(id);
-                    self.confirm_close.open(id, title);
-                } else {
-                    self.close_working_note(id);
-                }
-            }
-            Action::ConfirmCloseSave(id) => {
-                self.confirm_close.close();
-                self.save_working_note(id);
-                self.close_working_note(id);
-            }
-            Action::ConfirmCloseDiscard(id) => {
-                self.confirm_close.close();
-                self.discard_working_note_draft(id);
-                self.close_working_note(id);
-            }
-            Action::ConfirmCloseCancel => self.confirm_close.close(),
             Action::TrashNote(id) => self.trash_note(id),
+            Action::RestoreNote(id) => self.restore_note(id),
+            Action::DeletePermanently(id) => self.delete_permanently(id),
             Action::FindNext => self.find_next(false),
             Action::FindPrevious => self.find_next(true),
             Action::ReplaceOne => self.replace_one(),
@@ -441,6 +569,9 @@ impl App {
                 if let Some(draft) = self.settings_draft.as_mut() {
                     *draft = Settings::default();
                 }
+            }
+            Action::NewNote => {
+                self.new_note();
             }
         }
     }
@@ -462,29 +593,9 @@ impl App {
         (page_w, x_off)
     }
 
-    /// Whether a Working note (current or stashed) has unsaved edits.
-    fn is_working_note_dirty(&self, id: NoteId) -> bool {
-        let current_dirty = self.editor.note().id == id && self.dirty;
-        let stashed_dirty = self
-            .working_notes
-            .iter()
-            .any(|entry| entry.note.id == id && entry.dirty);
-        current_dirty || stashed_dirty
-    }
-
-    fn working_note_display_title(&self, id: NoteId) -> String {
-        if let Some(a) = self.aliases.get(id) {
-            return a.to_string();
-        }
-        for entry in &self.working_notes {
-            if entry.note.id == id {
-                return entry.note.title().to_string();
-            }
-        }
-        self.editor.note().title().to_string()
-    }
-
-    /// Refresh the sidebar's History + Trash lists from the store.
+    /// Refresh the sidebar's notes + trash lists from the store. Call after
+    /// any state change that affects the set or ordering (save, trash,
+    /// alias).
     fn refresh_notes(&mut self) {
         let Some(store) = self.store.as_ref() else {
             return;
@@ -503,93 +614,37 @@ impl App {
             .collect();
     }
 
-    /// Activate `note` in the editor, recording it (clean/dirty) in Working.
-    fn activate_editor(&mut self, note: Note, dirty: bool) {
+    /// Activate `note` in the editor. Used by the trash flow to switch to
+    /// the next remaining note.
+    fn activate_editor(&mut self, note: Note) {
         let id = note.id;
         self.editor = Editor::new(note);
-        self.dirty = dirty;
+        self.dirty = false;
+        self.editor_note_unsaved = false;
+        self.viewing_trash = false;
         self.scroll_y = 0.0;
-        if !self.working_notes.iter().any(|w| w.note.id == id) {
-            self.working_notes.push(WorkingNote {
-                note: self.editor.note().clone(),
-                dirty,
-            });
-        }
         self.note_bodies.insert(id, self.editor.body().to_string());
+        self.save_session();
     }
 
-    /// Create and activate a fresh blank note.
+    /// Create and activate a fresh blank note. The blank buffer is not
+    /// persisted until the user types something (see `note_edit`), so it
+    /// does not appear in the sidebar list as an empty row.
     fn new_note(&mut self) {
-        let note = self
-            .store
-            .as_ref()
-            .map(Store::create)
-            .unwrap_or_else(Note::new);
-        self.activate_editor(note, false);
+        self.editor = Editor::new(Note::new());
+        self.dirty = false;
+        self.editor_note_unsaved = true;
+        self.viewing_trash = false;
+        self.scroll_y = 0.0;
     }
 
-    /// Remove `id` from this window's Working set and activate the next note.
-    fn close_working_note(&mut self, id: NoteId) {
-        self.working_notes.retain(|entry| entry.note.id != id);
-        self.note_bodies.remove(&id);
-        if self.editor.note().id != id {
-            return;
-        }
-        if let Some(next) = self.working_notes.first().cloned() {
-            self.activate_editor(next.note, next.dirty);
-            return;
-        }
-        let next_history = self
-            .store
-            .as_ref()
-            .and_then(|s| s.list(&self.aliases).ok())
-            .and_then(|list| list.into_iter().find(|m| m.id != id).map(|m| m.id));
-        if let (Some(store), Some(next_id)) = (self.store.as_ref(), next_history) {
-            if let Ok(note) = store.load(next_id) {
-                self.activate_editor(note, false);
-                return;
-            }
-        }
-        let note = self
-            .store
-            .as_ref()
-            .map(Store::create)
-            .unwrap_or_else(Note::new);
-        self.activate_editor(note, false);
-    }
-
-    fn save_working_note(&mut self, id: NoteId) {
-        if self.editor.note().id == id {
-            self.save_current();
-            return;
-        }
-        let Some(store) = self.store.as_ref() else {
-            if let Some(entry) = self.working_notes.iter_mut().find(|e| e.note.id == id) {
-                entry.dirty = false;
-            }
-            return;
-        };
-        let saved = self
-            .working_notes
-            .iter_mut()
-            .find(|e| e.note.id == id)
-            .map(|entry| {
-                let rc = store.save(&mut entry.note);
-                entry.dirty = false;
-                let _ = store.discard_draft(id);
-                rc
-            });
-        if matches!(saved, Some(Ok(()))) {
-            self.refresh_notes();
-        } else if let Some(Err(e)) = saved {
-            log::error!("save failed: {e}");
-        }
-    }
-
-    fn discard_working_note_draft(&mut self, id: NoteId) {
+    /// Persist the current active-note id to the session file so the next
+    /// launch restores the user's last context.
+    fn save_session(&self) {
         if let Some(store) = self.store.as_ref() {
-            if let Err(e) = store.discard_draft(id) {
-                log::warn!("could not discard draft for {id}: {e}");
+            let current = Some(self.editor.note().id);
+            if let Err(e) = store.save_session(current) {
+                log::warn!("could not save session: {e}");
             }
         }
     }
@@ -598,15 +653,20 @@ impl App {
         let Some(store) = self.store.as_ref() else {
             return;
         };
-        let dirty_note = if self.editor.note().id == id && self.dirty {
-            Some(self.editor.note().clone())
-        } else {
-            self.working_notes
-                .iter()
-                .find(|w| w.note.id == id && w.dirty)
-                .map(|w| w.note.clone())
-        };
-        if let Some(mut note) = dirty_note {
+        // Save any in-flight edits before trashing so nothing is lost.
+        if self.editor.note().id == id {
+            if self.dirty {
+                let mut note_snapshot = self.editor.note().clone();
+                note_snapshot.body = self.editor.body().to_string();
+                if let Err(e) = store.save(&mut note_snapshot) {
+                    log::error!("could not save note {id} before trashing: {e}");
+                    return;
+                }
+            }
+        } else if let Some(body) = self.stash.get(&id).cloned() {
+            let mut note = Note::new();
+            note.id = id;
+            note.body = body;
             if let Err(e) = store.save(&mut note) {
                 log::error!("could not save note {id} before trashing: {e}");
                 return;
@@ -616,21 +676,25 @@ impl App {
             log::error!("could not trash note {id}: {e}");
             return;
         }
-        self.working_notes.retain(|w| w.note.id != id);
+        self.stash.remove(&id);
         if let Err(e) = store.discard_draft(id) {
             log::warn!("could not discard draft for trashed {id}: {e}");
         }
         if self.editor.note().id == id {
-            let next = self
-                .store
-                .as_ref()
-                .and_then(|s| s.list(&self.aliases).ok())
-                .and_then(|list| list.first().map(|m| m.id));
-            match next {
-                Some(nid) => self.open_note(nid),
-                None => self.new_note(),
+            // Activate the most-recent remaining note, or show a blank
+            // buffer. The blank buffer becomes a real note on first edit,
+            // so we never leave the user without a writable surface.
+            if let Some((next_id, _)) = self.notes.iter().find(|(nid, _)| *nid != id).cloned() {
+                if let Ok(note) = store.load(next_id) {
+                    self.activate_editor(note);
+                } else {
+                    self.new_note();
+                }
+            } else {
+                self.new_note();
             }
         }
+        self.save_session();
         self.refresh_notes();
     }
 
@@ -646,6 +710,89 @@ impl App {
         if self.palette.open {
             self.refresh_palette();
         }
+    }
+
+    /// Open a trashed note in the editor as a read-only preview. While
+    /// `viewing_trash` is true, the editor mutates nothing on disk and
+    /// ignores keyboard / IME / mouse-press input (see `consume_input`).
+    /// The preview never registers as the session's current note, so the
+    /// next launch won't try to load a trashed id as if it were active.
+    fn open_trash_note(&mut self, id: NoteId) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        // If we're already previewing this same trashed note, do nothing.
+        if self.viewing_trash && self.editor.note().id == id {
+            return;
+        }
+        // Stash the current active note's body if it has unsaved edits so
+        // the user can return to it without losing in-flight work.
+        let cur_id = self.editor.note().id;
+        if self.dirty {
+            self.stash.insert(cur_id, self.editor.body().to_string());
+        } else {
+            self.stash.remove(&cur_id);
+        }
+        let Ok(note) = store.load_trash(id) else {
+            return;
+        };
+        self.editor = Editor::new(note);
+        self.dirty = false;
+        self.editor_note_unsaved = false;
+        self.viewing_trash = true;
+        self.scroll_y = 0.0;
+        self.note_bodies
+            .insert(self.editor.note().id, self.editor.body().to_string());
+        // Do NOT save_session — we don't want the next launch to restore a
+        // trashed id as if it were an active note.
+    }
+
+    /// Restore a trashed note back into the active notes directory. If the
+    /// editor is currently previewing the restored note, switch back to an
+    /// editable view of it.
+    fn restore_note(&mut self, id: NoteId) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        if let Err(e) = store.restore(id) {
+            log::error!("could not restore note {id}: {e}");
+            return;
+        }
+        self.refresh_notes();
+        // If the user was previewing the restored note, reopen it as a
+        // normal editable note (clears viewing_trash via open_note).
+        if self.viewing_trash && self.editor.note().id == id {
+            // Drop the preview body from note_bodies so the reload from
+            // disk is authoritative; then open_note picks up the live copy.
+            self.open_note(id);
+        }
+    }
+
+    /// Permanently delete a note from the trash. If the editor is currently
+    /// previewing that note, switch to another active note (or a blank
+    /// buffer) so we never leave the user staring at a deleted note.
+    fn delete_permanently(&mut self, id: NoteId) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        if let Err(e) = store.delete_permanently(id) {
+            log::error!("could not permanently delete note {id}: {e}");
+            return;
+        }
+        if self.viewing_trash && self.editor.note().id == id {
+            // The note we were previewing is gone; switch to the most
+            // recent remaining active note, or start a fresh blank one.
+            if let Some((next_id, _)) = self.notes.first().cloned() {
+                if let Ok(note) = store.load(next_id) {
+                    self.activate_editor(note);
+                } else {
+                    self.new_note();
+                }
+            } else {
+                self.new_note();
+            }
+        }
+        self.refresh_notes();
     }
 
     // ---- clipboard (Ctrl+C / X / V) ---------------------------------
@@ -725,10 +872,7 @@ impl App {
                         id: m.id,
                         title: m.title,
                         alias: m.alias,
-                        dirty: self
-                            .working_notes
-                            .iter()
-                            .any(|w| w.note.id == m.id && w.dirty),
+                        dirty: self.is_note_dirty(m.id),
                     })
                     .collect()
             })
@@ -913,11 +1057,32 @@ impl App {
             self.scroll_y = (self.scroll_y + raw.scroll_y * 32.0).clamp(0.0, max);
         }
 
+        // ---- Right-click in panel empty space → new note ---------------
+        // If the user right-clicks inside the sidebar panel area (and the
+        // panel is expanded), flag it. After chrome::build runs, if no
+        // row captured the right-click (context_menu.target stays None),
+        // treat it as an empty-space right-click and create a new note.
+        if raw.mouse_pressed[MouseButton::Right as usize]
+            && self.sidebar_expanded
+            && raw.cursor.x < sidebar_w
+        {
+            self.pending_panel_right_click = true;
+            self.panel_menu_pos = (raw.cursor.x, raw.cursor.y);
+        }
+
         // ---- Mouse: editor click-to-caret, drag-select, scrollbar ----
+        // While previewing a trashed note, allow scrollbar drag + scroll
+        // but suppress click-to-caret (the caret isn't an editing affordance
+        // in a read-only view, and drag-select would set up misleading
+        // selections). Scroll wheel above is gated only by `over_editor`,
+        // so it keeps working. Scrollbar drag is driven by `scroll_drag`,
+        // which `handle_scrollbar_drag` advances regardless of read-only.
         if over_editor {
-            self.handle_editor_mouse(raw, shift, now);
+            self.handle_scrollbar_drag(input);
+            self.handle_editor_mouse(input, shift, now);
         } else {
-            // Cursor left the editor; cancel any in-flight drag-select.
+            // Cursor left the editor (or read-only preview): cancel any
+            // in-flight drag-select.
             self.drag_selecting = false;
         }
 
@@ -956,8 +1121,8 @@ impl App {
             // snapshot; nothing for the host to do beyond what loom did.
             // Just mirror the live buffer into the search state.
             self.sidebar_search.query = self.sidebar_search_buf.as_str().to_string();
-        } else if self.view == View::Editor {
-            self.handle_editor_keys(raw, ctrl, shift);
+        } else if self.view == View::Editor && !self.viewing_trash {
+            self.handle_editor_keys(input, ctrl, shift);
             // Capture the per-frame preedit for the paint closure to draw.
             if let Some(t) = preedit_text.clone() {
                 let caret_lo = raw.preedit_cursor as usize;
@@ -972,7 +1137,8 @@ impl App {
                 }
             }
         } else {
-            // Settings view: no editor keyboard; chrome handles it.
+            // Settings view, or read-only trash preview: no editor keyboard;
+            // chrome handles settings, and trashed notes are not editable.
         }
 
         // Caret moved? Reset its blink so the bar stays visible.
@@ -988,7 +1154,8 @@ impl App {
 
     /// Mouse handling for the editor region: click-to-caret, drag-select,
     /// double/triple-click word/line select, scrollbar drag.
-    fn handle_editor_mouse(&mut self, raw: &loom::sys::loom_input, shift: bool, now: Instant) {
+    fn handle_editor_mouse(&mut self, input: &Input, shift: bool, now: Instant) {
+        let raw = input.as_raw();
         let sidebar_w = chrome::sidebar_width(self.sidebar_expanded);
         let full_w = (self.display_size.0 - sidebar_w).max(1.0);
         let (page_w, x_off) = self.editor_column(full_w);
@@ -1084,6 +1251,15 @@ impl App {
                 self.editor.set_caret_extending(byte);
             }
         }
+    }
+
+    /// Advance the scrollbar drag (mouse held down on the thumb). Runs even
+    /// while previewing a trashed note so a read-only view still scrolls.
+    fn handle_scrollbar_drag(&mut self, input: &Input) {
+        let raw = input.as_raw();
+        if raw.mouse_released[MouseButton::Left as usize] {
+            self.scroll_drag = None;
+        }
         if let Some(grab_y) = self.scroll_drag {
             let track_h = (self.viewport_height - 6.0).max(1.0);
             let max_scroll = (self.content_height + page::MARGIN - self.viewport_height).max(0.0);
@@ -1127,35 +1303,35 @@ impl App {
 
     /// Editor keyboard: caret moves, deletion, save / new / undo / find /
     /// palette shortcuts. The text + IME preedit are routed separately.
-    fn handle_editor_keys(&mut self, raw: &loom::sys::loom_input, ctrl: bool, shift: bool) {
+    fn handle_editor_keys(&mut self, input: &Input, ctrl: bool, shift: bool) {
+        let raw = input.as_raw();
         for i in 0..raw.key_count as usize {
             let ke = &raw.keys[i];
             if !ke.pressed || ke.repeat {
                 continue;
             }
             match ke.key {
-                k if ctrl && k == 'S' as i32 => self.save_current(),
-                k if ctrl && k == 'N' as i32 => self.new_note(),
-                k if ctrl && k == 'P' as i32 => self.open_palette(),
-                k if ctrl && k == 'F' as i32 => self.open_find(),
-                k if ctrl && k == 'H' as i32 => {
+                // Ctrl+letter shortcuts. weave's xkb path delivers the
+                // keysym directly: Ctrl+S (no Shift) gives XKB_KEY_s =
+                // lowercase 115, NOT uppercase 'S' = 83. Match lowercase.
+                k if ctrl && k == 's' as i32 => self.save_current(),
+                k if ctrl && k == 'n' as i32 => self.new_note(),
+                k if ctrl && k == 'p' as i32 => self.open_palette(),
+                k if ctrl && k == 'f' as i32 => self.open_find(),
+                k if ctrl && k == 'h' as i32 => {
                     self.open_find();
                     self.find.show_replace = true;
                 }
-                k if ctrl && k == 'Z' as i32 => {
-                    if shift {
-                        self.editor.redo();
-                    } else {
-                        self.editor.undo();
-                    }
+                k if ctrl && k == 'z' as i32 => {
+                    if shift { self.editor.redo(); } else { self.editor.undo(); }
                 }
-                k if ctrl && k == 'Y' as i32 => {
+                k if ctrl && k == 'y' as i32 => {
                     self.editor.redo();
                 }
-                k if ctrl && k == 'A' as i32 => self.editor.select_all(),
-                k if ctrl && k == 'C' as i32 => self.copy_selection(),
-                k if ctrl && k == 'X' as i32 => self.cut_selection(),
-                k if ctrl && k == 'V' as i32 => self.paste_clipboard(),
+                k if ctrl && k == 'a' as i32 => self.editor.select_all(),
+                k if ctrl && k == 'c' as i32 => self.copy_selection(),
+                k if ctrl && k == 'x' as i32 => self.cut_selection(),
+                k if ctrl && k == 'v' as i32 => self.paste_clipboard(),
                 k if k == key::ESCAPE => {
                     if self.find.open {
                         self.close_find();
@@ -1363,15 +1539,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let build = {
         let app = Rc::clone(&app);
-        move |frame: &mut loom::Frame, input: &Input| {
+        move |frame: &mut Frame, input: &Input| {
             let mut app = app.borrow_mut();
             app.consume_input(input);
 
             // Snapshot the per-frame state chrome needs. Borrowed mutably
             // inside the chrome::ChromeState, then actions are applied
             // after the build.
-            let working_rows = app.working_note_rows();
-            let history_rows = app.notes.clone();
+            let note_rows = app.note_rows();
             let trash_rows = app.trash_notes.clone();
             let save_state = if app.store.is_none() {
                 SaveState::InMemory
@@ -1381,9 +1556,15 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 SaveState::Saved
             };
             let (words, chars) = count_words_and_chars(app.editor.body());
-            let working_current = Some(app.editor.note().id);
+            // The current note is highlighted in the list. A brand-new
+            // unsaved buffer has no list entry yet, so don't highlight
+            // anything in that case (it would never match a row).
+            let current = if app.editor_note_unsaved {
+                None
+            } else {
+                Some(app.editor.note().id)
+            };
             let data_dir = app.data_dir.clone();
-            let display_size = app.display_size;
             // Copy out the notice strings so we don't hold an immutable
             // borrow of `app` across the chrome build (which needs &mut).
             let notice: Option<String> =
@@ -1391,6 +1572,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
             let mut actions: Vec<Action> = Vec::new();
             let mut cursor_over_text = false;
+            // Snapshot the panel-empty-space right-click flag BEFORE
+            // constructing ChromeState (which borrows context_menu
+            // mutably). If a row captured the right-click, context_menu
+            // will have a target; otherwise the panel menu opens.
+            let panel_menu_pending = app.pending_panel_right_click
+                && app.context_menu.target.is_none();
             {
                 let app_ref = &mut *app;
                 let view = &mut app_ref.view;
@@ -1412,20 +1599,17 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let palette = &mut app_ref.palette;
                 let find = &mut app_ref.find;
                 let context_menu = &mut app_ref.context_menu;
-                let confirm_close = &mut app_ref.confirm_close;
                 let note_bodies = &app_ref.note_bodies;
                 let mut st = chrome::ChromeState {
                     view,
                     expanded: app_ref.sidebar_expanded,
                     settings,
-                    working_notes: &working_rows,
-                    history_notes: &history_rows,
+                    notes: &note_rows,
                     trash_notes: &trash_rows,
                     note_bodies,
-                    working_current,
-                    history_current: working_current,
+                    current,
+                    viewing_trash: app_ref.viewing_trash,
                     data_dir: &data_dir,
-                    display_size,
                     save_state,
                     notice: notice.as_deref(),
                     word_count: words,
@@ -1434,12 +1618,23 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     sidebar_search,
                     sidebar_search_buf,
                     context_menu,
-                    confirm_close,
                     find,
                     actions: &mut actions,
+                    panel_menu_open: panel_menu_pending,
+                    panel_menu_anchor: Rect {
+                        x: app_ref.panel_menu_pos.0,
+                        y: app_ref.panel_menu_pos.1,
+                        w: 1.0,
+                        h: 1.0,
+                    },
                     cursor_over_text_input: &mut cursor_over_text,
+                    first_frame: app_ref.first_frame,
                 };
                 chrome::build(frame, &mut st);
+                // Chrome clears `first_frame` after seeding collapsing
+                // defaults; mirror that back to the App field so the next
+                // frame doesn't re-seed.
+                app_ref.first_frame = st.first_frame;
                 // If chrome edited the live (no-draft) settings copy, write
                 // it back. (When a draft exists, the changes already landed
                 // in `settings_draft` and will commit via SettingsSave.)
@@ -1451,6 +1646,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             for action in actions {
                 app.apply_action(action);
             }
+
+            // The panel context menu (if opened) was rendered by
+            // chrome::build via the panel_menu_open flag. Just clear
+            // the pending right-click; Action::NewNote arrives next
+            // frame if the user clicks "New Note" in the menu.
+            app.pending_panel_right_click = false;
 
             // Pick the cursor the compositor should show next frame. wisp
             // wants an I-beam over the editor's text area (matching the

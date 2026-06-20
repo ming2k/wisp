@@ -15,10 +15,11 @@ queue and applies each effect.
 
 | `Action` variant | Pushed by | Effect the host applies |
 |------------------|-----------|-------------------------|
-| `OpenNote(NoteId)` | Note row click, palette row click | Load and show that note |
+| `OpenNote(NoteId)` | Note row click, palette row click | Load and show that note. If the id is in trash, open it as a read-only preview (`viewing_trash = true`). |
 | `ToggleSidebar` | Strip file-text icon | Flip `expanded` |
-| `CloseWorkingNote(NoteId)` | Working context menu `Close` | Remove a clean note from the window's Working set |
-| `TrashNote(NoteId)` | Context menu `Trash` | Move the note to store trash |
+| `TrashNote(NoteId)` | Context menu `Trash` (active note) | Move the note to store trash |
+| `RestoreNote(NoteId)` | Context menu `Restore` (trashed note) | Move the note back from trash to `notes/` |
+| `DeletePermanently(NoteId)` | Context menu `Delete permanently` (trashed note) | Remove `trash/<id>.md` from disk; irreversible |
 | `FindNext` / `FindPrevious` | Find bar Prev / Next | Cycle the focused match |
 | `ReplaceOne` / `ReplaceAll` | Find bar Replace / All | Substitute matches in the body |
 

@@ -66,7 +66,7 @@ pub fn render_to_png(
 /// loom, so the sidebar styling can be eyeballed without a window/display
 /// server. Builds one quiescent frame (no input) over a sample note list.
 pub fn render_chrome_to_png(out: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    use loom::{Input, TextBuf, Ui};
+    use weave::{Input, Rect, TextBuf, Ui};
     use wisp_core::{NoteId, Settings};
 
     use crate::chrome;
@@ -86,16 +86,26 @@ pub fn render_chrome_to_png(out: &Path) -> Result<(), Box<dyn std::error::Error>
 
     let current = NoteId::new();
     let notes = vec![
-        (NoteId::new(), "Meeting notes".to_string()),
-        (NoteId::new(), "Grocery list".to_string()),
+        chrome::NoteRow {
+            id: current,
+            title: "Current note".to_string(),
+            alias: None,
+            dirty: true,
+        },
+        chrome::NoteRow {
+            id: NoteId::new(),
+            title: "Meeting notes".to_string(),
+            alias: None,
+            dirty: false,
+        },
+        chrome::NoteRow {
+            id: NoteId::new(),
+            title: "Grocery list".to_string(),
+            alias: None,
+            dirty: false,
+        },
     ];
     let trash_notes = vec![(NoteId::new(), "Old scratch".to_string())];
-    let working_notes = vec![chrome::NoteRow {
-        id: current,
-        title: "Current note".to_string(),
-        alias: None,
-        dirty: true,
-    }];
     let mut settings = Settings::default();
     let mut view = chrome::View::Settings;
     let mut actions = Vec::new();
@@ -109,7 +119,6 @@ pub fn render_chrome_to_png(out: &Path) -> Result<(), Box<dyn std::error::Error>
     let mut sidebar_search = chrome::SidebarSearch::new();
     let mut sidebar_search_buf = TextBuf::new(256, "");
     let mut context_menu = chrome::ContextMenuState::new();
-    let mut confirm_close = chrome::ConfirmCloseState::new();
     let note_bodies = std::collections::HashMap::new();
     let mut find = chrome::FindState::new();
     let mut chrome_cursor_over_text = false;
@@ -119,14 +128,12 @@ pub fn render_chrome_to_png(out: &Path) -> Result<(), Box<dyn std::error::Error>
                 view: &mut view,
                 expanded: true,
                 settings: &mut settings,
-                working_notes: &working_notes,
-                history_notes: &notes,
+                notes: &notes,
                 trash_notes: &trash_notes,
                 note_bodies: &note_bodies,
-                working_current: Some(current),
-                history_current: None,
+                current: Some(current),
+                viewing_trash: false,
                 data_dir: "/tmp/wisp",
-                display_size: (W as f32, H as f32),
                 save_state: chrome::SaveState::Saved,
                 notice: None,
                 word_count: 42,
@@ -135,10 +142,12 @@ pub fn render_chrome_to_png(out: &Path) -> Result<(), Box<dyn std::error::Error>
                 sidebar_search: &mut sidebar_search,
                 sidebar_search_buf: &mut sidebar_search_buf,
                 context_menu: &mut context_menu,
-                confirm_close: &mut confirm_close,
                 find: &mut find,
                 actions: &mut actions,
-                cursor_over_text_input: &mut chrome_cursor_over_text,
+                    cursor_over_text_input: &mut chrome_cursor_over_text,
+                    panel_menu_open: false,
+                    panel_menu_anchor: Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+                    first_frame: true,
             };
             chrome::build(f, &mut st);
         });

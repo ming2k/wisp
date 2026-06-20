@@ -12,7 +12,6 @@ path = "src/main.rs"
 [dependencies]
 wisp-core = { path = "../wisp-core" }
 wisp-render = { path = "../wisp-render" }
-loom.workspace = true
 weave.workspace = true
 png = "0.18"
 arboard = { version = "3", features = ["image-data", "wayland-data-control"] }

@@ -10,8 +10,7 @@ Both actions live behind a right-click context menu on the sidebar.
 
 ## Rename a note (set an alias)
 
-1. With the sidebar expanded, find the note under **Working** (unsaved
-   drafts) or **History** (saved notes).
+1. With the sidebar expanded, find the note in the **NOTES** list.
 2. **Right-click** the note row.
 3. Pick **Alias** from the context menu.
 4. Type the new display title directly in the sidebar row. The field starts
@@ -37,6 +36,21 @@ sidebar's **TRASH** group. Its alias stays associated with the same id, so the
 trash row keeps the same display title. If you trash the note currently open in
 the editor, wisp switches to the most-recent remaining note or a fresh blank
 one.
+
+## Preview, restore, or permanently delete a trashed note
+
+Trashed notes aren't gone yet — you can review them before deciding.
+
+- **Preview.** Left-click a row under **TRASH** to open the note in the
+  editor as a read-only preview. The status bar shows
+  "Trash preview · read-only"; keystrokes and edits are ignored until you
+  open an active note.
+- **Restore.** Right-click the trashed row and pick **Restore**. The note
+  moves back to `notes/<id>.md` and reappears in the **NOTES** list. If you
+  were previewing it, wisp reopens it as a normal editable note.
+- **Delete permanently.** Right-click the trashed row and pick
+  **Delete permanently**. This removes `trash/<id>.md` from disk and cannot
+  be undone.
 
 ## See Also
 

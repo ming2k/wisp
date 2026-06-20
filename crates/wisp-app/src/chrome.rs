@@ -8,7 +8,7 @@
 //! [`crate::page`]). The split is by fixed widths so the app knows the editor's
 //! origin without querying loom's layout: [`sidebar_width`].
 
-use loom::{Align, Color, Frame, Icon, LayoutOpts, OverlayOpts, Rect, TextBuf, Theme};
+use weave::{Align, Color, Frame, Icon, LayoutOpts, OverlayOpts, Rect, TextBuf, Theme};
 
 use std::collections::HashMap;
 
@@ -129,17 +129,12 @@ fn shift_color(color: Color, delta: i16) -> Color {
 pub enum Action {
     OpenNote(NoteId),
     ToggleSidebar,
-    /// Remove `id` from this window's Working set.
-    CloseWorkingNote(NoteId),
-    /// Confirm-dialog result: save `id` then close it from Working.
-    ConfirmCloseSave(NoteId),
-    /// Confirm-dialog result: close `id` from Working without saving
-    /// (discards the in-memory edits and any crash-recovery draft).
-    ConfirmCloseDiscard(NoteId),
-    /// Confirm-dialog result: dismiss the dialog, keep the note open.
-    ConfirmCloseCancel,
     /// Move `id` from active notes into the store trash.
     TrashNote(NoteId),
+    /// Move `id` from the store trash back into active notes.
+    RestoreNote(NoteId),
+    /// Permanently remove `id` from the trash (cannot be undone).
+    DeletePermanently(NoteId),
     /// Find bar: advance to the next match.
     FindNext,
     /// Find bar: advance to the previous match.
@@ -157,6 +152,8 @@ pub enum Action {
     /// Settings page: reset the draft to `Settings::default()` without
     /// leaving the page (Save/Cancel still decide whether it sticks).
     SettingsReset,
+    /// Create a fresh blank note (from the panel context menu or Ctrl+N).
+    NewNote,
 }
 
 /// One note row rendered by the sidebar. `alias` overrides `title` when shown.
@@ -165,12 +162,6 @@ pub struct NoteRow {
     pub title: String,
     pub alias: Option<String>,
     pub dirty: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SidebarRowSource {
-    Working,
-    History,
 }
 
 impl NoteRow {
@@ -332,6 +323,9 @@ mod sidebar_search_tests {
 pub struct ContextMenuState {
     /// The note the menu targets. `None` ⇒ menu closed.
     pub target: Option<NoteId>,
+    /// When `true`, `target` lives in the trash directory. The menu then
+    /// offers Restore / Delete permanently instead of Alias / Trash.
+    pub target_in_trash: bool,
     /// Anchor rect (last-frame geometry of the right-clicked row), in UI
     /// logical pixels. Used to position the overlay.
     pub anchor: Rect,
@@ -345,9 +339,6 @@ pub struct ContextMenuState {
     pub preedit: String,
     /// Optional byte range of the IME caret within `preedit`.
     pub preedit_caret: Option<(usize, usize)>,
-    /// Which sidebar group supplied `target`, used to show group-specific
-    /// menu entries such as Working's Close action.
-    pub source: Option<SidebarRowSource>,
     /// Set by widgets that want the overlay closed this frame. The actual
     /// `overlay_close` call must happen in `build_context_menu` (the same
     /// scope that opens/renders the overlay) so the hashed overlay id matches.
@@ -362,6 +353,7 @@ impl ContextMenuState {
     pub fn new() -> Self {
         ContextMenuState {
             target: None,
+            target_in_trash: false,
             anchor: Rect {
                 x: 0.0,
                 y: 0.0,
@@ -372,7 +364,6 @@ impl ContextMenuState {
             buf: String::new(),
             preedit: String::new(),
             preedit_caret: None,
-            source: None,
             close_overlay: false,
             open_overlay: false,
         }
@@ -392,14 +383,15 @@ impl ContextMenuState {
     }
 
     /// Open the menu for `id`, anchored at `rect`, in action-list mode.
-    pub fn open(&mut self, id: NoteId, rect: Rect, source: SidebarRowSource) {
+    /// `in_trash` switches the menu to Restore / Delete permanently.
+    pub fn open(&mut self, id: NoteId, in_trash: bool, rect: Rect) {
         self.target = Some(id);
+        self.target_in_trash = in_trash;
         self.anchor = rect;
         self.editing = false;
         self.buf.clear();
         self.preedit.clear();
         self.preedit_caret = None;
-        self.source = Some(source);
         self.open_overlay = true;
     }
 
@@ -407,11 +399,11 @@ impl ContextMenuState {
     /// not-editing).
     pub fn close(&mut self) {
         self.target = None;
+        self.target_in_trash = false;
         self.editing = false;
         self.buf.clear();
         self.preedit.clear();
         self.preedit_caret = None;
-        self.source = None;
         self.close_overlay = false;
         self.open_overlay = false;
     }
@@ -447,65 +439,6 @@ impl ContextMenuState {
 }
 
 impl Default for ContextMenuState {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// "Save changes before closing?" confirm dialog state. Rendered by chrome as
-/// a centred modal overlay ([`build_confirm_dialog`]); the host opens it from
-/// `apply_action(CloseWorkingNote)` when the targeted Working note is dirty.
-///
-/// The dialog is a true modal: the overlay layer is sized to the whole window
-/// (see `build_confirm_dialog`) so loom eclipses all base widgets and there
-/// is no click-outside dismissal — the user must pick a button (or press Esc,
-/// handled by the host, which cancels).
-pub struct ConfirmCloseState {
-    /// `Some(id)` while the dialog is asking what to do with note `id`.
-    pub pending_id: Option<NoteId>,
-    /// Display title of the pending note, shown in the message. Captured when
-    /// the dialog opens so chrome doesn't need to look it up.
-    pub title: String,
-    /// Set when the host opens the dialog; chrome consumes it to call
-    /// `overlay_open` from the same scope that renders the overlay (so the
-    /// hashed overlay id matches — same model as [`ContextMenuState`]).
-    pub open_overlay: bool,
-    /// Set by a dialog button to tear the overlay down this frame.
-    pub close_overlay: bool,
-}
-
-impl ConfirmCloseState {
-    pub fn new() -> Self {
-        ConfirmCloseState {
-            pending_id: None,
-            title: String::new(),
-            open_overlay: false,
-            close_overlay: false,
-        }
-    }
-
-    pub fn is_open(&self) -> bool {
-        self.pending_id.is_some()
-    }
-
-    /// Open the dialog for `id` (showing `title` in the message).
-    pub fn open(&mut self, id: NoteId, title: String) {
-        self.pending_id = Some(id);
-        self.title = title;
-        self.open_overlay = true;
-        self.close_overlay = false;
-    }
-
-    /// Clear all state (after a choice is made or the host cancels).
-    pub fn close(&mut self) {
-        self.pending_id = None;
-        self.title.clear();
-        self.open_overlay = false;
-        self.close_overlay = false;
-    }
-}
-
-impl Default for ConfirmCloseState {
     fn default() -> Self {
         Self::new()
     }
@@ -733,21 +666,23 @@ pub struct ChromeState<'a> {
     pub view: &'a mut View,
     pub expanded: bool,
     pub settings: &'a mut Settings,
-    pub working_notes: &'a [NoteRow],
-    pub history_notes: &'a [(NoteId, String)],
+    /// Every active note, most-recently-modified first. The host refreshes
+    /// this from `Store::list` whenever the set or ordering changes (save,
+    /// trash, alias). Dirty rows carry `NoteRow::dirty` and render with `*`.
+    pub notes: &'a [NoteRow],
     pub trash_notes: &'a [(NoteId, String)],
     /// Note bodies keyed by id, for full-text sidebar search (title/alias is
-    /// matched separately via the row). Covers Working and History notes; the
-    /// host keeps it fresh (current note on every edit, history on load).
+    /// matched separately via the row). The host keeps it fresh: the current
+    /// note on every edit, others on load.
     pub note_bodies: &'a HashMap<NoteId, String>,
-    /// Dirty note currently open in the editor, highlighted in Working.
-    pub working_current: Option<NoteId>,
-    /// Saved note currently open in the editor, highlighted in History.
-    pub history_current: Option<NoteId>,
+    /// Note currently open in the editor, highlighted in the list.
+    pub current: Option<NoteId>,
+    /// True when the editor is previewing a trashed note read-only. The
+    /// status bar reflects this so the user knows why their keystrokes
+    /// don't land; restore / permanently delete are reachable via the
+    /// row's right-click menu.
+    pub viewing_trash: bool,
     pub data_dir: &'a str,
-    /// Current window logical size `(w, h)` — used to anchor overlays
-    /// (menus) to window corners when no widget rect is available.
-    pub display_size: (f32, f32),
     /// Editor state surfaced in the status bar. Computed by the host from
     /// the live editor + store.
     pub save_state: SaveState,
@@ -768,14 +703,23 @@ pub struct ChromeState<'a> {
     /// frames; the host feeds keystrokes/IME via the per-frame `Input`.
     pub sidebar_search_buf: &'a mut TextBuf,
     pub context_menu: &'a mut ContextMenuState,
-    pub confirm_close: &'a mut ConfirmCloseState,
     pub find: &'a mut FindState,
     pub actions: &'a mut Vec<Action>,
+    /// Set by the host when a right-click landed in the panel's empty
+    /// space (not on a row). chrome::build opens a small context menu
+    /// anchored at this rect; clicking "New Note" pushes Action::NewNote.
+    /// The host clears this after the build.
+    pub panel_menu_open: bool,
+    pub panel_menu_anchor: Rect,
     /// Output: set to `true` by the build when the cursor is over a
     /// text-input widget (the search field) so the host can show a text
     /// (I-beam) cursor instead of the default arrow. The host zeroes it
     /// before each build; chrome only ever ORs into it.
     pub cursor_over_text_input: &'a mut bool,
+    /// Host sets this `true` on the very first build frame so chrome can
+    /// seed loom's retained widget state (e.g. `collapsing_set_open` for
+    /// the sidebar section defaults). Chrome sets it `false` after seeding.
+    pub first_frame: bool,
 }
 
 /// Build one frame of chrome: activity strip, optional note-list panel, and the
@@ -790,11 +734,11 @@ pub fn build(f: &mut Frame, st: &mut ChromeState<'_>) {
     f.row(|f| {
         // --- activity strip (always visible) -------------------------------
         // The strip icons act as tabs for the sidebar panel: FileText opens
-        // the notes list (Working/History), Search opens the quick-filter
-        // view. Clicking the active tab collapses the panel; clicking the
-        // inactive one switches the view in place. Settings is separate —
-        // it swaps the main region and has no panel of its own, so entering
-        // it also collapses any open panel.
+        // the notes list, Search opens the quick-filter view. Clicking the
+        // active tab collapses the panel; clicking the inactive one switches
+        // the view in place. Settings is separate — it swaps the main region
+        // and has no panel of its own, so entering it also collapses any
+        // open panel.
         let panel_search = *st.view == View::Editor && st.sidebar_search.open;
         let panel_notes = *st.view == View::Editor && !st.sidebar_search.open;
         f.size_next(STRIP_W, 0.0);
@@ -921,15 +865,26 @@ pub fn build(f: &mut Frame, st: &mut ChromeState<'_>) {
         // auto-dismissed the overlay (click-outside).
         build_context_menu(f, st);
 
-        // --- confirm dialog (modal, above the context menu) ---------------
-        // Only open while the host is asking what to do with a dirty Working
-        // note the user tried to close. Gates itself like the context menu.
-        build_confirm_dialog(f, st);
+        // --- panel empty-space context menu (right-click in sidebar bg) ----
+        build_panel_menu(f, st);
     });
 }
 
-/// The notes-list view of the sidebar panel — the FileText tab.
+/// The notes-list view of the sidebar panel — the FileText tab. Renders a
+/// single flat list of every active note (most-recently-modified first,
+/// supplied by the host) followed by the trashed-note group. Dirty rows
+/// carry an `*`; the row matching `st.current` is highlighted.
 fn build_notes_panel(f: &mut Frame, st: &mut ChromeState<'_>) {
+    // Snapshot first_frame before entering the closures (ChromeState is
+    // borrowed mutably inside them). The actual collapsing_set_open calls
+    // must happen INSIDE the scroll("note-list") scope — loom generates
+    // widget ids from the id stack, so "WORKING" at the panel top level
+    // and "WORKING" inside "note-list" are different nodes. Calling
+    // set_open at the wrong scope seeds a node the collapsing widget
+    // never reads.
+    let first_frame = st.first_frame;
+    st.first_frame = false;
+
     panel_title(f, "NOTES");
     f.column_ex(
         &LayoutOpts {
@@ -942,19 +897,26 @@ fn build_notes_panel(f: &mut Frame, st: &mut ChromeState<'_>) {
         |f| {
             f.flex(1.0);
             f.scroll("note-list", |f| {
-                f.collapsing("WORKING", |f| {
-                    if st.working_notes.is_empty() {
-                        sidebar_child_label(f, "No open notes");
+                // Seed the collapsing sections from the same scope where
+                // `collapsing` runs so the widget ids match.
+                if first_frame {
+                    f.collapsing_set_open("WORKING", true);
+                    f.collapsing_set_open("HISTORY", true);
+                    f.collapsing_set_open("TRASH", false);
+                }
+                f.collapsing("NOTES", |f| {
+                    if st.notes.is_empty() {
+                        sidebar_child_label(f, "No notes yet");
                     }
-                    for note in st.working_notes {
+                    for note in st.notes {
                         let label = note_label(note.display_title(), note.dirty);
                         if sidebar_note_row(
                             f,
                             st,
                             note.id,
                             &label,
-                            st.working_current == Some(note.id),
-                            SidebarRowSource::Working,
+                            st.current == Some(note.id),
+                            false,
                         ) {
                             st.actions.push(Action::OpenNote(note.id));
                         }
@@ -962,11 +924,11 @@ fn build_notes_panel(f: &mut Frame, st: &mut ChromeState<'_>) {
                 });
 
                 f.spacer(PANEL_GROUP_GAP);
-                f.collapsing("HISTORY", |f| {
-                    if st.history_notes.is_empty() {
-                        sidebar_child_label(f, "No saved history");
+                f.collapsing("TRASH", |f| {
+                    if st.trash_notes.is_empty() {
+                        sidebar_child_label(f, "Trash is empty");
                     }
-                    for (id, title) in st.history_notes.iter() {
+                    for (id, title) in st.trash_notes.iter() {
                         let label = if title.is_empty() {
                             "Untitled"
                         } else {
@@ -977,26 +939,11 @@ fn build_notes_panel(f: &mut Frame, st: &mut ChromeState<'_>) {
                             st,
                             *id,
                             label,
-                            st.history_current == Some(*id),
-                            SidebarRowSource::History,
+                            st.current == Some(*id),
+                            true,
                         ) {
                             st.actions.push(Action::OpenNote(*id));
                         }
-                    }
-                });
-
-                f.spacer(PANEL_GROUP_GAP);
-                f.collapsing("TRASH", |f| {
-                    if st.trash_notes.is_empty() {
-                        sidebar_child_label(f, "Trash is empty");
-                    }
-                    for (_id, title) in st.trash_notes.iter() {
-                        let label = if title.is_empty() {
-                            "Untitled"
-                        } else {
-                            title.as_str()
-                        };
-                        sidebar_note_row_readonly(f, label, false);
                     }
                 });
             });
@@ -1005,10 +952,9 @@ fn build_notes_panel(f: &mut Frame, st: &mut ChromeState<'_>) {
 }
 
 /// The quick-filter view of the sidebar panel — the Search tab. Renders a
-/// search field at the top, then a flat list of every note whose title matches
-/// once the query is non-empty. Working notes are listed first with `*` markers
-/// on dirty rows; History notes follow, deduped against Working so a note in
-/// the window's working set doesn't appear twice.
+/// search field at the top, then a flat list of every note whose title,
+/// alias, or body matches the query. The list is the same mtime-sorted
+/// `notes` slice the notes panel shows; the filter just narrows it.
 ///
 /// loom's textfield owns the editing (cursor, selection, IME preedit); the
 /// host forwards keystrokes/IME to it each frame via the `Input`. Chrome reads
@@ -1054,7 +1000,7 @@ fn build_search_panel(f: &mut Frame, st: &mut ChromeState<'_>) {
                 // A note matches when its title/alias OR its body contains
                 // the query. Title/alias comes from the row's display title;
                 // bodies live in the host-owned `note_bodies` map (kept fresh
-                // for the current note on every edit, history on load).
+                // for the current note on every edit, others on load).
                 let matches = |title: &str, id: NoteId| {
                     matches_query(title, &query)
                         || st
@@ -1064,62 +1010,26 @@ fn build_search_panel(f: &mut Frame, st: &mut ChromeState<'_>) {
                             .unwrap_or(false)
                 };
 
-                // Working notes first — keep the window's active context on top.
-                let visible_working: Vec<&NoteRow> = st
-                    .working_notes
+                let visible: Vec<&NoteRow> = st
+                    .notes
                     .iter()
                     .filter(|n| matches(n.display_title(), n.id))
                     .collect();
-                let working_ids: Vec<NoteId> = visible_working.iter().map(|n| n.id).collect();
 
-                // Saved notes that aren't already shown in Working.
-                let visible_history: Vec<&(NoteId, String)> = st
-                    .history_notes
-                    .iter()
-                    .filter(|(id, title)| {
-                        if working_ids.contains(id) {
-                            return false;
-                        }
-                        let t = if title.is_empty() {
-                            "Untitled"
-                        } else {
-                            title.as_str()
-                        };
-                        matches(t, *id)
-                    })
-                    .collect();
-
-                if visible_working.is_empty() && visible_history.is_empty() {
+                if visible.is_empty() {
                     sidebar_child_label(f, "No matches");
                 }
-                for note in visible_working {
+                for note in visible {
                     let label = note_label(note.display_title(), note.dirty);
                     if sidebar_note_row(
                         f,
                         st,
                         note.id,
                         &label,
-                        st.working_current == Some(note.id),
-                        SidebarRowSource::Working,
+                        st.current == Some(note.id),
+                        false,
                     ) {
                         st.actions.push(Action::OpenNote(note.id));
-                    }
-                }
-                for (id, title) in visible_history {
-                    let label = if title.is_empty() {
-                        "Untitled"
-                    } else {
-                        title.as_str()
-                    };
-                    if sidebar_note_row(
-                        f,
-                        st,
-                        *id,
-                        label,
-                        st.history_current == Some(*id),
-                        SidebarRowSource::History,
-                    ) {
-                        st.actions.push(Action::OpenNote(*id));
                     }
                 }
             });
@@ -1191,8 +1101,12 @@ fn build_status_bar(f: &mut Frame, st: &mut ChromeState<'_>) {
     let word_plural = if words == 1 { "word" } else { "words" };
     // A save/store warning takes over the left slot so the user actually sees
     // that their last save didn't land (or that they're in memory-only mode).
+    // A trash-preview notice is surfaced the same way so the user understands
+    // why their keystrokes don't land.
     let left = if let Some(n) = st.notice {
         format!("⚠ {n}")
+    } else if st.viewing_trash {
+        "Trash preview · read-only".to_string()
     } else if st.settings.show_word_count {
         format!(
             "{}    {words} {word_plural} · {chars} chars",
@@ -1204,9 +1118,13 @@ fn build_status_bar(f: &mut Frame, st: &mut ChromeState<'_>) {
     // Right side: stable, brief cue. Keep it short enough that left + right
     // never exceeds a 480px-wide window (the smallest we expect wisp to
     // run in). Detailed shortcuts live in docs/how-to and the README.
-    let right = match *st.view {
-        View::Editor => "Ctrl+S save · Ctrl+F find",
-        View::Settings => "Esc back to editor",
+    let right = if st.viewing_trash {
+        "Right-click for restore / delete"
+    } else {
+        match *st.view {
+            View::Editor => "Ctrl+S save · Ctrl+F find",
+            View::Settings => "Esc back to editor",
+        }
     };
     f.size_next(0.0, STATUS_BAR_H);
     f.column_ex(
@@ -1228,7 +1146,7 @@ fn build_status_bar(f: &mut Frame, st: &mut ChromeState<'_>) {
                 &LayoutOpts {
                     gap: 8.0,
                     pad: 0.0,
-                    cross: loom::Align::Center,
+                    cross: Align::Center,
                     ..Default::default()
                 },
                 |f| {
@@ -1303,13 +1221,16 @@ fn build_find_bar(f: &mut Frame, st: &mut ChromeState<'_>) {
 /// caller can open the note). Right-click opens the context menu overlay in
 /// place: chrome owns the overlay lifecycle (open via [`Frame::overlay_open`],
 /// dismissed by loom's click-outside / the host's Escape handler).
+///
+/// `in_trash` flips the context menu between Alias / Trash (active notes) and
+/// Restore / Delete permanently (trashed notes).
 fn sidebar_note_row(
     f: &mut Frame,
     st: &mut ChromeState<'_>,
     id: NoteId,
     label: &str,
     selected: bool,
-    source: SidebarRowSource,
+    in_trash: bool,
 ) -> bool {
     if st.context_menu.is_editing() && st.context_menu.target == Some(id) {
         let label = alias_edit_label(st.context_menu);
@@ -1339,18 +1260,10 @@ fn sidebar_note_row(
             // Record the target and anchor; the actual overlay_open happens
             // in `build_context_menu` so the overlay id is hashed in the same
             // scope where the overlay is rendered (loom ids are scoped).
-            st.context_menu.open(id, r.rect, source);
+            st.context_menu.open(id, in_trash, r.rect);
         }
     });
     clicked
-}
-
-fn sidebar_note_row_readonly(f: &mut Frame, label: &str, selected: bool) {
-    f.row(|f| {
-        f.spacer(NOTE_ROW_INDENT);
-        f.size_next(NOTE_ROW_W, 0.0);
-        f.selectable(label, selected);
-    });
 }
 
 fn sidebar_child_label(f: &mut Frame, label: &str) {
@@ -1404,12 +1317,32 @@ fn prev_char_boundary(s: &str, mut idx: usize) -> usize {
 /// close the overlay outside the frame (e.g. on `Enter` in the alias editor).
 pub const CTX_MENU_ID: &str = "note-context-menu";
 
-/// Stable overlay id for the "save changes before closing?" confirm dialog.
-/// Single-instance. Exposed so the host can close it outside the frame.
-pub const CONFIRM_DIALOG_ID: &str = "wisp-confirm-close";
+/// Stable overlay id for the panel empty-space context menu (right-click in
+/// the sidebar background, not on a row).
+pub const PANEL_MENU_ID: &str = "panel-context-menu";
+
+/// Panel empty-space context menu. Shown when the user right-clicks the
+/// sidebar background (not a row). Host sets `panel_menu_open` +
+/// `panel_menu_anchor`; this opens the overlay, renders "New Note", and
+/// pushes [`Action::NewNote`] on click. loom dismisses on click-outside.
+fn build_panel_menu(f: &mut Frame, st: &mut ChromeState<'_>) {
+    // Open the overlay when the host flagged an empty-space right-click.
+    if st.panel_menu_open {
+        f.overlay_open(PANEL_MENU_ID);
+        st.panel_menu_open = false;
+    }
+    let opts = OverlayOpts::default();
+    f.overlay(PANEL_MENU_ID, st.panel_menu_anchor, &opts, |f| {
+        if f.button("New Note") {
+            st.actions.push(Action::NewNote);
+            f.overlay_close(PANEL_MENU_ID);
+        }
+    });
+}
 
 /// Render the right-click context menu as a loom overlay. The overlay is
-/// anchored at `context_menu.anchor` (the row's rect) and shows Alias / Trash.
+/// anchored at `context_menu.anchor` (the row's rect) and shows Alias / Trash
+/// for active notes, or Restore / Delete permanently for trashed notes.
 ///
 /// Open/close is owned by chrome via [`Frame::overlay_open`] /
 /// [`Frame::overlay_close`]; loom dismisses the overlay automatically on
@@ -1460,7 +1393,7 @@ fn build_context_menu(f: &mut Frame, st: &mut ChromeState<'_>) {
     let opts = OverlayOpts {
         gap: 2.0,
         pad: 4.0,
-        cross: loom::Align::Stretch,
+        cross: Align::Stretch,
         bg: f.theme().bg(),
         border: f.theme().border(),
         border_width: 1.0,
@@ -1468,26 +1401,48 @@ fn build_context_menu(f: &mut Frame, st: &mut ChromeState<'_>) {
         min_width: 180.0,
     };
     f.overlay(CTX_MENU_ID, st.context_menu.anchor, &opts, |f| {
-        // Context-menu entries are flat rows, not filled buttons.
-        if st.context_menu.source == Some(SidebarRowSource::Working) && f.selectable("Close", false)
-        {
-            let id = st.context_menu.target.expect("menu requires a target note");
-            st.actions.push(Action::CloseWorkingNote(id));
-            st.context_menu.close();
-            st.context_menu.close_overlay = true;
-        }
-        if f.selectable("Alias", false) {
-            // Pre-fill with the existing alias (or the row's derived
-            // title) so the user starts from something recognizable.
-            let id = st.context_menu.target.expect("menu requires a target note");
-            let initial = note_title_for(st, id).unwrap_or_default();
-            st.context_menu.begin_editing(&initial);
-        }
-        if f.selectable("Trash", false) {
-            let id = st.context_menu.target.expect("menu requires a target note");
-            st.actions.push(Action::TrashNote(id));
-            st.context_menu.close();
-            st.context_menu.close_overlay = true;
+        // Context-menu entries are flat rows, not filled buttons. Trash
+        // targets get Restore / Delete permanently; active notes get the
+        // usual Alias / Trash pair.
+        if st.context_menu.target_in_trash {
+            if f.selectable("Restore", false) {
+                let id = st
+                    .context_menu
+                    .target
+                    .expect("menu requires a target note");
+                st.actions.push(Action::RestoreNote(id));
+                st.context_menu.close();
+                st.context_menu.close_overlay = true;
+            }
+            if f.selectable("Delete permanently", false) {
+                let id = st
+                    .context_menu
+                    .target
+                    .expect("menu requires a target note");
+                st.actions.push(Action::DeletePermanently(id));
+                st.context_menu.close();
+                st.context_menu.close_overlay = true;
+            }
+        } else {
+            if f.selectable("Alias", false) {
+                // Pre-fill with the existing alias (or the row's derived
+                // title) so the user starts from something recognizable.
+                let id = st
+                    .context_menu
+                    .target
+                    .expect("menu requires a target note");
+                let initial = note_title_for(st, id).unwrap_or_default();
+                st.context_menu.begin_editing(&initial);
+            }
+            if f.selectable("Trash", false) {
+                let id = st
+                    .context_menu
+                    .target
+                    .expect("menu requires a target note");
+                st.actions.push(Action::TrashNote(id));
+                st.context_menu.close();
+                st.context_menu.close_overlay = true;
+            }
         }
     });
 
@@ -1500,145 +1455,14 @@ fn build_context_menu(f: &mut Frame, st: &mut ChromeState<'_>) {
     }
 }
 
-/// Render the "save changes before closing?" confirm dialog as a centred modal
-/// overlay. The overlay layer is forced to the full window size (a transparent
-/// dimming backdrop) so loom eclipses every base widget: the user can't
-/// interact with the sidebar/editor while the dialog is up, and there's no
-/// click-outside dismissal — only the three buttons (or Esc on the host, which
-/// cancels) close it.
-fn build_confirm_dialog(f: &mut Frame, st: &mut ChromeState<'_>) {
-    if st.confirm_close.open_overlay {
-        if st.confirm_close.is_open() && !f.overlay_is_open(CONFIRM_DIALOG_ID) {
-            f.overlay_open(CONFIRM_DIALOG_ID);
-        }
-        st.confirm_close.open_overlay = false;
-    }
-
-    // If loom closed the overlay (shouldn't happen for a full-window layer,
-    // but be defensive) but our state still thinks it's open, resync.
-    if !f.overlay_is_open(CONFIRM_DIALOG_ID) {
-        if st.confirm_close.is_open() {
-            st.confirm_close.close();
-        }
-        return;
-    }
-    if !st.confirm_close.is_open() {
-        f.overlay_close(CONFIRM_DIALOG_ID);
-        return;
-    }
-
-    let (dw, dh) = st.display_size;
-    // Anchor covers the whole window; the body's fixed-size inner column makes
-    // the overlay layer measure to the full window (modal eclipse + dim).
-    let anchor = Rect {
-        x: 0.0,
-        y: 0.0,
-        w: dw,
-        h: dh,
-    };
-    let opts = OverlayOpts {
-        gap: 0.0,
-        pad: 0.0,
-        cross: Align::Stretch,
-        // Semi-transparent backdrop dims the app behind the dialog.
-        bg: Color::rgba(0, 0, 0, 120),
-        border: Color::TRANSPARENT,
-        border_width: 0.0,
-        radius: 0.0,
-        min_width: 0.0,
-    };
-    let id = st
-        .confirm_close
-        .pending_id
-        .expect("confirm dialog open requires a pending note id");
-    let title = st.confirm_close.title.clone();
-    f.overlay(CONFIRM_DIALOG_ID, anchor, &opts, |f| {
-        // Fixed full-window column so the layer measures to dw×dh (full
-        // eclipse). A centered card sits inside via flex spacers.
-        f.column_ex(
-            &LayoutOpts {
-                width: dw,
-                height: dh,
-                cross: Align::Center,
-                ..Default::default()
-            },
-            |f| {
-                f.flex(1.0);
-                f.spacer(0.0);
-                f.row_ex(
-                    &LayoutOpts {
-                        cross: Align::Center,
-                        ..Default::default()
-                    },
-                    |f| {
-                        f.flex(1.0);
-                        f.spacer(0.0);
-                        f.column_ex(
-                            &LayoutOpts {
-                                width: 320.0,
-                                gap: 10.0,
-                                pad: 16.0,
-                                bg: f.theme().bg(),
-                                radius: 8.0,
-                                cross: Align::Stretch,
-                                ..Default::default()
-                            },
-                            |f| {
-                                f.label(&format!("Save changes to “{title}” before closing?"));
-                                f.row_ex(
-                                    &LayoutOpts {
-                                        gap: 8.0,
-                                        cross: Align::Center,
-                                        ..Default::default()
-                                    },
-                                    |f| {
-                                        if f.button("Save") {
-                                            st.actions.push(Action::ConfirmCloseSave(id));
-                                            st.confirm_close.close_overlay = true;
-                                        }
-                                        if f.button("Don't Save") {
-                                            st.actions.push(Action::ConfirmCloseDiscard(id));
-                                            st.confirm_close.close_overlay = true;
-                                        }
-                                        if f.button("Cancel") {
-                                            st.actions.push(Action::ConfirmCloseCancel);
-                                            st.confirm_close.close_overlay = true;
-                                        }
-                                    },
-                                );
-                            },
-                        );
-                        f.flex(1.0);
-                        f.spacer(0.0);
-                    },
-                );
-                f.flex(1.0);
-                f.spacer(0.0);
-            },
-        );
-    });
-
-    if st.confirm_close.close_overlay {
-        st.confirm_close.close_overlay = false;
-        f.overlay_close(CONFIRM_DIALOG_ID);
-    }
-}
-
 /// Best-effort lookup of a note's display title from the chrome's current
 /// frame state — used to pre-fill the alias editor. Returns the derived title
 /// when no alias is set.
 fn note_title_for(st: &ChromeState<'_>, id: NoteId) -> Option<String> {
-    for row in st.working_notes {
-        if row.id == id {
-            return Some(row.display_title().to_string());
-        }
-    }
-    for (nid, title) in st.history_notes {
-        if *nid == id {
-            return Some(title.clone());
-        }
-    }
-    None
+    st.notes
+        .iter()
+        .find(|row| row.id == id)
+        .map(|row| row.display_title().to_string())
 }
 
 /// Index into `presets` of the value nearest `value` (clamped to the range).

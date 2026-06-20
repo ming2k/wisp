@@ -74,11 +74,16 @@ The same recovery logic runs when you switch to another note that has a draft.
 ### Editing and dirty state
 
 While you type, paste, or undo, wisp keeps the changed body in memory and
-marks the note **dirty**. The window title shows a leading `•`. The sidebar's
-**WORKING** section is a window-level set of notes opened in this session;
-dirty rows show a `*`, but clean opened notes can stay there too.
+marks the note **dirty**. The window title shows a leading `•`; the sidebar
+row for the note shows a `*`.
 
-Nothing is written to the saved `.md` file during this phase. The only disk
+A brand-new note (Ctrl+N, or right-click → New Note) starts as a blank
+in-memory buffer with no row in the list. **The first edit persists it
+immediately**, so the note shows up in the sidebar right away — there is no
+window where a "created" note is missing from the list. After that eager
+save, the normal dirty flow applies.
+
+Nothing else is written to the saved `.md` file during editing. The only disk
 activity is the crash-recovery autosave described below.
 
 ### Crash-recovery autosave
@@ -102,7 +107,7 @@ Pressing `Ctrl+S` (or selecting **Save**) commits the in-memory body to disk:
 2. The temporary file is renamed over `notes/<id>.md`, so a crash mid-write
    cannot truncate the existing note.
 3. The note's draft is discarded, because the saved body and editor now agree.
-4. The dirty flag clears, the Working row loses its `*`, and the sidebar
+4. The dirty flag clears, the sidebar row loses its `*`, and the sidebar
    refreshes.
 
 Saving an empty note deletes its `notes/<id>.md` file instead. This prevents
@@ -110,18 +115,18 @@ abandoned "new notes" from piling up.
 
 ### Switching notes
 
-When you open a different note, the previous note stays in the window's
-Working set. If it was dirty, its in-memory version is stashed so switching
-back restores the unsaved edits. Clean Working rows are just navigation
-context; close them from the Working context menu when they are no longer
-relevant. If wisp exits normally with dirty notes, those edits are lost unless
-you saved them — only crash recovery is automatic.
+When you open a different note, wisp stashes the current note's in-flight body
+in memory. Switching back restores the unsaved edits — you can keep several
+notes open with uncommitted changes and bounce between them without losing
+your place. The stash is per-process; on a clean exit, only the notes you
+explicitly saved are persisted (the crash-recovery autosave below covers the
+rest).
 
 ### Trash and delete
 
 Trashing a note from the sidebar context menu:
 
-1. Saves any dirty edits first, so nothing is lost.
+1. Saves any in-flight edits first, so nothing is lost.
 2. Moves `notes/<id>.md` to `trash/<id>.md`, keeping the same stable id.
 3. Discards any draft for that note.
 4. Switches the editor to the next most-recent note, or a fresh blank note if

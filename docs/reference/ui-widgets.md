@@ -27,7 +27,7 @@ and `chrome::build` consumes it.
 |------|---------|
 | `View` | `Editor` or `Settings` — which screen the main region shows |
 | `SaveState` | `Saved`, `Modified`, `InMemory` — status-bar save label |
-| `Action` | Post-frame request pushed by a widget (open note, close Working row, trash note, find, ...) |
+| `Action` | Post-frame request pushed by a widget (open note, trash note, find, ...) |
 | `NoteRow` | One sidebar row: `id`, `title`, optional `alias`, `dirty` flag |
 | `PaletteState` | `Ctrl+P` note-switcher: `open`, `query`, `results`, `selected` |
 | `SidebarSearch` | Inline sidebar filter: `open`, `query` |

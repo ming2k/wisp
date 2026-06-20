@@ -179,6 +179,49 @@ impl Store {
         self.data_root.join("aliases")
     }
 
+    /// Path to the session-state file (last-active note id).
+    pub fn session_path(&self) -> PathBuf {
+        self.config_root.join("session")
+    }
+
+    /// Load the last-saved session: the id of the note that was active when
+    /// the session was saved. Returns `None` if no session file exists
+    /// (first launch) or the id is stale (trashed / deleted since the
+    /// session was saved — silently filtered).
+    ///
+    /// Legacy format note: previous versions persisted a `working=` line
+    /// listing the window's Working set. That concept is gone; the line is
+    /// ignored when present so old session files migrate cleanly.
+    pub fn load_session(&self) -> Option<NoteId> {
+        let Ok(text) = fs::read_to_string(self.session_path()) else {
+            return None;
+        };
+        let mut current = None;
+        for line in text.lines() {
+            let Some((key, val)) = line.split_once('=') else { continue };
+            if key.trim() == "current" {
+                let val = val.trim();
+                if !val.is_empty() {
+                    if let Some(id) = NoteId::parse(val) {
+                        if self.path_for(id).exists() {
+                            current = Some(id);
+                        }
+                    }
+                }
+            }
+        }
+        current
+    }
+
+    /// Persist the session atomically: the currently-active note id.
+    /// Called whenever the active note changes so a restart always
+    /// restores the user's last context.
+    pub fn save_session(&self, current: Option<NoteId>) -> io::Result<()> {
+        let current_str = current.map(|id| id.encode_base32()).unwrap_or_default();
+        let body = format!("current={current_str}\n");
+        fsutil::write_atomic(&self.session_path(), body.as_bytes())
+    }
+
     /// Load persisted [`Settings`], or defaults if none are saved yet.
     ///
     /// For backward compatibility, if no settings file exists in the config
@@ -409,6 +452,44 @@ impl Store {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e),
         }
+    }
+
+    /// Restore a note from the trash back into the active notes directory.
+    /// Missing trashed notes are not an error. The note keeps its original
+    /// `<id>.md` filename so aliases and cross-references still match.
+    pub fn restore(&self, id: NoteId) -> io::Result<()> {
+        let src = self.trash_path_for(id);
+        let dst = self.path_for(id);
+        match fs::rename(&src, &dst) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Permanently delete a note from the trash. Missing notes are not an
+    /// error. Use [`Store::delete`] for active notes; this only removes the
+    /// trashed copy.
+    pub fn delete_permanently(&self, id: NoteId) -> io::Result<()> {
+        match fs::remove_file(self.trash_path_for(id)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Load a trashed note by id (reads from `trash_dir` instead of
+    /// `notes_dir`). Used when the user previews a trashed note before
+    /// deciding to restore or permanently delete it.
+    pub fn load_trash(&self, id: NoteId) -> io::Result<Note> {
+        let path = self.trash_path_for(id);
+        let body = fs::read_to_string(&path)?;
+        Ok(Note {
+            id,
+            body,
+            created_ms: id.timestamp_ms(),
+            modified_ms: file_modified_ms(&path).unwrap_or_else(|| id.timestamp_ms()),
+        })
     }
 
     fn list_dir(&self, dir: &Path, aliases: &Aliases) -> io::Result<Vec<NoteMeta>> {
@@ -745,6 +826,68 @@ mod tests {
         assert_eq!(trash.len(), 1);
         assert_eq!(trash[0].id, n.id);
         assert_eq!(trash[0].display_title(), "Custom name");
+    }
+
+    #[test]
+    fn restore_moves_note_back_to_active_list() {
+        let t = TempStore::new();
+        let mut n = t.store.create();
+        n.body = "# Hello\nbody".into();
+        t.store.save(&mut n).unwrap();
+
+        t.store.trash(n.id).unwrap();
+        assert!(t.store.list_trash(&Aliases::new()).unwrap().len() == 1);
+
+        // Restore: trash empties, active list has the note again, and the
+        // body survives the round-trip.
+        t.store.restore(n.id).unwrap();
+        assert!(t.store.list_trash(&Aliases::new()).unwrap().is_empty());
+        let loaded = t.store.load(n.id).unwrap();
+        assert_eq!(loaded.body, "# Hello\nbody");
+    }
+
+    #[test]
+    fn restore_is_idempotent_for_missing_trash() {
+        let t = TempStore::new();
+        let id = NoteId::new();
+        // Restoring a note that was never trashed is a no-op.
+        t.store.restore(id).unwrap();
+    }
+
+    #[test]
+    fn delete_permanently_removes_trashed_note() {
+        let t = TempStore::new();
+        let mut n = t.store.create();
+        n.body = "x".into();
+        t.store.save(&mut n).unwrap();
+        t.store.trash(n.id).unwrap();
+
+        // After permanent deletion the note is gone from trash and cannot
+        // be loaded as either an active note or a trashed one.
+        t.store.delete_permanently(n.id).unwrap();
+        assert!(t.store.list_trash(&Aliases::new()).unwrap().is_empty());
+        assert!(t.store.load_trash(n.id).is_err());
+        assert!(t.store.load(n.id).is_err());
+    }
+
+    #[test]
+    fn delete_permanently_is_idempotent() {
+        let t = TempStore::new();
+        let id = NoteId::new();
+        t.store.delete_permanently(id).unwrap();
+        t.store.delete_permanently(id).unwrap();
+    }
+
+    #[test]
+    fn load_trash_reads_trashed_body() {
+        let t = TempStore::new();
+        let mut n = t.store.create();
+        n.body = "# Preview me\nin trash".into();
+        t.store.save(&mut n).unwrap();
+        t.store.trash(n.id).unwrap();
+
+        let trashed = t.store.load_trash(n.id).unwrap();
+        assert_eq!(trashed.body, "# Preview me\nin trash");
     }
 
     #[test]
