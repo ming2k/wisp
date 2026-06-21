@@ -308,6 +308,63 @@ impl Editor {
         self.insert("\n");
     }
 
+    /// Exit a fenced code block when the caret is on one of its content
+    /// lines. If the block is still open (no closing fence), this inserts a
+    /// closing fence (matching the opener's backtick count) at the end of
+    /// the caret's line plus a fresh line below it and moves the caret
+    /// there; if the block is already closed, the caret jumps to the start
+    /// of the line after the closing fence. Returns `true` if the editor
+    /// state changed.
+    ///
+    /// Returns `false` when the caret isn't on a content line of a fenced
+    /// block, so the caller can fall back to a plain newline. Driven by
+    /// `Ctrl+Enter` — a quick escape hatch so typing inside ` ``` ` doesn't
+    /// box you in.
+    pub fn exit_code_block(&mut self) -> bool {
+        let ctx = match crate::doc::code_block_at(&self.note.body, self.caret) {
+            Some(c) => c,
+            None => return false,
+        };
+
+        match ctx.close_start {
+            Some(close_start) => {
+                // Jump the caret past the closing fence's terminating
+                // newline (or to end of body if there's no trailing
+                // newline). No insertion needed — the closer is already
+                // there.
+                let after = self.note.body[close_start..]
+                    .find('\n')
+                    .map(|i| close_start + i + 1)
+                    .unwrap_or(self.note.body.len());
+                if self.caret == after {
+                    return false;
+                }
+                self.set_caret(after);
+                true
+            }
+            None => {
+                // Unterminated block: append a closing fence (matching the
+                // opener's backtick count) at the end of the body, plus a
+                // fresh blank line for the caret to land on. Anything
+                // already typed below the caret stays inside the block as
+                // code content; the closer goes after the last line.
+                let body_len = self.note.body.len();
+                let needs_leading_newline =
+                    !self.note.body.is_empty() && !self.note.body.ends_with('\n');
+                let prefix = if needs_leading_newline { "\n" } else { "" };
+                let ticks = "`".repeat(ctx.open_backticks);
+                let snippet = format!("{prefix}{ticks}\n");
+                self.begin_op(OpTag::Insert);
+                self.note.body.push_str(&snippet);
+                self.caret = body_len + snippet.len();
+                self.anchor = None;
+                self.goal_col = None;
+                self.touch();
+                true
+            }
+        }
+    }
+
     /// Delete the character before the caret, or the whole selection if one
     /// is active. Returns whether anything changed.
     pub fn backspace(&mut self) -> bool {
@@ -826,6 +883,100 @@ mod tests {
         e.insert("cd");
         assert_eq!(e.body(), "ab\ncd");
         assert_eq!(e.caret_line_col(), (1, 2));
+    }
+
+    // ---- exit_code_block (Ctrl+Enter) --------------------------------
+
+    #[test]
+    fn exit_code_block_unterminated_inserts_closer() {
+        // Caret on a content line in an unterminated block.
+        // bytes: 0..3 "```", 3 '\n', 4..15 "fn foo() {}", 15 '\n', 16.. "more"
+        let mut e = ed("```\nfn foo() {}\nmore", 11);
+        assert!(e.exit_code_block());
+        // The closer lands at the end of the body, so "more" stays inside
+        // the block as content; the caret moves past the inserted fence.
+        assert_eq!(e.body(), "```\nfn foo() {}\nmore\n```\n");
+        assert_eq!(e.caret(), "```\nfn foo() {}\nmore\n```\n".len());
+    }
+
+    #[test]
+    fn exit_code_block_unterminated_at_body_end() {
+        // Body has no trailing newline; caret in an unterminated block.
+        let mut e = ed("```\ncode", 7);
+        assert!(e.exit_code_block());
+        assert_eq!(e.body(), "```\ncode\n```\n");
+        assert_eq!(e.caret(), "```\ncode\n```\n".len());
+    }
+
+    #[test]
+    fn exit_code_block_unterminated_with_trailing_newline() {
+        // Body already ends with '\n'; the inserted closer reuses it
+        // rather than adding a blank content line.
+        let mut e = ed("```\ncode\n", 7);
+        assert!(e.exit_code_block());
+        assert_eq!(e.body(), "```\ncode\n```\n");
+        assert_eq!(e.caret(), "```\ncode\n```\n".len());
+    }
+
+    #[test]
+    fn exit_code_block_terminated_jumps_past_closer() {
+        // bytes: 0..3 "```", 3 '\n', 4..8 "code", 8 '\n', 9..12 "```",
+        //         12 '\n', 13.. "para"
+        let mut e = ed("```\ncode\n```\npara", 6);
+        assert!(e.exit_code_block());
+        // Body is unchanged.
+        assert_eq!(e.body(), "```\ncode\n```\npara");
+        // Caret lands at the start of "para".
+        assert_eq!(e.caret(), 13);
+    }
+
+    #[test]
+    fn exit_code_block_terminated_no_trailing_newline() {
+        // Closing fence is at end of body (no '\n' after it). Caret should
+        // jump to end of body.
+        let mut e = ed("```\ncode\n```", 6);
+        assert!(e.exit_code_block());
+        assert_eq!(e.body(), "```\ncode\n```");
+        assert_eq!(e.caret(), "```\ncode\n```".len());
+    }
+
+    #[test]
+    fn exit_code_block_outside_is_noop() {
+        let mut e = ed("just text", 3);
+        assert!(!e.exit_code_block());
+        assert_eq!(e.body(), "just text");
+        assert_eq!(e.caret(), 3);
+    }
+
+    #[test]
+    fn exit_code_block_on_opening_fence_is_noop() {
+        // Caret on the opening fence line — not a content line.
+        let mut e = ed("```\ncode\n```\n", 1);
+        assert!(!e.exit_code_block());
+    }
+
+    #[test]
+    fn exit_code_block_on_closing_fence_is_noop() {
+        // Caret on the closing fence line — not a content line.
+        let mut e = ed("```\ncode\n```\n", 10);
+        assert!(!e.exit_code_block());
+    }
+
+    #[test]
+    fn exit_code_block_matches_opener_backtick_count() {
+        // A 4-backtick opener must produce a 4-backtick closer.
+        let mut e = ed("````\ncode\nmore", 8);
+        assert!(e.exit_code_block());
+        assert_eq!(e.body(), "````\ncode\nmore\n````\n");
+    }
+
+    #[test]
+    fn exit_code_block_is_one_undo_step() {
+        let mut e = ed("```\ncode", 6);
+        assert!(e.exit_code_block());
+        assert_eq!(e.body(), "```\ncode\n```\n");
+        assert!(e.undo());
+        assert_eq!(e.body(), "```\ncode");
     }
 
     #[test]

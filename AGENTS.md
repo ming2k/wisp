@@ -14,6 +14,3 @@ documentation. AI assistants may read it and suggest changes in chat, but must
 not create, edit, move, or delete files inside it; a human maintainer applies
 policy changes.
 
-## Code
-
-This project is using [flux](../flux), If there’s anything within `flux`’s scope of responsibilities, you can update `flux` at any time. `flux` and the current project complement and improve each other. 

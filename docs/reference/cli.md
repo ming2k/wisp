@@ -30,6 +30,7 @@ Any other argument prints a usage message and exits with status 2.
 |-------|--------|
 | Printable keys | Insert text at the caret |
 | `Enter` | Insert a newline |
+| `Ctrl+Enter` | Inside a fenced code block, exit it: append a closing fence (or jump past an existing one) and land the caret on a fresh line below. Outside a code block, behaves like `Enter` |
 | `Backspace` / `Delete` | Delete before / at the caret |
 | `Tab` | Insert four spaces |
 | Arrow keys | Move the caret by character or line |

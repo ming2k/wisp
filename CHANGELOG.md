@@ -7,6 +7,15 @@ pre-1.0, minor versions may include breaking changes.
 
 ### Editor
 
+- **Exit code blocks with `Ctrl+Enter`.** Typing inside a fenced code
+  block no longer boxes you in: `Ctrl+Enter` either appends a closing
+  fence (matching the opener's backtick count) at the end of the block
+  and lands the caret on a fresh line below, or — if the block already
+  has a closer — jumps the caret past it. Outside a code block the
+  shortcut behaves like a plain `Enter`, so it's safe to press
+  habitually. The closing fence uses the same number of backticks as
+  the opener, so 4-backtick "wrapper" fences keep working.
+
 - **Source mode (`Ctrl+/`).** A single-keystroke toggle flips the editor
   between the default **preview** view (the WYSIWYG form — headings,
   bullets, bold, links, and images render live) and **source mode**,

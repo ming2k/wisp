@@ -1600,8 +1600,21 @@ impl App {
                     }
                 }
                 k if k == key::RETURN => {
-                    self.editor.newline();
-                    self.note_edit();
+                    if ctrl {
+                        // Ctrl+Enter: escape a fenced code block when the
+                        // caret is inside one; otherwise behave like a
+                        // plain Enter so the shortcut stays harmless
+                        // outside code fences.
+                        if self.editor.exit_code_block() {
+                            self.note_edit();
+                        } else {
+                            self.editor.newline();
+                            self.note_edit();
+                        }
+                    } else {
+                        self.editor.newline();
+                        self.note_edit();
+                    }
                 }
                 k if k == key::TAB => {
                     self.editor.insert("    ");

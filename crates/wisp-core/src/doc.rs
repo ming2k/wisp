@@ -54,6 +54,73 @@ pub fn is_closing_fence(line: &str, open_backticks: usize) -> bool {
     backticks >= open_backticks && rest[backticks..].trim().is_empty()
 }
 
+/// Context for the fenced code block containing a byte offset. Returned by
+/// [`code_block_at`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CodeBlockAt {
+    /// Number of backticks in the opening fence (3 or more). The closer
+    /// must use at least this many.
+    pub open_backticks: usize,
+    /// Byte offset of the *start* of the closing fence line, if the block
+    /// has one; `None` for an unterminated (still-open) block.
+    pub close_start: Option<usize>,
+}
+
+/// If `byte_offset` lands on a content line of a fenced code block (not on
+/// the opening or closing fence line itself), returns that block's context.
+/// Used by the editor's "exit code block" affordance (`Ctrl+Enter`): a
+/// still-open block reports [`CodeBlockAt::close_start`] as `None` so the
+/// editor knows to insert a closer, while a closed block points at the
+/// existing closer so the caret can jump past it.
+pub fn code_block_at(body: &str, byte_offset: usize) -> Option<CodeBlockAt> {
+    if byte_offset > body.len() {
+        return None;
+    }
+    let caret_line_start = body[..byte_offset].rfind('\n').map(|i| i + 1).unwrap_or(0);
+
+    let mut in_code = false;
+    let mut open_backticks: usize = 0;
+    let mut open_line_start: usize = 0;
+
+    let mut pos = 0;
+    for line in body.split_inclusive('\n') {
+        let line_end = pos + line.len();
+        let text = line.strip_suffix('\n').unwrap_or(line);
+
+        if !in_code {
+            if let Some(ticks) = opening_fence(text) {
+                in_code = true;
+                open_backticks = ticks;
+                open_line_start = pos;
+            }
+        } else if is_closing_fence(text, open_backticks) {
+            // If the caret's line was inside this block (strictly between
+            // the opening fence and this closer), return its context now.
+            if caret_line_start > open_line_start && caret_line_start < pos {
+                return Some(CodeBlockAt {
+                    open_backticks,
+                    close_start: Some(pos),
+                });
+            }
+            in_code = false;
+        }
+
+        pos = line_end;
+    }
+
+    // Body ended while still inside a fence: if the caret is on one of the
+    // block's content lines (strictly past the opening fence), return the
+    // unterminated-block context.
+    if in_code && caret_line_start > open_line_start {
+        return Some(CodeBlockAt {
+            open_backticks,
+            close_start: None,
+        });
+    }
+
+    None
+}
+
 /// Parse a note body into blocks.
 pub fn parse(body: &str) -> Vec<Block> {
     let mut blocks = Vec::new();
@@ -586,6 +653,109 @@ mod tests {
             vec![Block::Code {
                 lines: vec!["code".into(), "```ruby".into()]
             }]
+        );
+    }
+
+    // ---- code_block_at (Ctrl+Enter exit) ------------------------------
+
+    #[test]
+    fn code_block_at_unterminated_content_line() {
+        // Caret on "code" inside an unterminated block.
+        // bytes: 0..3 "```", 3 '\n', 4..8 "code"
+        let ctx = code_block_at("```\ncode", 6);
+        assert_eq!(
+            ctx,
+            Some(CodeBlockAt {
+                open_backticks: 3,
+                close_start: None,
+            })
+        );
+    }
+
+    #[test]
+    fn code_block_at_terminated_content_line() {
+        // bytes: 0..3 "```", 3 '\n', 4..8 "code", 8 '\n', 9..12 "```"
+        let ctx = code_block_at("```\ncode\n```", 6);
+        assert_eq!(
+            ctx,
+            Some(CodeBlockAt {
+                open_backticks: 3,
+                close_start: Some(9),
+            })
+        );
+    }
+
+    #[test]
+    fn code_block_at_on_opening_fence_is_none() {
+        // Caret on the "```" line itself — not a content line.
+        assert_eq!(code_block_at("```\ncode\n```", 1), None);
+    }
+
+    #[test]
+    fn code_block_at_on_closing_fence_is_none() {
+        // Caret on the closing "```" line — not a content line.
+        assert_eq!(code_block_at("```\ncode\n```", 10), None);
+    }
+
+    #[test]
+    fn code_block_at_outside_block_is_none() {
+        // Plain paragraph text.
+        assert_eq!(code_block_at("just text", 4), None);
+        // Text after a closed block.
+        assert_eq!(code_block_at("```\ncode\n```\nafter", 13), None);
+    }
+
+    #[test]
+    fn code_block_at_handles_backtick_count() {
+        // A 4-backtick fence: closer must use >= 4 backticks.
+        // bytes: 0..3 "````", 4 '\n', 5..8 "code", 9 '\n', 10..13 "````"
+        let body = "````\ncode\n````";
+        let ctx = code_block_at(body, 7);
+        assert_eq!(
+            ctx,
+            Some(CodeBlockAt {
+                open_backticks: 4,
+                close_start: Some(10),
+            })
+        );
+        // A 3-backtick inner line does NOT close a 4-backtick block.
+        // bytes: 0..3 "````", 4 '\n', 5..7 "```", 8 '\n', 9..12 "````"
+        let body = "````\n```\n````";
+        let ctx = code_block_at(body, 6);
+        assert_eq!(
+            ctx,
+            Some(CodeBlockAt {
+                open_backticks: 4,
+                close_start: Some(9),
+            })
+        );
+    }
+
+    #[test]
+    fn code_block_at_picks_the_right_block() {
+        // Two separate blocks; caret in the second.
+        let body = "```\na\n```\ntext\n```\nb\n```";
+        // bytes:
+        //   0..3  "```"
+        //   3     '\n'
+        //   4     'a'
+        //   5     '\n'
+        //   6..9  "```"
+        //   9     '\n'
+        //   10..14 "text"
+        //   14    '\n'
+        //   15..18 "```"
+        //   18    '\n'
+        //   19    'b'
+        //   20    '\n'
+        //   21..24 "```"
+        let ctx = code_block_at(body, 19);
+        assert_eq!(
+            ctx,
+            Some(CodeBlockAt {
+                open_backticks: 3,
+                close_start: Some(21),
+            })
         );
     }
 }

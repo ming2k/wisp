@@ -20,7 +20,7 @@ use crate::page::Highlight;
 /// Width of the always-visible activity strip, logical pixels.
 pub const STRIP_W: f32 = 48.0;
 /// Width of the note-list panel shown when the sidebar is expanded.
-pub const PANEL_W: f32 = 232.0;
+pub const PANEL_W: f32 = 256.0;
 /// Height of the bottom status bar in the editor view. The editor's
 /// viewport is shortened by this so the bar never overlaps the page.
 ///
@@ -31,9 +31,15 @@ const PANEL_PAD: f32 = 12.0;
 const PANEL_ROW_GAP: f32 = 6.0;
 const PANEL_GROUP_GAP: f32 = 10.0;
 const PANEL_TITLE_H: f32 = 44.0;
-const SEARCH_FIELD_W: f32 = 168.0;
+const SEARCH_FIELD_W: f32 = 192.0;
 const NOTE_ROW_INDENT: f32 = 14.0;
-const NOTE_ROW_W: f32 = PANEL_W - PANEL_PAD * 2.0 - NOTE_ROW_INDENT;
+/// Sidebar scrollbar width, logical px. Mirrors the `scrollbar_width`
+/// token configured in [`chrome_theme`]: loom reserves this much
+/// cross-axis space inside a scrolling panel, so [`NOTE_ROW_W`] subtracts
+/// it too and rows never paint under the thumb (and don't reflow when the
+/// bar appears/disappears). Keep the two values in sync.
+const SIDEBAR_SCROLLBAR_W: f32 = 8.0;
+const NOTE_ROW_W: f32 = PANEL_W - PANEL_PAD * 2.0 - NOTE_ROW_INDENT - SIDEBAR_SCROLLBAR_W;
 
 /// Settings form layout, logical px.
 const SETTINGS_PAD: f32 = 20.0;
@@ -112,6 +118,11 @@ pub fn sidebar_width(expanded: bool) -> f32 {
 /// UI shape without editing individual widgets.
 pub fn chrome_theme(dark: bool) -> Theme {
     let theme = if dark { Theme::dark() } else { Theme::light() };
+    // Scrollbar pills: white-on-dark / black-on-light, calm at rest and
+    // brightening through hover to drag. The sidebar surface is tinted a
+    // few ticks off the body bg, so a neutral pill reads cleanly over it.
+    let (pr, pg, pb) = if dark { (0xff, 0xff, 0xff) } else { (0x00, 0x00, 0x00) };
+    let track_a = if dark { 0x14 } else { 0x10 };
     theme
         .with_corner_radius(4.0)
         .with_border_width(1.0)
@@ -119,6 +130,13 @@ pub fn chrome_theme(dark: bool) -> Theme {
         // accent-tinted glyph, keep only the background tint. The strip
         // reads as a quiet flat column instead of a row of accent marks.
         .with_active_indicator_width(0.0)
+        .with_scrollbar_width(SIDEBAR_SCROLLBAR_W)
+        .with_scrollbar_radius(SIDEBAR_SCROLLBAR_W * 0.5)
+        .with_scrollbar_min_thumb_h(28.0)
+        .with_scrollbar_track_color(Color::rgba(pr, pg, pb, track_a))
+        .with_scrollbar_thumb_color(Color::rgba(pr, pg, pb, 0x33))
+        .with_scrollbar_thumb_hover_color(Color::rgba(pr, pg, pb, 0x66))
+        .with_scrollbar_thumb_active_color(Color::rgba(pr, pg, pb, 0x99))
 }
 
 fn chrome_surfaces(theme: Theme) -> ChromeSurfaces {
