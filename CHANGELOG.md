@@ -5,6 +5,39 @@ pre-1.0, minor versions may include breaking changes.
 
 ## Unreleased
 
+### Editor
+
+- **Source mode (`Ctrl+/`).** A single-keystroke toggle flips the editor
+  between the default **preview** view (the WYSIWYG form — headings,
+  bullets, bold, links, and images render live) and **source mode**,
+  which shows every line's Markdown verbatim: `#`/`-`/`>` markers,
+  `**bold**` / `` `code` `` / `[[wikilink]]` syntax, `![alt](src)`
+  image source, and fenced-code opening/closing backticks. Code-block
+  syntax highlighting and the gutter stay on in source mode. The choice
+  persists in `settings` (`source_mode=…`) so it survives restarts, and
+  there's a **Source mode** checkbox on the settings page. Useful for
+  inspecting formatting, copy-pasting Markdown out, or editing markup
+  the preview hides.
+- **Paragraph breaks render again.** A blank line (`\n\n`) now paints as one
+  empty row, so a double newline reads as a real paragraph break with a clear
+  gap — distinct from a single `\n`, which stays a CommonMark soft-break and
+  flows into the same wrapped line. A regression had collapsed blank lines to
+  zero height, jamming paragraphs and headings against the text above them.
+  Blank lines are now a fixed-height row whether or not the caret rests on
+  them, so moving the caret onto or off a blank line no longer reflows the
+  paragraphs below it.
+- **Cleaner in-paragraph editing.** When the caret enters a paragraph, each
+  source line shows on its own row with its raw markup, but the source `\n`
+  between rows is no longer drawn as a literal `\n` glyph — the row break
+  itself is the newline. The caret/selection/click mapping is now a direct
+  1:1 over source bytes, which also removed a chunk of bespoke offset-mapping
+  code.
+- **Down-arrow no longer stalls.** Visual-line Up/Down stepped by the caret's
+  glyph height, which is shorter than the row, so pressing Down often landed
+  back inside the same row and the caret got stuck. It now steps by the row's
+  true stride (a new page metric), so Down advances line-by-line symmetrically
+  with Up.
+
 ### Sidebar
 
 - **User-defined groups (Favorites).** A new **Star** icon on the activity

@@ -72,9 +72,9 @@ on what is open, in this priority:
    `query`, `Backspace` edits, `Escape` or the `✕` closes.
 5. **Editor** — otherwise keystrokes go to the document.
 
-Global shortcuts (`Ctrl+S`, `Ctrl+N`, `Ctrl+F`, `Ctrl+P`, `Ctrl+H`) are handled
-before this chain so they work regardless of focus. The mapping of keys to
-editor commands is in the [CLI reference](../../reference/cli.md).
+Global shortcuts (`Ctrl+S`, `Ctrl+N`, `Ctrl+F`, `Ctrl+P`, `Ctrl+H`, and the
+view-toggle `Ctrl+/`) are handled before this chain so they work regardless of
+focus. The mapping of keys to editor commands is in the [CLI reference](../../reference/cli.md).
 
 ### Find bar
 

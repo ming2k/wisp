@@ -1353,7 +1353,13 @@ fn build_status_bar(f: &mut Frame, st: &mut ChromeState<'_>) {
         "Right-click for restore / delete"
     } else {
         match *st.view {
-            View::Editor => "Ctrl+S save · Ctrl+F find",
+            View::Editor => {
+                if st.settings.source_mode {
+                    "Ctrl+/ preview · Ctrl+S save"
+                } else {
+                    "Ctrl+/ source mode · Ctrl+S save · Ctrl+F find"
+                }
+            }
             View::Settings => "Esc back to editor",
         }
     };
@@ -1826,6 +1832,7 @@ fn settings_page(f: &mut Frame, st: &mut ChromeState<'_>) {
                 st.settings.tab_width = TAB_WIDTHS[tab_idx];
                 f.checkbox("Code line numbers", &mut st.settings.code_line_numbers);
                 f.checkbox("Show invisible spaces", &mut st.settings.show_invisibles);
+                f.checkbox("Source mode (show Markdown markup)", &mut st.settings.source_mode);
                 f.checkbox("Auto-pair brackets and quotes", &mut st.settings.auto_pair);
                 f.checkbox("Show word count", &mut st.settings.show_word_count);
                 let mut startup_sel = match st.settings.startup {

@@ -36,6 +36,7 @@ Any other argument prints a usage message and exits with status 2.
 | `Home` / `End` | Move to line start / end |
 | `Ctrl+S` | Save the current note |
 | `Ctrl+N` | Start a new note |
+| `Ctrl+/` | Toggle between preview (WYSIWYG) and Markdown source mode for the current note |
 | Mouse wheel | Scroll the editor, or the note list when the pointer is over it |
 | `Esc` | Leave the settings page back to the editor |
 | Notes icon (strip) | Open the sidebar on the notes-list view (all notes, most-recently-modified first); click again to collapse |

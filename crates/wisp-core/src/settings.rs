@@ -156,6 +156,10 @@ pub struct Settings {
     pub code_line_numbers: bool,
     /// Render markers for trailing whitespace.
     pub show_invisibles: bool,
+    /// Render the entire document as Markdown source (markers, fences,
+    /// and image syntax all shown verbatim) instead of the WYSIWYG
+    /// "preview" view. Toggled at runtime with `Ctrl+/`.
+    pub source_mode: bool,
     /// Auto-pair brackets, quotes, and Markdown emphasis as you type.
     pub auto_pair: bool,
     /// Show the word / character count in the status bar.
@@ -177,6 +181,7 @@ impl Default for Settings {
             tab_width: DEFAULT_TAB_WIDTH,
             code_line_numbers: true,
             show_invisibles: false,
+            source_mode: false,
             auto_pair: true,
             show_word_count: true,
             sidebar_expanded: true,
@@ -257,6 +262,11 @@ impl Settings {
                         s.show_invisibles = b;
                     }
                 }
+                "source_mode" => {
+                    if let Some(b) = parse_bool(value) {
+                        s.source_mode = b;
+                    }
+                }
                 "auto_pair" => {
                     if let Some(b) = parse_bool(value) {
                         s.auto_pair = b;
@@ -295,6 +305,7 @@ impl Settings {
              tab_width={}\n\
              code_line_numbers={}\n\
              show_invisibles={}\n\
+             source_mode={}\n\
              auto_pair={}\n\
              show_word_count={}\n\
              sidebar_expanded={}\n\
@@ -307,6 +318,7 @@ impl Settings {
             self.tab_width,
             self.code_line_numbers,
             self.show_invisibles,
+            self.source_mode,
             self.auto_pair,
             self.show_word_count,
             self.sidebar_expanded,
@@ -340,6 +352,7 @@ mod tests {
         assert_eq!(s.tab_width, DEFAULT_TAB_WIDTH);
         assert!(s.auto_pair);
         assert!(s.show_word_count);
+        assert!(!s.source_mode);
         assert_eq!(s.startup, StartupMode::LastNote);
     }
 
@@ -363,6 +376,7 @@ mod tests {
             tab_width: 2.0,
             code_line_numbers: true,
             show_invisibles: true,
+            source_mode: true,
             auto_pair: false,
             show_word_count: false,
             sidebar_expanded: false,
@@ -426,5 +440,19 @@ mod tests {
         assert!(!ThemeMode::Auto.resolve(None));
         assert!(ThemeMode::Dark.resolve(None));
         assert!(!ThemeMode::Light.resolve(Some(true)));
+    }
+
+    #[test]
+    fn source_mode_loads_and_defaults_false() {
+        // Missing key falls back to the default (false).
+        let dir = std::env::temp_dir().join(format!("wisp-settings-{}", crate::NoteId::new()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings");
+        fs::write(&path, "theme=dark\n").unwrap();
+        assert!(!Settings::load(&path).source_mode);
+        // Explicit value is honoured.
+        fs::write(&path, "source_mode=true\n").unwrap();
+        assert!(Settings::load(&path).source_mode);
+        fs::remove_dir_all(&dir).ok();
     }
 }

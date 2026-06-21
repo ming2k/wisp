@@ -627,6 +627,13 @@ impl App {
         }
     }
 
+    /// Toggle the WYSIWYG (preview) ↔ Markdown source-mode view (bound to
+    /// `Ctrl+/`). Persists the choice so it survives restarts.
+    fn toggle_source_mode(&mut self) {
+        self.settings.source_mode = !self.settings.source_mode;
+        self.persist_settings();
+    }
+
     /// Given the full editor region width, return the (possibly narrowed)
     /// text-column width and the left offset for it.
     fn editor_column(&self, full_w: f32) -> (f32, f32) {
@@ -1434,6 +1441,7 @@ impl App {
             line_mult: self.settings.line_height,
             code_line_numbers: self.settings.code_line_numbers,
             show_invisibles: self.settings.show_invisibles,
+            source_mode: self.settings.source_mode,
         };
         Some(page::hit_test_note(
             engine,
@@ -1462,7 +1470,7 @@ impl App {
     /// paint, compute the target y one line-height away, and hit-test.
     /// `shift` extends the selection instead of clearing it.
     fn move_visual_line(&mut self, direction: i32, shift: bool) {
-        let (cx, cy_abs, ch) = match self.last_caret_rect {
+        let (cx, cy_abs, stride) = match self.last_caret_rect {
             Some(r) => r,
             None => {
                 // First frame or caret offscreen: fall back to source-line
@@ -1485,9 +1493,18 @@ impl App {
 
         let goal_x = self.goal_x.unwrap_or(cx);
         // `last_caret_rect` stores absolute (unscrolled) coordinates;
-        // editor_hit_test takes screen-local y. Convert by subtracting
-        // the current scroll offset.
-        let target_y_local = (cy_abs - self.scroll_y) + (direction as f32) * ch;
+        // editor_hit_test takes screen-local y. Convert by subtracting the
+        // current scroll offset. `cy_abs` is the caret row's *top*; step into
+        // the adjacent row. Going down needs a full current-row stride to
+        // clear the row (the caret sits at its top); going up only needs to
+        // cross the top edge, so a hair above it lands in the previous row
+        // regardless of that row's height.
+        let row_top_local = cy_abs - self.scroll_y;
+        let target_y_local = if direction > 0 {
+            row_top_local + stride + 1.0
+        } else {
+            row_top_local - 1.0
+        };
         let sidebar_w = chrome::sidebar_width(self.sidebar_expanded);
         let full_w = (self.display_size.0 - sidebar_w).max(1.0);
         let (page_w, _x_off) = self.editor_column(full_w);
@@ -1501,13 +1518,14 @@ impl App {
             // Preserve the goal so the next Up/Down stays at this x even
             // if the new caret lands on a narrower line.
             self.goal_x = Some(goal_x);
-            // Optimistically advance the cached caret rect by one line
-            // height in the movement direction. The next paint will
-            // recompute the true rect, but this keeps rapid same-batch
-            // key repeats moving in the right direction (otherwise the
-            // second press would re-target the old y and stall).
-            if let Some((_, cy_abs, ch)) = self.last_caret_rect {
-                self.last_caret_rect = Some((goal_x, cy_abs + (direction as f32) * ch, ch));
+            // Optimistically advance the cached caret rect by one row stride
+            // in the movement direction. The next paint recomputes the true
+            // rect, but this keeps rapid same-batch key repeats moving in the
+            // right direction (otherwise the second press would re-target the
+            // old y and stall).
+            if let Some((_, cy_abs, stride)) = self.last_caret_rect {
+                self.last_caret_rect =
+                    Some((goal_x, cy_abs + (direction as f32) * stride, stride));
             }
         }
     }
@@ -1555,6 +1573,7 @@ impl App {
                 k if ctrl && k == 'c' as i32 => self.copy_selection(),
                 k if ctrl && k == 'x' as i32 => self.cut_selection(),
                 k if ctrl && k == 'v' as i32 => self.paste_clipboard(),
+                k if ctrl && k == '/' as i32 => self.toggle_source_mode(),
                 k if k == key::ESCAPE => {
                     if self.find.open {
                         self.close_find();
@@ -1937,6 +1956,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 line_mult: app.settings.line_height,
                 code_line_numbers: app.settings.code_line_numbers,
                 show_invisibles: app.settings.show_invisibles,
+                source_mode: app.settings.source_mode,
             };
             let family = app.flux_family();
             let ime_preedit = app.ime_preedit.clone();
@@ -2084,8 +2104,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 // so visual-line Up/Down can target the adjacent wrapped
                 // line without waiting for a repaint. Absolute (page)
                 // coordinates; the handler adds scroll_y for hit-testing.
+                // Store the caret line's row *stride* (not the glyph height):
+                // visual-line Up/Down steps by a full row, and the glyph box is
+                // shorter than the row.
                 app.last_caret_rect = match (metrics.caret_x, metrics.caret_y) {
-                    (Some(cx), Some(cy)) => Some((cx, cy, metrics.caret_h)),
+                    (Some(cx), Some(cy)) => Some((cx, cy, metrics.caret_advance)),
                     _ => None,
                 };
                 let max_scroll = (metrics.content_height + page::MARGIN - viewport_h).max(0.0);
