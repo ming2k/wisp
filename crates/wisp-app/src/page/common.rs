@@ -7,6 +7,8 @@
 
 use wisp_render::{flux, Family, Style, TextEngine};
 
+use crate::page::block::CodeLineStatus;
+
 /// Mono family pinning for code runs. Body text inherits the engine-wide
 /// default family (see `TextEngine::set_default_family`); code always
 /// renders monospace regardless of the chosen body family.
@@ -103,9 +105,6 @@ pub(crate) struct Styled<'a> {
     pub(crate) style: Style,
     /// Background bar (code blocks).
     pub(crate) code_bg: bool,
-    /// Plain body text — eligible for inline `**bold**` / `` `code` ``
-    /// styling when it is not the caret's line.
-    pub(crate) inline: bool,
     /// Draw a tinted vertical bar at the left edge (blockquote).
     pub(crate) quote: bool,
     /// Render a checkbox glyph before the text (task list item). `true` =
@@ -175,16 +174,58 @@ pub(crate) fn source_lines(body: &str) -> impl Iterator<Item = (usize, &str)> {
     })
 }
 
+/// Compute the set of **invisible** blank source-line indices — blank lines
+/// that take zero vertical space.
+///
+/// In the Typora-style newline model, ALL blank lines between blocks are
+/// invisible. The visual paragraph spacing is provided by [`PARA_GAP`] in the
+/// paragraph painter, not by empty rows. The very last source line is always
+/// visible (it's the end-of-document caret-rest position). Blank lines inside
+/// code blocks are never collapsed.
+pub(crate) fn invisible_blank_lines(
+    source: &[(usize, &str)],
+    code_status: &[CodeLineStatus],
+) -> std::collections::HashSet<usize> {
+    use std::collections::HashSet;
+    let mut invisible = HashSet::new();
+    if source.is_empty() {
+        return invisible;
+    }
+    let last = source.len() - 1;
+
+    let in_code_at = |i: usize| {
+        matches!(
+            code_status.get(i),
+            Some(
+                CodeLineStatus::Opening(_)
+                    | CodeLineStatus::Content(_)
+                    | CodeLineStatus::Closing(_)
+            )
+        )
+    };
+
+    for (i, &(_, text)) in source.iter().enumerate() {
+        if i == last {
+            continue; // trailing empty line always visible
+        }
+        if text.trim().is_empty() && !in_code_at(i) {
+            invisible.insert(i);
+        }
+    }
+    invisible
+}
+
 /// Vertical advance for one source line, given its styled line-height `lh`.
 ///
 /// Shared by `paint_note` and `hit_test_note` so the painted layout and
 /// click hit-testing can never drift apart. The rules encode wisp's newline
 /// model:
 ///
-/// - **Blank line** → `lh`: one empty row. This is what makes a double newline
-///   (`\n\n`) read as a paragraph break with a clear gap, as opposed to a
-///   single `\n` soft-break, which the paragraph painter flows into the same
-///   wrapped line (no row of its own).
+/// - **Blank line** → `lh`: one empty row. In the Typora-style model,
+///   between-block blank lines are invisible (zero advance, see
+///   [`invisible_blank_lines`]); the paragraph gap comes from `PARA_GAP`
+///   in the paragraph painter. This branch is reached only by the trailing
+///   empty line (the end-of-document caret-rest position).
 /// - **Code line** → `lh + LINE_GAP`: tight uniform spacing so the background
 ///   bars tile seamlessly.
 /// - **Heading** → `lh + PARA_GAP`: a block-level break gets breathing room
@@ -253,17 +294,18 @@ pub(crate) fn paint_line_selection(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::page::{code_line_status, scan_code_blocks};
 
     #[test]
-    fn line_advance_blank_line_is_a_full_paragraph_gap() {
-        // The newline-rendering regression: a blank line (a `\n\n` paragraph
-        // separator) must occupy one full empty row, not collapse to zero.
-        // Otherwise a double newline renders identically to a single `\n`
-        // soft-break and paragraphs jam together with no visible gap.
+    fn line_advance_blank_line_advances_one_row() {
+        // The trailing empty line (end-of-document caret-rest position)
+        // must advance one full row so the caret has a valid y position.
+        // Between-block blank lines are invisible (zero advance); only this
+        // trailing blank reaches the `is_blank` branch.
         let lh = 30.0;
         let blank = line_advance(lh, false, true, false);
-        assert_eq!(blank, lh, "blank line must advance one empty row");
-        assert!(blank > 0.0, "blank line must create visible separation");
+        assert_eq!(blank, lh, "trailing blank must advance one empty row");
+        assert!(blank > 0.0, "trailing blank must have visible height");
     }
 
     #[test]
@@ -278,5 +320,73 @@ mod tests {
         // A code-block blank line stays on the tight code stride, not the
         // paragraph row (code takes precedence over the blank rule).
         assert_eq!(line_advance(lh, true, true, false), lh + LINE_GAP);
+    }
+
+    fn src(body: &str) -> Vec<(usize, &str)> {
+        source_lines(body).collect()
+    }
+
+    fn no_code(n: usize) -> Vec<CodeLineStatus> {
+        vec![CodeLineStatus::None; n]
+    }
+
+    // ---- invisible_blank_lines (Typora-style: ALL blanks invisible) --
+
+    #[test]
+    fn invisible_blanks_double_newline() {
+        let body = "foo\n\nbar";
+        let source = src(body);
+        let code_status = no_code(source.len());
+        let inv = invisible_blank_lines(&source, &code_status);
+        // Source: [foo(0), ""(4), bar(5)]. Line 1 is blank → invisible.
+        assert!(inv.contains(&1), "blank between paragraphs is invisible");
+        assert_eq!(inv.len(), 1);
+    }
+
+    #[test]
+    fn invisible_blanks_triple_newline() {
+        let body = "foo\n\n\nbar";
+        let source = src(body);
+        let code_status = no_code(source.len());
+        let inv = invisible_blank_lines(&source, &code_status);
+        // Source: [foo(0), ""(4), ""(5), bar(6)]. Lines 1, 2 invisible.
+        assert!(inv.contains(&1));
+        assert!(inv.contains(&2));
+        assert_eq!(inv.len(), 2);
+    }
+
+    #[test]
+    fn invisible_blanks_doc_start() {
+        let body = "\n\nfoo";
+        let source = src(body);
+        let code_status = no_code(source.len());
+        let inv = invisible_blank_lines(&source, &code_status);
+        // Source: [""(0), ""(1), foo(2)]. Lines 0, 1 invisible (not last).
+        assert!(inv.contains(&0));
+        assert!(inv.contains(&1));
+        assert_eq!(inv.len(), 2);
+    }
+
+    #[test]
+    fn invisible_blanks_trailing_always_visible() {
+        let body = "foo\n\n\n";
+        let source = src(body);
+        let code_status = no_code(source.len());
+        let inv = invisible_blank_lines(&source, &code_status);
+        // Source: [foo(0), ""(4), ""(5), ""(6)]. Lines 1, 2 invisible.
+        // Line 3 (last) always visible.
+        assert!(inv.contains(&1));
+        assert!(inv.contains(&2));
+        assert!(!inv.contains(&3), "trailing blank always visible");
+    }
+
+    #[test]
+    fn invisible_blanks_skip_code_blocks() {
+        let body = "```\n\n\n```";
+        let blocks = scan_code_blocks(body, None);
+        let code_status = code_line_status(body, &blocks);
+        let source = src(body);
+        let inv = invisible_blank_lines(&source, &code_status);
+        assert!(inv.is_empty(), "blanks inside code blocks are never invisible");
     }
 }

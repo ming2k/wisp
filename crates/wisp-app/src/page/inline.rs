@@ -1,12 +1,21 @@
 //! Inline-level rendering: classify a source line by its Markdown role and
 //! draw it with inline markup (`**bold**`, `` `code` ``, `[[wikilink]]`)
-//! hidden, plus the click X → byte helpers for both literal-source and
-//! inline-rendered lines.
+//! hidden by default, plus the click X → byte helpers for both literal-source
+//! and inline-rendered lines.
+//!
+//! The unified inline-reveal renderer ([`render_inline_with_reveal`]) is the
+//! single source of truth for how inline markup is shown across every
+//! non-code line kind (paragraph body, heading, bullet, blockquote, task
+//! item). Block-level markers (`#`, `-`, `>`, `[ ]`) still reveal per-line
+//! (handled by the callers); inline markup reveals per element — only the
+//! element(s) the caret is adjacent to (source byte ±1) draw their `**`,
+//! `` ` ``, `[[`/`]]` markers verbatim. Source mode ([`Layout::source_mode`])
+//! forces every element adjacent so the whole document renders as raw
+//! Markdown.
 //!
 //! The block painters ([`crate::page::block`]) call into [`classify`] when the
 //! main loop reaches a stand-alone line (heading / bullet / quote / image /
-//! body fallthrough). When the caret lands on the line, the main loop instead
-//! re-renders the raw source verbatim — see `paint_note`.
+//! body fallthrough).
 
 use wisp_render::{flux, style, Style, TextEngine, Theme};
 
@@ -65,7 +74,6 @@ pub(crate) fn classify<'a>(
             indent: 0.0,
             style: style((body_px - 2.0).max(8.0), theme.muted).with_family(MONO),
             code_bg: true,
-            inline: false,
             quote: false,
             checkbox: None,
             bullet: false,
@@ -82,7 +90,6 @@ pub(crate) fn classify<'a>(
             indent: QUOTE_INSET,
             style: style(body_px, theme.muted),
             code_bg: false,
-            inline: true,
             quote: true,
             checkbox: None,
             bullet: false,
@@ -95,7 +102,6 @@ pub(crate) fn classify<'a>(
             indent: QUOTE_INSET,
             style: style(body_px, theme.muted),
             code_bg: false,
-            inline: true,
             quote: true,
             checkbox: None,
             bullet: false,
@@ -118,7 +124,6 @@ pub(crate) fn classify<'a>(
             indent: 0.0,
             style: style(size, theme.text),
             code_bg: false,
-            inline: false,
             quote: false,
             checkbox: None,
             bullet: false,
@@ -147,7 +152,6 @@ pub(crate) fn classify<'a>(
                 indent,
                 style: style(body_px, theme.text),
                 code_bg: false,
-                inline: true,
                 quote: false,
                 checkbox: Some(false),
                 bullet: false,
@@ -166,7 +170,6 @@ pub(crate) fn classify<'a>(
                 indent,
                 style: style(body_px, theme.text),
                 code_bg: false,
-                inline: true,
                 quote: false,
                 checkbox: Some(true),
                 bullet: false,
@@ -178,7 +181,6 @@ pub(crate) fn classify<'a>(
             indent,
             style: style(body_px, theme.text),
             code_bg: false,
-            inline: true,
             quote: false,
             checkbox: None,
             bullet: true,
@@ -192,48 +194,10 @@ pub(crate) fn classify<'a>(
         indent: 0.0,
         style: style(body_px, theme.text),
         code_bg: false,
-        inline: true,
         quote: false,
         checkbox: None,
         bullet: false,
     }
-}
-
-/// Draw a body line as styled inline spans (markers hidden): `**bold**` in a
-/// heavier weight, `` `code` `` in the muted colour. Segments are laid out
-/// left-to-right by measured advance. Returns the final pen x (the right edge
-/// of the last drawn span), used by the trailing-whitespace indicator.
-pub(crate) fn draw_inline(
-    canvas: &flux::Canvas,
-    engine: &TextEngine,
-    x0: f32,
-    y: f32,
-    text: &str,
-    base: &Style,
-    theme: Theme,
-) -> f32 {
-    let mut x = x0;
-    for span in wisp_core::inline_spans(text) {
-        if span.text.is_empty() {
-            continue;
-        }
-        let mut st = *base;
-        if span.bold {
-            st.weight = 700.0;
-        }
-        if span.code {
-            st.color = theme.muted.to_flux();
-        }
-        // Wikilinks render in the accent colour so they read as clickable.
-        // (`flux::text`'s `Style` doesn't expose underline yet — once it does,
-        // we'll add one here for clearer link affordance.)
-        if span.link.is_some() {
-            st.color = theme.accent.to_flux();
-        }
-        engine.draw(canvas, x, y, &span.text, &st);
-        x += engine.measure(&span.text, &st).width;
-    }
-    x
 }
 
 /// Draw a faint `·` under each trailing whitespace character, starting at
@@ -304,78 +268,197 @@ pub(crate) fn line_hit_plain(
     start + (marker_len + byte).min(raw.len())
 }
 
-/// Map an editor-local click X to a source byte offset on one inline-rendered
-/// line.
+/// Walk a slice of inline-rendered text. When `canvas` is `Some`, draw each
+/// inline element to it; in all cases, return `byte_to_x` — a vec indexed by
+/// **source-byte offset within the slice** giving the canvas x at which that
+/// byte starts. `byte_to_x[0] == x0` and `byte_to_x[slice.len()]` is the x
+/// just past the last byte. Values are in canvas coordinates (starting at
+/// `x0`), so callers can use them directly for selection rectangles, the
+/// caret position, and click hit-testing.
 ///
-/// `display` is the structurally-stripped text (heading `#` / bullet `-` /
-/// quote `>` prefixes removed by [`classify`]), but it may still contain
-/// inline markup (`**bold**`, `` `code` ``, `[[wikilink]]`). When the line
-/// is painted *without* the caret on it, [`draw_inline`] hides those
-/// markers — so the user sees `"bold"` but `display` contains `"**bold**"`.
-/// Measuring the click against `display` (with markers) gives a wrong
-/// pixel→byte mapping.
+/// This is the single shared renderer for inline markup across every
+/// non-code line kind (paragraph slices, heading/bullet/quote/task bodies).
 ///
-/// Fix: walk [`wisp_core::inline_spans`] the same way `draw_inline` does,
-/// measuring each span with its own style (bold spans are wider, etc.) and
-/// accumulating pen-X. When the click falls inside a span, find the byte
-/// within that span and map it back to the source via a parallel cursor
-/// that skips markup bytes.
+/// Per-element reveal:
+/// - `**bold**` / `` `code` `` / `[[wikilink]]`: when the caret is adjacent
+///   (source byte within ±1 of the markup's `[abs_lo, abs_hi]` range) OR
+///   `reveal_all` is true (source mode), the markers draw verbatim in `base`
+///   and the text draws in `base` too; otherwise the markers are skipped and
+///   the text draws with its inline style applied (bold weight, code muted,
+///   link accent).
+/// - `\x01` placeholder (a source `\n` folded into a paragraph's inline
+///   flow — single `\n` is a CommonMark soft break): always renders as a
+///   space. The `\n` is implicit (Typora-style), never shown as a glyph.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn line_hit_inline(
+pub(crate) fn render_inline_with_reveal(
+    canvas: Option<&flux::Canvas>,
     engine: &TextEngine,
     theme: Theme,
-    raw: &str,
-    start: usize,
-    x: f32,
-    line_x: f32,
-    marker_len: usize,
-    display: &str,
-    st: &Style,
-) -> usize {
-    if x <= line_x || display.is_empty() {
-        return start;
+    slice: &str,
+    src_lo: usize,
+    caret_src: Option<usize>,
+    reveal_all: bool,
+    base: &Style,
+    x0: f32,
+    y: f32,
+) -> Vec<f32> {
+    // One entry per byte boundary. The first entry (for byte 0) is added by
+    // the first span's leading/text loop; we do NOT pre-push an extra entry
+    // here, because that would shift every `byte_to_x[N]` to mean byte N-1
+    // (an off-by-one that misaligns the caret, click mapping, and adjacency
+    // trigger).
+    //
+    // Per-byte resolution: every drawn text run — plain spans, the text inside
+    // a `**bold**`/`` `code` ``/`[[link]]` element, and revealed markers — is
+    // walked char-by-char so each char's start x is recorded (multi-byte
+    // continuation bytes share their char's x). This is what lets the caret and
+    // click mapping resolve *inside* an inline element rather than treating it
+    // as one indivisible glyph. Drawing char-by-char (rather than one shaped
+    // run) trades a little cross-char kerning for byte_to_x that matches the
+    // painted glyphs exactly — the same trade the soft-break path already made.
+    let mut byte_to_x = Vec::with_capacity(slice.len() + 1);
+    let mut pen_x = x0;
+
+    // Draw a plain text segment at the pen in `st`, recording a per-byte x
+    // entry for every byte — each char's bytes share that char's start x — so
+    // the caret and click mapping resolve *within* a run, not just at its ends.
+    // Char-by-char measure+draw keeps `byte_to_x` exactly aligned with the
+    // painted glyphs (the same approach the soft-break path below uses). Passed
+    // `byte_to_x`/`pen_x` as args so the closure can be reused alongside the
+    // direct pushes the hidden-marker and soft-break paths still need.
+    let emit = |seg: &str, st: &Style, byte_to_x: &mut Vec<f32>, pen_x: &mut f32| {
+        for (cb, ch) in seg.char_indices() {
+            let ch_str = &seg[cb..cb + ch.len_utf8()];
+            for _ in 0..ch.len_utf8() {
+                byte_to_x.push(*pen_x);
+            }
+            if let Some(c) = canvas {
+                engine.draw(c, *pen_x, y, ch_str, st);
+            }
+            *pen_x += engine.measure(ch_str, st).width;
+        }
+    };
+
+    for (span, span_lo, span_hi) in inline_spans_with_src_ranges(slice) {
+        let abs_lo = src_lo + span_lo;
+        let abs_hi = src_lo + span_hi;
+        let adjacent = reveal_all
+            || caret_src
+                .is_some_and(|c| c >= abs_lo.saturating_sub(1) && c <= abs_hi + 1);
+
+        if span.bold || span.code || span.link.is_some() {
+            // Markup element. Leading + trailing markers, text in between.
+            let (leading, trailing): (&str, &str) = if span.bold {
+                ("**", "**")
+            } else if span.code {
+                ("`", "`")
+            } else {
+                ("[[", "]]")
+            };
+
+            // Leading markup bytes. When revealed (adjacent), draw them
+            // char-by-char so the caret can sit between markers; when hidden,
+            // record the bytes at pen_x without advancing so source-byte
+            // indexing stays aligned but the markers take no horizontal space.
+            if adjacent {
+                emit(leading, base, &mut byte_to_x, &mut pen_x);
+            } else {
+                for _ in 0..leading.len() {
+                    byte_to_x.push(pen_x);
+                }
+            }
+
+            let text_st = if adjacent {
+                *base
+            } else {
+                let mut s = *base;
+                if span.bold {
+                    s.weight = 700.0;
+                }
+                if span.code {
+                    s.color = theme.muted.to_flux();
+                }
+                if span.link.is_some() {
+                    s.color = theme.accent.to_flux();
+                }
+                s
+            };
+            // Text bytes — per-char x so the caret/click resolve inside the run.
+            emit(&span.text, &text_st, &mut byte_to_x, &mut pen_x);
+
+            // Trailing markup bytes (same reveal rule as the leading markers).
+            if adjacent {
+                emit(trailing, base, &mut byte_to_x, &mut pen_x);
+            } else {
+                for _ in 0..trailing.len() {
+                    byte_to_x.push(pen_x);
+                }
+            }
+        } else if span.text.contains('\x01') {
+            // Plain text with `\x01` placeholders for a paragraph's source
+            // `\n` (soft break). Always renders as a space — the `\n` is
+            // implicit (Typora-style), never shown as a glyph.
+            for (char_byte, ch) in span.text.char_indices() {
+                let ch_len = ch.len_utf8();
+                for _ in 0..ch_len {
+                    byte_to_x.push(pen_x);
+                }
+                let draw = if ch == '\x01' {
+                    " "
+                } else {
+                    &span.text[char_byte..char_byte + ch_len]
+                };
+                if let Some(c) = canvas {
+                    engine.draw(c, pen_x, y, draw, base);
+                }
+                pen_x += engine.measure(draw, base).width;
+            }
+        } else {
+            // Plain text without `\x01`: draw char-by-char so byte_to_x has
+            // per-char resolution (the caret and click mapping must resolve
+            // *within* the span, not just at its ends — otherwise a plain run
+            // behaves like one indivisible glyph).
+            emit(&span.text, base, &mut byte_to_x, &mut pen_x);
+        }
     }
-    let local_x = x - line_x;
 
-    // Walk spans left-to-right, measuring each with its own style (matching
-    // draw_inline) so the pixel positions reflect what the user sees.
-    let mut pen_x = 0.0_f32;
-    let mut src_cursor = 0_usize; // byte cursor in `display`, advancing past markup
+    // Entry for the position just past the last byte (= slice.len()). For an
+    // empty slice this is also byte 0's entry, so byte_to_x is never empty.
+    byte_to_x.push(pen_x);
+    byte_to_x
+}
 
-    for span in wisp_core::inline_spans(display) {
-        if span.text.is_empty() {
-            continue;
-        }
-        // Advance src_cursor past markup bytes (**, `, [[, ]]) until we
-        // find where this span's visible text starts in `display`.
-        while src_cursor < display.len() && !display[src_cursor..].starts_with(span.text.as_str()) {
-            src_cursor += 1;
-        }
-        // Measure this span with its own style (bold/code change width).
-        let mut span_st = *st;
-        if span.bold {
-            span_st.weight = 700.0;
-        }
-        if span.code {
-            span_st.color = theme.muted.to_flux();
-        }
-        let span_w = engine.measure(&span.text, &span_st).width;
-
-        if local_x < pen_x + span_w {
-            // Click falls within this span. Find the byte within it.
-            let byte_in_span = engine
-                .shaper()
-                .byte_for_x(&span.text, local_x - pen_x, &span_st);
-            let source_byte = src_cursor + byte_in_span;
-            return start + (marker_len + source_byte).min(raw.len());
-        }
-
-        pen_x += span_w;
-        src_cursor += span.text.len();
+/// Like [`wisp_core::inline_spans`] but each span is paired with its
+/// `(src_lo, src_hi)` byte range in the input line, **including** the markup
+/// bytes (`**`, `` ` ``, `[[`, `]]`) that `inline_spans` strips from `text`.
+/// Used by the per-element reveal renderer (paragraph paint path) to decide
+/// whether the caret is adjacent to each inline element.
+///
+/// The byte range is reconstructed by walking the spans in order and
+/// accumulating each span's `text.len()` plus the leading/trailing markup
+/// overhead implied by its flags (`**...**` = 4, `` `...` `` = 2,
+/// `[[...]]` = 4, plain = 0). Unmatched markup stays inline as plain text —
+/// `inline_spans` already collapses it into a plain span — so the math still
+/// closes back to `line.len()`.
+pub(crate) fn inline_spans_with_src_ranges(line: &str) -> Vec<(wisp_core::Span, usize, usize)> {
+    let mut result = Vec::new();
+    let mut src_cursor = 0;
+    for span in wisp_core::inline_spans(line) {
+        let overhead = if span.bold {
+            4 // "**" + "**"
+        } else if span.code {
+            2 // "`" + "`"
+        } else if span.link.is_some() {
+            4 // "[[" + "]]"
+        } else {
+            0
+        };
+        let src_lo = src_cursor;
+        let src_hi = src_cursor + span.text.len() + overhead;
+        result.push((span, src_lo, src_hi));
+        src_cursor = src_hi;
     }
-
-    // Click is past the end of the last span.
-    start + raw.len()
+    result
 }
 
 #[cfg(test)]

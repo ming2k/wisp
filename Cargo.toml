@@ -14,6 +14,7 @@ rust-version = "1.80"
 #   L2 loom   → ../loom   (immediate-mode UI engine, formerly flux-ui)
 #   L3 weave  → ../weave  (application toolkit: window, event loop, a11y)
 flux = { path = "../flux/crates/flux" }
+flux-text-layout = { path = "../flux/crates/flux-text-layout" }
 loom = { path = "../loom/crates/loom" }
 weave = { path = "../weave/crates/weave" }
 

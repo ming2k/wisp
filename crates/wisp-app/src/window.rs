@@ -1605,14 +1605,10 @@ impl App {
                         // caret is inside one; otherwise behave like a
                         // plain Enter so the shortcut stays harmless
                         // outside code fences.
-                        if self.editor.exit_code_block() {
-                            self.note_edit();
-                        } else {
-                            self.editor.newline();
+                        if self.editor.exit_code_block() || self.editor.newline() {
                             self.note_edit();
                         }
-                    } else {
-                        self.editor.newline();
+                    } else if self.editor.newline() {
                         self.note_edit();
                     }
                 }

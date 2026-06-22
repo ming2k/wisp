@@ -303,9 +303,38 @@ impl Editor {
         self.insert(c.encode_utf8(&mut buf));
     }
 
-    /// Insert a newline.
-    pub fn newline(&mut self) {
-        self.insert("\n");
+    /// Insert a newline — or, when the caret sits on a soft-break `\n`
+    /// inside a paragraph, step past it instead.
+    ///
+    /// A paragraph's source lines are separated by single `\n`s (CommonMark
+    /// soft breaks). If the caret is on one of those `\n`s, inserting another
+    /// would produce `\n\n` and split the paragraph. The user expects
+    /// "Enter at end of line" to move to the next source line in the same
+    /// paragraph, which stepping past achieves. A second Enter (now on the
+    /// content of the next source line) inserts `\n` there and does produce
+    /// `\n\n` — so double Enter still creates a paragraph break, and the
+    /// user can always delete the `\n` with Backspace to re-join.
+    ///
+    /// `\n\n` paragraph boundaries (both bytes `\n`) are left alone: Enter
+    /// there inserts normally so the user can add blank lines.
+    ///
+    /// Returns whether the document body changed (`false` = caret moved only).
+    pub fn newline(&mut self) -> bool {
+        // Active selection: standard insert-replace with `\n`.
+        if self.selection().is_some() {
+            self.insert("\n");
+            return true;
+        }
+        // Soft-break `\n` within a paragraph: a `\n` that is NOT followed
+        // by another `\n` (i.e. not part of a `\n\n` paragraph break).
+        // Step past it instead of turning it into `\n\n`.
+        let bytes = self.note.body.as_bytes();
+        if bytes.get(self.caret) == Some(&b'\n') && bytes.get(self.caret + 1) != Some(&b'\n') {
+            self.caret += 1;
+            self.goal_col = None;
+            return false;
+        }
+        self.insert("\n")
     }
 
     /// Exit a fenced code block when the caret is on one of its content
@@ -883,6 +912,39 @@ mod tests {
         e.insert("cd");
         assert_eq!(e.body(), "ab\ncd");
         assert_eq!(e.caret_line_col(), (1, 2));
+    }
+
+    #[test]
+    fn newline_at_soft_break_steps_past() {
+        // A paragraph's internal `\n` is a soft break. Enter at that `\n`
+        // should step past it (to the next source line) instead of inserting
+        // another `\n` — which would create `\n\n` and split the paragraph.
+        let mut e = ed("hello\nworld", 5); // caret on the `\n`
+        let changed = e.newline();
+        assert!(!changed, "stepping past a soft break is not a document edit");
+        assert_eq!(e.body(), "hello\nworld", "body unchanged");
+        assert_eq!(e.caret, 6, "caret moved past the `\\n` to start of `world`");
+    }
+
+    #[test]
+    fn newline_at_paragraph_boundary_inserts() {
+        // `\n\n` is a paragraph boundary. Enter at the first `\n` should
+        // insert normally (the user is adding blank lines between blocks).
+        let mut e = ed("para1\n\npara2", 5); // caret on the first `\n`
+        let changed = e.newline();
+        assert!(changed);
+        assert_eq!(e.body(), "para1\n\n\npara2");
+    }
+
+    #[test]
+    fn newline_double_enter_at_source_line_end_creates_paragraph_break() {
+        // First Enter steps past the soft-break `\n`; second Enter (now on
+        // the next source line's content) inserts `\n`, producing `\n\n`.
+        let mut e = ed("hello\nworld", 5);
+        assert!(!e.newline()); // step past
+        assert_eq!(e.caret, 6); // start of "world"
+        assert!(e.newline()); // insert
+        assert_eq!(e.body(), "hello\n\nworld");
     }
 
     // ---- exit_code_block (Ctrl+Enter) --------------------------------

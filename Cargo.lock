@@ -430,6 +430,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "flux-text-layout"
+version = "0.1.0"
+dependencies = [
+ "flux",
+ "flux-sys",
+]
+
+[[package]]
 name = "fnv"
 version = "1.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1779,6 +1787,7 @@ name = "wisp-render"
 version = "0.1.0"
 dependencies = [
  "flux",
+ "flux-text-layout",
  "image 0.25.10",
 ]
 

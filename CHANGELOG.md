@@ -36,11 +36,48 @@ pre-1.0, minor versions may include breaking changes.
   them, so moving the caret onto or off a blank line no longer reflows the
   paragraphs below it.
 - **Cleaner in-paragraph editing.** When the caret enters a paragraph, each
-  source line shows on its own row with its raw markup, but the source `\n`
-  between rows is no longer drawn as a literal `\n` glyph — the row break
-  itself is the newline. The caret/selection/click mapping is now a direct
-  1:1 over source bytes, which also removed a chunk of bespoke offset-mapping
-  code.
+  source `\n` (a CommonMark soft break) keeps flowing inline with the text —
+  the paragraph still wraps as one continuous block. The `\n` reveals as a
+  `\n` glyph at its inline position only when the caret is adjacent (or in
+  source mode). The caret / selection / click mapping is a direct 1:1 over
+  source bytes.
+- **Paragraph caret / click no longer off by one.** The inline renderer's
+  `byte_to_x` table had a stray leading entry that shifted every
+  `byte_to_x[N]` to mean byte `N-1`, so the caret painted one byte to the
+  left of where it actually was and clicks landed one byte to the right.
+  This also made the `\n`-reveal trigger feel misaligned when cursoring
+  toward a source newline inside a paragraph.
+- **Caret tracks the actual insertion byte.** The `byte_to_x` table had
+  two bugs that made the caret visibly disagree with where text would be
+  inserted: a stray leading entry that shifted every `byte_to_x[N]` to
+  mean byte `N-1` (off-by-one — caret painted one byte to the left), and
+  one entry per *char* rather than per *byte* in plain text (multi-byte
+  UTF-8 / CJK / emoji — caret jumped to the wrong position or to the end
+  of the line). Both are fixed. Markup-text bytes still share their
+  element's start x (the caret snaps to the element boundary when the
+  element's markers are hidden); this is a known precision trade-off to
+  avoid per-byte shaping calls on every frame.
+- **Enter at a paragraph soft break no longer splits the paragraph.** A
+  paragraph's source lines are separated by single `\n`s (CommonMark soft
+  breaks). Pressing Enter with the caret on one of those `\n`s used to
+  insert another `\n`, producing `\n\n` and breaking the paragraph — the
+  opposite of the soft-break model. Enter now steps past the `\n` to the
+  next source line (no insertion, no save churn). A second Enter inserts
+  `\n` on the next source line's content, producing `\n\n` and a real
+  paragraph break, so double Enter at end of line still creates a paragraph
+  gap. Enter at a `\n\n` boundary inserts normally so blank lines remain
+  addable.
+- **Unified inline-markup reveal.** `**bold**`, `` `code` ``, and
+  `[[wikilink]]` now reveal their source markers the same way everywhere:
+  only the element the caret is next to (within one source byte) draws its
+  `**`, `` ` ``, or `[[`/`]]`; every other inline element on the same line
+  renders styled with markers hidden. Previously a `**bold**` inside a
+  bullet, blockquote, task item, or heading flipped the whole line to raw
+  source as soon as the caret landed on it, while a `**bold**` inside a
+  paragraph revealed per element — the two paths now share one renderer.
+  Headings additionally pick up bold/code/link styling on non-caret lines
+  (they previously drew the literal `**` markers). Source mode
+  (`Ctrl+/`) still reveals every marker on every line.
 - **Down-arrow no longer stalls.** Visual-line Up/Down stepped by the caret's
   glyph height, which is shorter than the row, so pressing Down often landed
   back inside the same row and the caret got stuck. It now steps by the row's

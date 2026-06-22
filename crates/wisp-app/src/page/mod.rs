@@ -7,6 +7,16 @@
 //! (The structured block model in `wisp_core::doc` is used for export/search;
 //! this is the editing layout.)
 //!
+//! Source-reveal model: block markers (`#`, `-`, `>`, `[ ]`) flip per line —
+//! the caret's line (and every line in source mode) shows them raw so they
+//! stay editable; other lines render a glyph or bar in their place. Inline
+//! markup (`**bold**`, `` `code` ``, `[[wikilink]]`) reveals *per element*,
+//! not per line: only the element(s) the caret is adjacent to (source byte
+//! ±1) draw their markers, regardless of which line kind holds them. Both
+//! rules share one renderer, `inline::render_inline_with_reveal`, so a
+//! `**bold**` span behaves the same inside a paragraph, a bullet, a quote,
+//! or a heading.
+//!
 //! Block-level kinds (fenced code, paragraphs, tables) live in [`block`];
 //! inline-level styling (bold / code / wikilink, plus per-line classification)
 //! lives in [`inline`]; shared types, constants, and helpers live in
@@ -78,12 +88,12 @@ pub fn paint_note(
     let code_status = code_line_status(body, &code_blocks);
 
     // Pre-scan paragraphs: groups of consecutive body lines. The main loop
-    // renders each paragraph as a single block — soft-wrapped when the
-    // caret is elsewhere (single `\n` collapses to a space, CommonMark
-    // soft-break), raw line-by-line when the caret is inside (so inline
-    // markup stays editable). Source lines inside a paragraph are skipped
-    // by the regular per-line path below.
-    let paragraphs = scan_paragraphs(body, &code_status, caret_lc.map(|(l, _)| l));
+    // renders each paragraph as one soft-wrapped inline flow (single `\n`
+    // between source lines is a CommonMark soft break — always a space,
+    // never a `\n` glyph). Source lines inside a paragraph are skipped by
+    // the regular per-line path below. In source mode, paragraphs are not
+    // grouped — each source line renders on its own row.
+    let paragraphs = scan_paragraphs(body, &code_status);
     let mut paras_by_line: HashMap<usize, usize> = HashMap::new();
     for (idx, p) in paragraphs.iter().enumerate() {
         for l in p.first_line..p.last_line_exclusive {
@@ -95,6 +105,10 @@ pub fn paint_note(
     let source: Vec<(usize, &str)> = source_lines(body).collect();
     let code_bg_widths = code_block_bg_widths(code_blocks.len(), content_w);
     let code_gutter_w = code_gutter_width(engine, theme, &source, &code_blocks, body_px, layout);
+    // Pre-compute which blank lines are invisible (zero vertical advance —
+    // the Typora-style model: paragraph gaps come from PARA_GAP, not blank
+    // rows).
+    let invisible_blanks = invisible_blank_lines(&source, &code_status);
 
     let mut y = MARGIN - scroll_y;
     // Per-block syntect state. Held outside the loop so consecutive code
@@ -243,10 +257,10 @@ pub fn paint_note(
 
         // Paragraph block check: body lines are pre-grouped into paragraphs
         // by `scan_paragraphs`. When the loop reaches a paragraph's first
-        // line, paint the entire paragraph in one pass (raw if the caret
-        // is inside, soft-wrapped otherwise); the paragraph's remaining
-        // lines are skipped here.
-        if !in_code {
+        // line, paint the entire paragraph in one pass; the paragraph's
+        // remaining lines are skipped here. In source mode, skip grouping
+        // so each source line renders on its own row.
+        if !in_code && !layout.source_mode {
             if let Some(&para_idx) = paras_by_line.get(&line_idx) {
                 if line_idx == paragraphs[para_idx].first_line {
                     y = paint_paragraph(
@@ -271,12 +285,23 @@ pub fn paint_note(
 
         let on_caret_line = caret_lc.map(|(l, _)| l) == Some(line_idx);
 
-        // `reveal_source` extends the caret-line's "show Markdown
-        // source" behaviour to every line when `layout.source_mode` is on.
-        // It controls image-syntax reveal, marker rendering, inline-style
-        // suppression, and the trailing-whitespace indicator; it does
-        // *not* affect caret geometry, which still keys off
-        // `on_caret_line` so the caret box is only drawn once.
+        // Invisible blank line (Typora-style): takes zero vertical space.
+        // The paragraph gap is provided by PARA_GAP in the paragraph painter.
+        if invisible_blanks.contains(&line_idx) {
+            if on_caret_line {
+                let default_st = style(body_px, theme.text);
+                caret_box = Some((MARGIN, y, layout.text_h(engine, &default_st)));
+            }
+            continue;
+        }
+
+        // `reveal_source` extends the caret-line's "show Markdown source"
+        // behaviour to every line when `layout.source_mode` is on. It
+        // controls image-syntax reveal and the block-marker prefix (`#`,
+        // `-`, `>`, `[ ]`) — which still flips per line. Inline markup
+        // (`**bold**`, `` `code` ``, `[[wikilink]]`) is *not* gated by this
+        // flag: it reveals per element via `render_inline_with_reveal`,
+        // driven by caret adjacency (±1 source byte) plus `source_mode`.
         let reveal_source = on_caret_line || layout.source_mode;
 
         // A standalone image renders as the picture itself — unless the caret
@@ -299,11 +324,11 @@ pub fn paint_note(
         let lh = layout.lh(engine, &sl.style);
         let x = MARGIN + sl.indent;
 
-        // When the caret is on a marker-bearing line (heading, bullet, task
-        // item, quote), show the *raw* source so the user can edit the
-        // markup. Otherwise paint the marker glyph / bar and the stripped
-        // display text. In source mode every marker-bearing line reveals
-        // its source.
+        // `reveal_markers` flips only the *block-level* marker prefix (`#`,
+        // `-`, `>`, `[ ]`) of the caret's line (and every line in source
+        // mode) to raw text so it is editable. Inline markup inside the body
+        // is handled separately by `render_inline_with_reveal`, which reveals
+        // per element (±1 source-byte adjacency), not per line.
         let reveal_markers = reveal_source && sl.marker_len > 0;
 
         if sl.code_bg {
@@ -361,54 +386,91 @@ pub fn paint_note(
             }
         }
 
-        // Find highlights: painted *before* the selection so the selection
-        // (and current-match emphasis) sits on top. Same per-line mapping
-        // as the selection.
-        if !highlights.is_empty() {
-            let line_end = start + raw.len();
-            let (hl_draw, hl_x, hl_marker_len) = if reveal_markers {
-                (raw, MARGIN, 0)
+        // Compute the unified inline-rendered `byte_to_x` for non-code lines.
+        // Every non-code line — heading, bullet, quote, task item, body —
+        // renders its inline markup (`**bold**`, `` `code` ``, `[[wikilink]]`)
+        // through `render_inline_with_reveal`, so source reveal is consistent
+        // everywhere: only the element(s) the caret is adjacent to (source
+        // byte ±1) draw their markers, with `source_mode` forcing all markers
+        // visible. Block markers (`#`, `-`, `>`, `[ ]`) still flip per line —
+        // drawn raw below when `reveal_markers`, as a glyph/bar otherwise
+        // (already drawn above).
+        //
+        // `byte_to_x` covers the marker prefix plus the body, indexed by
+        // source-byte offset within the line. Code lines leave this as `None`
+        // and keep the existing `paint_line_selection` / `x_for_byte` path.
+        let text_h = layout.text_h(engine, &sl.style);
+        let mut inline_b2x: Option<Vec<f32>> = None;
+        let mut inline_body_x: f32 = x;
+        let mut inline_body_caret_src: Option<usize> = None;
+
+        if !in_code && (!sl.display.is_empty() || sl.marker_len > 0) {
+            let body_caret_src = caret_lc
+                .filter(|(cl, _)| *cl == line_idx)
+                .map(|(_, cc)| start + cc);
+            // When the block marker is revealed, the body is the raw tail
+            // (preserves any trailing whitespace for editing). When it is
+            // hidden, the body is the trimmed display text — the trailing
+            // whitespace, if any, is shown by the show-invisibles indicator.
+            let body_slice: &str = if reveal_markers {
+                &raw[sl.marker_len..]
             } else {
-                (
-                    sl.display,
-                    if in_code { x + code_gutter_w } else { x },
-                    sl.marker_len,
-                )
+                sl.display
             };
-            let sel_h = layout.text_h(engine, &sl.style);
-            for hl in highlights
-                .iter()
-                .filter(|h| h.lo < line_end && h.hi > start)
-            {
-                paint_line_selection(
-                    canvas,
-                    engine,
-                    raw,
-                    start,
-                    hl_x,
-                    y,
-                    sel_h,
-                    hl_marker_len,
-                    hl_draw,
-                    &sl.style,
-                    hl.color,
-                    hl.lo.max(start),
-                    hl.hi.min(line_end),
-                );
+            let body_src_lo = start + sl.marker_len;
+            let mut b2x = Vec::with_capacity(raw.len() + 1);
+            let body_x;
+            if reveal_markers {
+                // Marker prefix: raw at MARGIN, one byte_to_x entry per byte
+                // boundary via the shaper.
+                let marker_text = &raw[..sl.marker_len];
+                let marker_w = engine.measure(marker_text, &sl.style).width;
+                for i in 0..=sl.marker_len {
+                    b2x.push(MARGIN + engine.shaper().x_for_byte(marker_text, i, &sl.style));
+                }
+                body_x = MARGIN + marker_w;
+            } else {
+                // Marker glyph / bar drawn at MARGIN (above). Marker bytes
+                // collapse to the body start — they are not editable while
+                // hidden, matching `paint_line_selection`'s saturating map.
+                body_x = x;
+                for _ in 0..=sl.marker_len {
+                    b2x.push(body_x);
+                }
             }
+            let body_b2x = render_inline_with_reveal(
+                None, engine, theme, body_slice, body_src_lo, body_caret_src,
+                layout.source_mode, &sl.style, body_x, y,
+            );
+            // Append the body's byte_to_x, skipping the first entry — it
+            // duplicates the marker end / body start already in `b2x`.
+            b2x.extend(body_b2x.iter().skip(1));
+            inline_body_x = body_x;
+            inline_body_caret_src = body_caret_src;
+            inline_b2x = Some(b2x);
         }
 
-        // Selection highlight for the part of [sel_lo, sel_hi) on this line.
-        // Drawn before the text so glyphs sit on top of the fill.
-        if let Some((sel_lo, sel_hi)) = selection {
+        // Find highlights: painted *before* the selection so the selection
+        // (and current-match emphasis) sits on top. Non-code lines map via
+        // `byte_to_x`; code lines fall back to `paint_line_selection`.
+        if !highlights.is_empty() {
             let line_end = start + raw.len();
-            if sel_lo < line_end && sel_hi > start {
-                let lo = sel_lo.max(start);
-                let hi = sel_hi.min(line_end);
-                // When markers are revealed (caret line) we draw the raw
-                // text, so the selection must map to raw bytes — no marker
-                // stripping. Otherwise map to the stripped display.
-                let (sel_draw, sel_x, sel_marker_len) = if reveal_markers {
+            if let Some(b2x) = &inline_b2x {
+                let line_end_x = *b2x.last().unwrap_or(&MARGIN);
+                for hl in highlights
+                    .iter()
+                    .filter(|h| h.lo < line_end && h.hi > start)
+                {
+                    let lo = hl.lo.max(start) - start;
+                    let hi = hl.hi.min(line_end) - start;
+                    let x_lo = b2x.get(lo).copied().unwrap_or(line_end_x);
+                    let x_hi = b2x.get(hi).copied().unwrap_or(line_end_x);
+                    if x_hi > x_lo {
+                        canvas.fill_rect(x_lo, y, x_hi - x_lo, text_h, hl.color);
+                    }
+                }
+            } else {
+                let (hl_draw, hl_x, hl_marker_len) = if reveal_markers {
                     (raw, MARGIN, 0)
                 } else {
                     (
@@ -417,21 +479,74 @@ pub fn paint_note(
                         sl.marker_len,
                     )
                 };
-                paint_line_selection(
-                    canvas,
-                    engine,
-                    raw,
-                    start,
-                    sel_x,
-                    y,
-                    layout.text_h(engine, &sl.style),
-                    sel_marker_len,
-                    sel_draw,
-                    &sl.style,
-                    theme.selection.to_flux(),
-                    lo,
-                    hi,
-                );
+                for hl in highlights
+                    .iter()
+                    .filter(|h| h.lo < line_end && h.hi > start)
+                {
+                    paint_line_selection(
+                        canvas,
+                        engine,
+                        raw,
+                        start,
+                        hl_x,
+                        y,
+                        text_h,
+                        hl_marker_len,
+                        hl_draw,
+                        &sl.style,
+                        hl.color,
+                        hl.lo.max(start),
+                        hl.hi.min(line_end),
+                    );
+                }
+            }
+        }
+
+        // Selection highlight for the part of [sel_lo, sel_hi) on this line.
+        // Drawn before the text so glyphs sit on top of the fill.
+        if let Some((sel_lo, sel_hi)) = selection {
+            let line_end = start + raw.len();
+            if sel_lo < line_end && sel_hi > start {
+                if let Some(b2x) = &inline_b2x {
+                    let lo = sel_lo.max(start) - start;
+                    let hi = sel_hi.min(line_end) - start;
+                    let line_end_x = *b2x.last().unwrap_or(&MARGIN);
+                    let x_lo = b2x.get(lo).copied().unwrap_or(line_end_x);
+                    let x_hi = b2x.get(hi).copied().unwrap_or(line_end_x);
+                    if x_hi > x_lo {
+                        canvas.fill_rect(x_lo, y, x_hi - x_lo, text_h, theme.selection.to_flux());
+                    }
+                } else {
+                    let lo = sel_lo.max(start);
+                    let hi = sel_hi.min(line_end);
+                    // When markers are revealed (caret line) we draw the raw
+                    // text, so the selection must map to raw bytes — no marker
+                    // stripping. Otherwise map to the stripped display.
+                    let (sel_draw, sel_x, sel_marker_len) = if reveal_markers {
+                        (raw, MARGIN, 0)
+                    } else {
+                        (
+                            sl.display,
+                            if in_code { x + code_gutter_w } else { x },
+                            sl.marker_len,
+                        )
+                    };
+                    paint_line_selection(
+                        canvas,
+                        engine,
+                        raw,
+                        start,
+                        sel_x,
+                        y,
+                        text_h,
+                        sel_marker_len,
+                        sel_draw,
+                        &sl.style,
+                        theme.selection.to_flux(),
+                        lo,
+                        hi,
+                    );
+                }
             }
         }
 
@@ -440,16 +555,30 @@ pub fn paint_note(
         // and caret lines, where trailing whitespace is not the concern.
         let mut prose_end_x: Option<f32> = None;
 
-        if !sl.display.is_empty() || reveal_markers {
+        if let Some(b2x) = &inline_b2x {
+            // Non-code line: redraw the body via `render_inline_with_reveal`
+            // (this time to the canvas). The marker prefix is drawn raw here
+            // too when revealed, so the whole line paints in one pass on top
+            // of the selection / highlights.
+            let body_slice: &str = if reveal_markers {
+                &raw[sl.marker_len..]
+            } else {
+                sl.display
+            };
+            let body_src_lo = start + sl.marker_len;
             if reveal_markers {
-                // Caret line on a marker-bearing block: paint the raw source
-                // verbatim so `#`, `-`, `[ ]`, `>` etc. are editable.
-                engine.draw(canvas, MARGIN, y, raw, &sl.style);
-            } else if sl.inline && !reveal_source {
-                // Inactive line: hide markers, apply bold / code styling.
-                let end_x = draw_inline(canvas, engine, x, y, sl.display, &sl.style, theme);
-                prose_end_x = Some(end_x);
-            } else if in_code && (!on_caret_line || layout.source_mode) && highlighter.is_some() {
+                let marker_text = &raw[..sl.marker_len];
+                engine.draw(canvas, MARGIN, y, marker_text, &sl.style);
+            }
+            let _ = render_inline_with_reveal(
+                Some(canvas), engine, theme, body_slice, body_src_lo, inline_body_caret_src,
+                layout.source_mode, &sl.style, inline_body_x, y,
+            );
+            if !reveal_source {
+                prose_end_x = b2x.last().copied();
+            }
+        } else if !sl.display.is_empty() {
+            if in_code && (!on_caret_line || layout.source_mode) && highlighter.is_some() {
                 // Highlighted code line: tint each syntect run, falling back
                 // to the line style when the run has no colour of its own.
                 // The `is_some()` guard above guarantees this is `Some`; the
@@ -476,8 +605,8 @@ pub fn paint_note(
                     pen_x += engine.measure(&run.text, &run_style).width;
                 }
             } else {
-                // Caret line on a marker-less block, or non-inline inactive
-                // line: stripped display text.
+                // Caret line on a code block without a highlighter (unknown
+                // language, or caret on the opening fence): stripped display.
                 let draw_x = if in_code { x + code_gutter_w } else { x };
                 engine.draw(canvas, draw_x, y, sl.display, &sl.style);
                 if !reveal_source {
@@ -506,29 +635,34 @@ pub fn paint_note(
 
         if let Some((cl, cc)) = caret_lc {
             if cl == line_idx {
-                // When markers are revealed, map the caret directly against
-                // the raw line at MARGIN; otherwise against the stripped
-                // display at the indented x. A blank line has empty `display`,
-                // so this lands the caret at MARGIN, full row height.
-                let (caret_text, caret_x_base, caret_col) = if reveal_markers {
-                    (raw, MARGIN, cc)
+                let caret_x = if let Some(b2x) = &inline_b2x {
+                    // Non-code line: look up the canvas x for the caret's
+                    // source byte directly from `byte_to_x`.
+                    let byte_idx = cc.min(raw.len());
+                    b2x.get(byte_idx)
+                        .copied()
+                        .unwrap_or_else(|| *b2x.last().unwrap_or(&MARGIN))
                 } else {
-                    let disp_col = cc.saturating_sub(sl.marker_len);
-                    (
-                        sl.display,
-                        if in_code { x + code_gutter_w } else { x },
-                        disp_col,
-                    )
+                    // Code line: map against raw (when markers revealed) or
+                    // the stripped display at the code-text x.
+                    let (caret_text, caret_x_base, caret_col) = if reveal_markers {
+                        (raw, MARGIN, cc)
+                    } else {
+                        let disp_col = cc.saturating_sub(sl.marker_len);
+                        (
+                            sl.display,
+                            if in_code { x + code_gutter_w } else { x },
+                            disp_col,
+                        )
+                    };
+                    caret_x_base
+                        + engine.shaper().x_for_byte(caret_text, caret_col, &sl.style)
                 };
-                let offset = engine.shaper().x_for_byte(caret_text, caret_col, &sl.style);
-                caret_box = Some((caret_x_base + offset, y, layout.text_h(engine, &sl.style)));
+                caret_box = Some((caret_x, y, text_h));
             }
         }
 
-        // Vertical advance — see [`line_advance`] for the newline model. A
-        // blank line gets one empty row so `\n\n` reads as a paragraph break,
-        // distinct from a single `\n` soft-break the paragraph painter folds
-        // into the same wrapped line.
+        // Vertical advance — see [`line_advance`] for the newline model.
         let adv = line_advance(
             lh,
             cb_idx.is_some(),
@@ -613,11 +747,13 @@ pub fn hit_test_note(
     let code_status = code_line_status(body, &code_blocks);
     let source: Vec<(usize, &str)> = source_lines(body).collect();
     let code_gutter_w = code_gutter_width(engine, theme, &source, &code_blocks, body_px, layout);
+    // Pre-compute invisible blank lines — must match `paint_note`'s layout.
+    let invisible_blanks = invisible_blank_lines(&source, &code_status);
 
     // Same paragraph pre-scan as `paint_note`: clicks inside a paragraph
     // must map to the line the user sees (raw source line under the caret,
     // soft-wrapped visual line elsewhere).
-    let paragraphs = scan_paragraphs(body, &code_status, caret_lc.map(|(l, _)| l));
+    let paragraphs = scan_paragraphs(body, &code_status);
     let mut paras_by_line: HashMap<usize, usize> = HashMap::new();
     for (idx, p) in paragraphs.iter().enumerate() {
         for l in p.first_line..p.last_line_exclusive {
@@ -681,6 +817,12 @@ pub fn hit_test_note(
         let reveal_source = on_caret_line || layout.source_mode;
         let in_code = matches!(cs, CodeLineStatus::Content(_));
 
+        // Invisible blank line: zero vertical space (must match paint_note).
+        // Skip — the click falls through to the adjacent visible line.
+        if invisible_blanks.contains(&line_idx) {
+            continue;
+        }
+
         if in_code {
             let st = style(code_px, theme.muted).with_family(MONO);
             let lh = layout.lh(engine, &st);
@@ -715,8 +857,9 @@ pub fn hit_test_note(
 
         // Paragraph block check: mirrors paint_note. A click inside a
         // paragraph is resolved against the whole block (raw source line
-        // under the caret, soft-wrapped visual line elsewhere).
-        if !in_code {
+        // under the caret, soft-wrapped visual line elsewhere). Skip in
+        // source mode — mirror `paint_note`.
+        if !in_code && !layout.source_mode {
             if let Some(&para_idx) = paras_by_line.get(&line_idx) {
                 if line_idx == paragraphs[para_idx].first_line {
                     if let Some(byte) = hit_test_paragraph(
@@ -768,46 +911,66 @@ pub fn hit_test_note(
         let reveal_markers = reveal_source && sl.marker_len > 0;
         // Vertical advance — shares [`line_advance`] with `paint_note` so the
         // hit-test grid can never drift from the painted layout.
-        let next_y = line_y
-            + line_advance(
-                lh,
-                cb_idx.is_some(),
-                raw.trim().is_empty(),
-                sl.marker_len > 0 && sl.indent == 0.0 && is_heading(raw),
-            );
+        let adv = line_advance(
+            lh,
+            cb_idx.is_some(),
+            raw.trim().is_empty(),
+            sl.marker_len > 0 && sl.indent == 0.0 && is_heading(raw),
+        );
+        let next_y = line_y + adv;
 
         if target_y < next_y {
-            return if reveal_source {
-                let (draw, draw_x) = if reveal_markers {
-                    (raw, MARGIN)
+            // Mirror `paint_note`'s two paths. Non-code lines resolve via
+            // the unified inline `byte_to_x` (caret adjacency model). Code
+            // lines map against raw / display via `line_hit_plain`.
+            if !in_code && (!sl.display.is_empty() || sl.marker_len > 0) {
+                let body_caret_src = caret_lc
+                    .filter(|(cl, _)| *cl == line_idx)
+                    .map(|(_, cc)| start + cc);
+                let body_slice: &str = if reveal_markers {
+                    &raw[sl.marker_len..]
                 } else {
-                    (sl.display, draw_x)
+                    sl.display
                 };
-                line_hit_plain(engine, raw, start, x, draw_x, 0, draw, &sl.style)
-            } else if sl.inline {
-                line_hit_inline(
-                    engine,
-                    theme,
-                    raw,
-                    start,
-                    x,
-                    draw_x,
-                    sl.marker_len,
-                    sl.display,
-                    &sl.style,
-                )
+                let body_src_lo = start + sl.marker_len;
+                let body_x;
+                let mut b2x = Vec::with_capacity(raw.len() + 1);
+                if reveal_markers {
+                    let marker_text = &raw[..sl.marker_len];
+                    let marker_w = engine.measure(marker_text, &sl.style).width;
+                    for i in 0..=sl.marker_len {
+                        b2x.push(MARGIN + engine.shaper().x_for_byte(marker_text, i, &sl.style));
+                    }
+                    body_x = MARGIN + marker_w;
+                } else {
+                    body_x = draw_x;
+                    for _ in 0..=sl.marker_len {
+                        b2x.push(body_x);
+                    }
+                }
+                let body_b2x = render_inline_with_reveal(
+                    None, engine, theme, body_slice, body_src_lo, body_caret_src,
+                    layout.source_mode, &sl.style, body_x, 0.0,
+                );
+                b2x.extend(body_b2x.iter().skip(1));
+                // Find the last byte boundary whose canvas x is <= click x.
+                let mut byte_idx = 0;
+                for (i, &bx) in b2x.iter().enumerate() {
+                    if bx <= x {
+                        byte_idx = i;
+                    } else {
+                        break;
+                    }
+                }
+                return (start + byte_idx.min(raw.len())).min(line_end);
+            }
+            // Code line, or a non-code line with nothing to hit (blank line).
+            let (draw, draw_x, marker_len) = if reveal_markers {
+                (raw, MARGIN, 0)
             } else {
-                line_hit_plain(
-                    engine,
-                    raw,
-                    start,
-                    x,
-                    draw_x,
-                    sl.marker_len,
-                    sl.display,
-                    &sl.style,
-                )
+                (sl.display, draw_x, sl.marker_len)
             };
+            return line_hit_plain(engine, raw, start, x, draw_x, marker_len, draw, &sl.style);
         }
 
         line_y = next_y;

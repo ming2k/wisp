@@ -31,14 +31,18 @@ level keeps two things exact and cheap:
 - **Caret placement.** The caret is a byte offset. The painter finds the line
   it falls on and measures the prefix of that line to position the insertion
   bar.
-- **Active-line markup.** The line containing the caret renders as raw source
-  so its Markdown markers are visible and editable; every other line renders
-  with markers hidden and styling applied. This is the Typora model; see
-  [ADR-0003](../adr/0003-active-line-reveals-markup.md).
+- **Two-granularity source reveal.** Block markers (`#`, `-`, `>`, `[ ]`) flip
+  per line: the caret's line draws them raw so they stay editable, other
+  lines draw a glyph or bar. Inline markup (`**bold**`, `` `code` ``,
+  `[[wikilink]]`) reveals per element via a single shared renderer,
+  `render_inline_with_reveal`: only the element the caret is within one
+  source byte of draws its markers. Source mode (`Ctrl+/`) forces both
+  layers visible everywhere. See [ADR-0003](../adr/0003-active-line-reveals-markup.md).
 
-Inline styling on non-caret lines comes from `wisp_core::inline_spans`, which
-splits a line into bold, code, and plain runs. The painter draws the runs
-left to right, advancing by each run's measured width.
+Inline styling on non-revealed runs comes from `wisp_core::inline_spans`,
+which splits a line into bold, code, and plain runs; the shared renderer
+walks those runs left to right, advancing by each run's measured width and
+flipping the markers in or out per the adjacency rule above.
 
 Images use the structured parse: a standalone `![alt](src)` line draws the
 decoded texture from the [`ImageCache`](../reference/api.md) scaled to the

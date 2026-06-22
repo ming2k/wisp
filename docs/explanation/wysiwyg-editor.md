@@ -21,7 +21,7 @@ things a plain draw API cannot provide on its own:
 |-------------|-----------------------|
 | **Caret mapping (both directions)** | `byte offset → pixel` (to draw the bar) and `pixel → byte` (for click hit-testing). The caret is a byte offset in the source. |
 | **Selection highlighting** | Paint an arbitrary byte range `[lo, hi)` across wrapped lines. |
-| **Raw source on the caret line** | While the caret is on `## Heading`, show the literal `##` so it can be edited; hide it again once the caret leaves. This is the core of WYSIWYG. |
+| **Raw source on the caret line** | While the caret is on `## Heading`, show the literal `##` so it can be edited; hide it again once the caret leaves. For inline markup, only the element next to the caret (e.g. the `**` of the bold run the cursor is in) shows; other bold/code/link runs on the same line stay styled. This is the core of WYSIWYG. |
 | **IME pre-edit** | Draw the composition string with an underline at the caret. |
 | **Caret-aware deferred rendering** | Do not snap a code block into its rendered form until the user moves the caret off the opening fence (see below). |
 
@@ -33,15 +33,21 @@ over `flux::text` and the flux canvas.
 
 `paint_note` walks the note body line by line, tracking each line's byte
 offset, and styles each line by its Markdown role (heading, paragraph,
-bullet, fenced code, blockquote, table, or standalone image). Two properties
+bullet, fenced code, blockquote, table, or standalone image). Two rules
 make the Typora model exact and cheap at the line level:
 
 - **Caret placement.** The caret is a byte offset. The painter finds the line
   it falls on and measures the prefix of that line to position the insertion
   bar.
-- **Active-line markup.** The line containing the caret renders as raw source
-  so its Markdown markers are visible and editable (`reveal_markers` in the
-  code); every other line renders with markers hidden and styling applied.
+- **Per-line block markers, per-element inline markup.** The line containing
+  the caret renders its *block-level* prefix (`#`, `-`, `>`, `[ ]`) as raw
+  source so the marker is editable; every other line renders a glyph or bar
+  in its place. Inline markup (`**bold**`, `` `code` ``, `[[wikilink]]`)
+  reveals at a finer granularity: only the element the caret is adjacent to
+  (within one source byte) draws its markers, regardless of whether it sits
+  in a paragraph, a bullet, a quote, or a heading. The two rules share one
+  renderer, so a `**bold**` span behaves the same in every container. Source
+  mode (`Ctrl+/`) forces every marker visible on every line.
 
 Clicks go through `hit_test_note`, which mirrors the painter's layout exactly
 — same line heights, same gaps, same indent — so a click on a pixel maps back
