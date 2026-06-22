@@ -19,7 +19,7 @@
 
 use wisp_render::{flux, style, Style, TextEngine, Theme};
 
-use crate::page::common::{BULLET_INDENT, MONO, NEST_INDENT, QUOTE_INSET, Styled};
+use crate::page::common::{Styled, BULLET_INDENT, MONO, NEST_INDENT, QUOTE_INSET};
 
 /// Whether `raw` would classify as a plain body line (the fallthrough case
 /// of [`classify`]: not code, not blank, not a heading, not a bullet, not a
@@ -61,12 +61,7 @@ pub(crate) fn is_body_line(raw: &str, in_code: bool) -> bool {
     true
 }
 
-pub(crate) fn classify<'a>(
-    raw: &'a str,
-    in_code: bool,
-    theme: Theme,
-    body_px: f32,
-) -> Styled<'a> {
+pub(crate) fn classify<'a>(raw: &'a str, in_code: bool, theme: Theme, body_px: f32) -> Styled<'a> {
     if in_code {
         return Styled {
             display: raw,
@@ -343,8 +338,7 @@ pub(crate) fn render_inline_with_reveal(
         let abs_lo = src_lo + span_lo;
         let abs_hi = src_lo + span_hi;
         let adjacent = reveal_all
-            || caret_src
-                .is_some_and(|c| c >= abs_lo.saturating_sub(1) && c <= abs_hi + 1);
+            || caret_src.is_some_and(|c| c >= abs_lo.saturating_sub(1) && c <= abs_hi + 1);
 
         if span.bold || span.code || span.link.is_some() {
             // Markup element. Leading + trailing markers, text in between.
@@ -428,7 +422,7 @@ pub(crate) fn render_inline_with_reveal(
     byte_to_x
 }
 
-/// Like [`wisp_core::inline_spans`] but each span is paired with its
+/// Like [`wisp_md::inline_spans`] but each span is paired with its
 /// `(src_lo, src_hi)` byte range in the input line, **including** the markup
 /// bytes (`**`, `` ` ``, `[[`, `]]`) that `inline_spans` strips from `text`.
 /// Used by the per-element reveal renderer (paragraph paint path) to decide
@@ -440,10 +434,10 @@ pub(crate) fn render_inline_with_reveal(
 /// `[[...]]` = 4, plain = 0). Unmatched markup stays inline as plain text —
 /// `inline_spans` already collapses it into a plain span — so the math still
 /// closes back to `line.len()`.
-pub(crate) fn inline_spans_with_src_ranges(line: &str) -> Vec<(wisp_core::Span, usize, usize)> {
+pub(crate) fn inline_spans_with_src_ranges(line: &str) -> Vec<(wisp_md::Span, usize, usize)> {
     let mut result = Vec::new();
     let mut src_cursor = 0;
-    for span in wisp_core::inline_spans(line) {
+    for span in wisp_md::inline_spans(line) {
         let overhead = if span.bold {
             4 // "**" + "**"
         } else if span.code {

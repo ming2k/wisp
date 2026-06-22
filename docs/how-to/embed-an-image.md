@@ -10,7 +10,7 @@ This assumes a working build; see [Setup](../dev/setup.md).
 Add the bytes to the store and embed the returned reference in the note body:
 
 ```rust
-use wisp_core::{Editor, Note, Store};
+use wisp_core::{Note, Store};
 
 let store = Store::open("scratch/store")?;
 let png: Vec<u8> = std::fs::read("photo.png")?;

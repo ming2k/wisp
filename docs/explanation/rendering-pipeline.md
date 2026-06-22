@@ -39,7 +39,7 @@ level keeps two things exact and cheap:
   source byte of draws its markers. Source mode (`Ctrl+/`) forces both
   layers visible everywhere. See [ADR-0003](../adr/0003-active-line-reveals-markup.md).
 
-Inline styling on non-revealed runs comes from `wisp_core::inline_spans`,
+Inline styling on non-revealed runs comes from `wisp_md::inline_spans`,
 which splits a line into bold, code, and plain runs; the shared renderer
 walks those runs left to right, advancing by each run's measured width and
 flipping the markers in or out per the adjacency rule above.

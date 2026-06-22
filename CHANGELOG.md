@@ -5,6 +5,28 @@ pre-1.0, minor versions may include breaking changes.
 
 ## Unreleased
 
+### Internals
+
+- **Four-crate workspace: `wisp-md` extracted.** The Markdown stack — block
+  parsing, inline spans, the caret-driven editor model, and Markdown → HTML
+  export — moves from `wisp-core` into its own `wisp-md` crate. `wisp-core`
+  is now just identity (`NoteId`, `Note`) + the store + user data
+  (aliases / groups / settings). Neither `wisp-md` nor `wisp-core` depends
+  on the other; `wisp-app` depends on both. The split drops a long-standing
+  smell where the `Editor` held a whole `Note` (id + body + timestamps) and
+  mutated `note.modified_ms` on every edit, even though nobody read that
+  field — `Store::save` overwrites `modified_ms` from the file mtime
+  anyway. `Editor::new` now takes a body buffer (`impl Into<String>`) and
+  owns no identity; `Editor::empty()` is replaced by `Editor::default()`;
+  `Editor::note()` / `note_mut()` are gone. Callers that previously relied
+  on `editor.note().id` now keep the `Note` themselves (the `App` struct
+  gained a `note` field paired with the editor via a small
+  `set_editor_note` helper). See
+  [ADR-0008](docs/adr/0008-extract-markdown-stack.md). Naming rationale: the
+  crate is named after the **format/domain** it processes, not the editor
+  — the editor is one replaceable consumer of the parsed view, alongside
+  the page painter, the search indexer, and the exporter.
+
 ### Editor
 
 - **Exit code blocks with `Ctrl+Enter`.** Typing inside a fenced code

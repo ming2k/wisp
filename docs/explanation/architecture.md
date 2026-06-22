@@ -26,20 +26,24 @@ depth.
 
 ## Crates
 
-wisp is a Cargo workspace of three crates with a strict dependency direction:
-`wisp-app` depends on `wisp-render` and `wisp-core`; `wisp-render` depends on
-flux; `wisp-app` additionally depends on loom for the chrome; `wisp-core`
-depends on nothing graphical.
+wisp is a Cargo workspace of four crates with a strict dependency direction:
+`wisp-app` depends on `wisp-core`, `wisp-md`, and `wisp-render`; `wisp-render`
+depends on flux; `wisp-app` additionally depends on loom for the chrome;
+neither `wisp-core` nor `wisp-md` depends on anything graphical or on each
+other.
 
 | Crate | Responsibility | Depends on |
 |-------|----------------|------------|
-| `wisp-core` | Document model, Markdown parsing, editor, and the note store. No GPU. | std only |
+| `wisp-md` | The Markdown stack: block parsing, inline spans, the caret-driven editor over a Markdown source buffer, and Markdown → HTML export. No identity, no I/O. | std only |
+| `wisp-core` | Note identity (`NoteId`, `Note`), the auto-managed note store, and user data (aliases, groups, settings). | std only |
 | `wisp-render` | Drawing over flux: colour, theme, text shaping, image upload. | `flux` (incl. `flux::text`) |
-| `wisp-app` | The binary: the weave `Application::run` entry point, the per-frame input routing, the page painter invocation, the chrome build, and the Editor state. | `wisp-core`, `wisp-render`, `loom`, `weave` |
+| `wisp-app` | The binary: the weave `Application::run` entry point, the per-frame input routing, the page painter invocation, the chrome build, and the open-note + Editor state. | `wisp-core`, `wisp-md`, `wisp-render`, `loom`, `weave` |
 
-Because `wisp-core` has no graphics dependency, the model, parser, editor, and
-store are fully unit-testable without a GPU and reusable for headless tooling.
-See [Project Layout](../dev/project-layout.md) for the module map.
+Because `wisp-md` and `wisp-core` have no graphics dependency, the parser,
+editor, store, and settings are fully unit-testable without a GPU and
+reusable for headless tooling. See [Project Layout](../dev/project-layout.md)
+for the module map and [ADR-0008](../adr/0008-extract-markdown-stack.md) for
+why the Markdown stack lives in its own crate.
 
 ## Two render paths, one painter
 

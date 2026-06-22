@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use wisp_core::Editor;
+use wisp_md::Editor;
 use wisp_render::{flux, ImageCache, TextEngine, Theme};
 
 use crate::page;

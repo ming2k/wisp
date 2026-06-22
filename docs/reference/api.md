@@ -1,11 +1,68 @@
 # API Reference
 
-Public Rust API of the `wisp-core` and `wisp-render` crates. For task
-examples, see the [how-to guides](../how-to/index.md); for terms, see the
-[Glossary](glossary.md).
+Public Rust API of the `wisp-md`, `wisp-core`, and `wisp-render` crates. For
+task examples, see the [how-to guides](../how-to/index.md); for terms, see
+the [Glossary](glossary.md).
 
 Coverage grows with the code; this lists the current public surface. Types
 are pre-1.0 and may change.
+
+## `wisp-md`
+
+The Markdown stack: block/inline parsing, the editor model, and HTML export.
+Owns no identity and does no I/O — callers hand it a body buffer.
+
+### `doc`
+
+Markdown parsing into a flat block model. See
+[Rendering Pipeline](../explanation/rendering-pipeline.md) for how blocks and
+spans are used.
+
+| Item | Signature |
+|------|-----------|
+| `parse` | `fn(&str) -> Vec<Block>` |
+| `inline_spans` | `fn(&str) -> Vec<Span>` |
+| `opening_fence` / `is_closing_fence` | `fn(&str) -> Option<usize>` / `fn(&str, usize) -> bool` |
+| `code_block_at` | `fn(&str, usize) -> Option<CodeBlockAt>` | Context for the fenced block containing a byte offset (used by the editor's `Ctrl+Enter` exit) |
+| `wikilink_at` | `fn(&str, usize) -> Option<String>` | `[[target]]` under a byte offset, for Ctrl-click navigation |
+
+`Block` variants: `Heading { level: u8, text: String }`,
+`Paragraph { lines: Vec<String> }`, `Bullet { text: String }`,
+`Code { lines: Vec<String> }`, `Image { alt: String, src: String }`.
+
+`Span` fields: `text: String`, `bold: bool`, `code: bool`, `link: Option<String>`.
+Unmatched inline markers are returned as literal text.
+
+### `Editor`
+
+A Markdown source buffer plus a caret (a byte offset kept on a UTF-8
+boundary). Owns no identity — callers track the surrounding `Note`
+themselves. See [ADR-0003](../adr/0003-active-line-reveals-markup.md) and
+[ADR-0008](../adr/0008-extract-markdown-stack.md).
+
+| Item | Signature | Notes |
+|------|-----------|-------|
+| `Editor::new` | `fn(impl Into<String>) -> Editor` | Caret at end of body |
+| `Editor::default` | `fn() -> Editor` | Editor on an empty body |
+| `Editor::body` | `fn(&self) -> &str` | The Markdown source |
+| `Editor::body_mut` | `fn(&mut self) -> &mut String` | Mutable access (bypasses undo history) |
+| `Editor::caret` | `fn(&self) -> usize` | Caret byte offset |
+| `Editor::set_caret` | `fn(&mut self, usize)` | Move the caret, snapping to a valid UTF-8 boundary |
+| `Editor::caret_line_col` | `fn(&self) -> (usize, usize)` | `(line_index, byte_column)` |
+| `Editor::insert` / `insert_char` | `fn(&mut self, &str)` / `fn(&mut self, char)` | Insert at caret |
+| `Editor::newline` | `fn(&mut self)` | Insert `"\n"` |
+| `Editor::backspace` / `delete_forward` | `fn(&mut self) -> bool` | Delete a char; returns whether anything changed |
+| `Editor::move_left` / `move_right` | `fn(&mut self)` | Char-wise caret movement |
+| `Editor::move_home` / `move_end` | `fn(&mut self)` | Line start / end |
+| `Editor::move_up` / `move_down` | `fn(&mut self)` | Line-wise, preserving a goal column |
+
+Implements `Default`.
+
+### `export`
+
+| Item | Signature | Notes |
+|------|-----------|-------|
+| `to_html` | `fn(&str) -> String` | Markdown → self-contained HTML document; escapes body content and strips script-capable URL schemes |
 
 ## `wisp-core`
 
@@ -41,46 +98,6 @@ A single note. Fields are public.
 | `Note::from_markdown` | `fn(impl Into<String>) -> Note` | Note from existing Markdown |
 | `Note::title` | `fn(&self) -> &str` | First non-empty line, heading markers stripped; `"Untitled"` if empty |
 | `Note::is_empty` | `fn(&self) -> bool` | True if the body is blank |
-
-### `doc`
-
-Markdown parsing into a flat block model. See
-[Rendering Pipeline](../explanation/rendering-pipeline.md) for how blocks and
-spans are used.
-
-| Item | Signature |
-|------|-----------|
-| `parse` | `fn(&str) -> Vec<Block>` |
-| `inline_spans` | `fn(&str) -> Vec<Span>` |
-
-`Block` variants: `Heading { level: u8, text: String }`,
-`Paragraph { lines: Vec<String> }`, `Bullet { text: String }`,
-`Code { lines: Vec<String> }`, `Image { alt: String, src: String }`.
-
-`Span` fields: `text: String`, `bold: bool`, `code: bool`. Unmatched inline
-markers are returned as literal text.
-
-### `Editor`
-
-A `Note` plus a caret (a byte offset kept on a UTF-8 boundary). Editing
-methods update the note's `modified_ms`. See
-[ADR-0003](../adr/0003-active-line-reveals-markup.md).
-
-| Item | Signature | Notes |
-|------|-----------|-------|
-| `Editor::new` | `fn(Note) -> Editor` | Caret at end of body |
-| `Editor::empty` | `fn() -> Editor` | Editor on a fresh empty note |
-| `Editor::note` / `note_mut` | `fn(&self) -> &Note` / `fn(&mut self) -> &mut Note` | Access the note (e.g. to save) |
-| `Editor::body` | `fn(&self) -> &str` | The Markdown source |
-| `Editor::caret` | `fn(&self) -> usize` | Caret byte offset |
-| `Editor::set_caret` | `fn(&mut self, usize)` | Move the caret, snapping to a valid UTF-8 boundary |
-| `Editor::caret_line_col` | `fn(&self) -> (usize, usize)` | `(line_index, byte_column)` |
-| `Editor::insert` / `insert_char` | `fn(&mut self, &str)` / `fn(&mut self, char)` | Insert at caret |
-| `Editor::newline` | `fn(&mut self)` | Insert `"\n"` |
-| `Editor::backspace` / `delete_forward` | `fn(&mut self) -> bool` | Delete a char; returns whether anything changed |
-| `Editor::move_left` / `move_right` | `fn(&mut self)` | Char-wise caret movement |
-| `Editor::move_home` / `move_end` | `fn(&mut self)` | Line start / end |
-| `Editor::move_up` / `move_down` | `fn(&mut self)` | Line-wise, preserving a goal column |
 
 ### `Store`
 

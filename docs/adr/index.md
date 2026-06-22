@@ -13,3 +13,4 @@ supersedes the old one. New ADRs start from [the template](template.md).
 | [0005](0005-aliases-sidecar.md) | Aliases are a sidecar file at the store root | Accepted |
 | [0006](0006-platform-desktop-directories.md) | Store follows platform desktop directory conventions | Accepted |
 | [0007](0007-split-flux-stack.md) | Adopt the split flux stack (flux + loom, weave deferred) | Accepted |
+| [0008](0008-extract-markdown-stack.md) | Extract the Markdown stack into a `wisp-md` crate | Accepted |

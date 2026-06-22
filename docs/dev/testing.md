@@ -5,14 +5,15 @@ How to run, interpret, and extend wisp's tests. For environment setup, see
 
 ## Scope
 
-This page covers wisp's own tests: the `wisp-core` unit tests and the
-headless render checks. It does not cover testing the flux libraries, which
-have their own suites in the flux checkout.
+This page covers wisp's own tests: the `wisp-md` and `wisp-core` unit tests
+and the headless render checks. It does not cover testing the flux libraries,
+which have their own suites in the flux checkout.
 
 ## Test Model
 
-- **Unit tests** live in `#[cfg(test)]` modules beside the code they cover, in
-  `wisp-core` (the model, store, editor, and parsers). These need no GPU.
+- **Unit tests** live in `#[cfg(test)]` modules beside the code they cover,
+  in `wisp-md` (the Markdown stack: parsing, editor, HTML export) and
+  `wisp-core` (identity, store, settings). These need no GPU.
 - **Headless render checks** run the full Rust-to-flux canvas pipeline against
   an offscreen surface and read pixels back. They are exercised through the
   `wisp --png` and `wisp --png-media` commands and are the basis for future
@@ -27,8 +28,8 @@ cargo test
 Run one crate or one test:
 
 ```bash
-cargo test -p wisp-core
-cargo test -p wisp-core edit::tests::up_down_preserve_goal_column
+cargo test -p wisp-md
+cargo test -p wisp-md edit::tests::up_down_preserve_goal_column
 ```
 
 Render the headless checks (produces images under `scratch/`):
@@ -45,7 +46,7 @@ GitHub Actions runs two tracks on every push and pull request (see
 
 | Track | Coverage | Needs |
 |-------|----------|-------|
-| `core` | `cargo fmt --check`, `cargo clippy -p wisp-core`, `cargo test -p wisp-core`, `cargo doc -p wisp-core` | Rust toolchain only — no flux, no Vulkan. Fast feedback for model/store/editor changes. |
+| `core` | `cargo fmt --check`, `cargo clippy -p wisp-md -p wisp-core`, `cargo test -p wisp-md -p wisp-core`, `cargo doc -p wisp-md -p wisp-core` | Rust toolchain only — no flux, no Vulkan. Fast feedback for Markdown / model / store / editor changes. |
 | `full` | `cargo build/clippy/test --workspace` plus the headless render smoke test | The full flux + Vulkan + FreeType / HarfBuzz / Wayland stack. Built against a sibling flux checkout via Clang 19. Software Vulkan via lavapipe so no GPU is required. `continue-on-error: true` while the flux pin stabilises. |
 
 The `full` track uses lavapipe (Mesa's software Vulkan) so it can run on
@@ -57,8 +58,9 @@ CI runners without a discrete GPU.
 |------|-------|-------------|
 | `NoteId` ordering and round-trip | `wisp-core/src/id.rs` | Changing id format |
 | Title derivation | `wisp-core/src/note.rs` | Changing title rules |
-| Block and inline parsing | `wisp-core/src/doc.rs` | Changing the Markdown subset |
-| Editor caret and edits | `wisp-core/src/edit.rs` | Changing editing behavior |
+| Block and inline parsing | `wisp-md/src/doc.rs` | Changing the Markdown subset |
+| Editor caret and edits | `wisp-md/src/edit.rs` | Changing editing behavior |
+| HTML export | `wisp-md/src/export.rs` | Changing HTML emission / escaping |
 | Store save/load/list/search/media | `wisp-core/src/store.rs` | Changing persistence |
 | Canvas + text + image rendering | `wisp --png[-media]` | Changing the page painter or `wisp-render` |
 
@@ -66,8 +68,8 @@ CI runners without a discrete GPU.
 
 | Symptom | Look first at |
 |---------|---------------|
-| Caret or movement test fails | `wisp-core/src/edit.rs` boundary helpers |
-| Parser test fails | `wisp-core/src/doc.rs` classification order |
+| Caret or movement test fails | `wisp-md/src/edit.rs` boundary helpers |
+| Parser test fails | `wisp-md/src/doc.rs` classification order |
 | Store test fails on timestamps | filesystem mtime resolution; the test sleeps to disambiguate |
 | `--png` panics on device creation | flux libraries not built or not found; see [Setup](setup.md) |
 
@@ -79,13 +81,13 @@ configuration and run the relevant wisp command against that build directory.
 
 ## Add a Test
 
-- Put unit tests in a `#[cfg(test)] mod tests` block in the same file as the
-  code under test.
-- Keep tests deterministic and GPU-free in `wisp-core`. Use a unique temp
-  directory per test for store tests and remove it on drop.
+- Put unit tests in a `#[cfg(test)] mod tests` block in the same file as
+  the code under test.
+- Keep tests deterministic and GPU-free in `wisp-md` and `wisp-core`. Use a
+  unique temp directory per test for store tests and remove it on drop.
 - Name tests for the behavior they assert, not the function they call.
-- Do not add a `wisp-core` dependency on `wisp-render` or flux; the model must
-  stay headless and fast.
+- Do not add a `wisp-md` or `wisp-core` dependency on `wisp-render` or flux;
+  the model must stay headless and fast.
 
 ## Manual or Example Verification
 

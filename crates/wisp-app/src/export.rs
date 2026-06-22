@@ -2,7 +2,7 @@
 //!
 //! - **Markdown**: the note's body verbatim — wisp already stores notes as
 //!   plain Markdown on disk, so this is a copy-out.
-//! - **HTML**: a self-contained document via [`wisp_core::to_html`].
+//! - **HTML**: a self-contained document via [`wisp_md::to_html`].
 //! - **PDF**: the note is rendered to pixels (offscreen flux surface) and
 //!   embedded in a one-page PDF via [`printpdf`].
 //!   
@@ -55,7 +55,7 @@ pub fn render_to_file(note: Option<&Note>, format: Format, out: &Path) -> Result
             write_bytes(out, body.as_bytes()).map_err(|e| format!("markdown export failed: {e}"))
         }
         Format::Html => {
-            let html = wisp_core::to_html(body);
+            let html = wisp_md::to_html(body);
             write_bytes(out, html.as_bytes()).map_err(|e| format!("html export failed: {e}"))
         }
         Format::Pdf => {

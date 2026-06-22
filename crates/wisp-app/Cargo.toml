@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 wisp-core = { path = "../wisp-core" }
+wisp-md = { path = "../wisp-md" }
 wisp-render = { path = "../wisp-render" }
 weave.workspace = true
 png = "0.18"

@@ -9,7 +9,7 @@
 use wisp_render::{flux, style, Rgba, Style, TextEngine, Theme};
 
 use crate::page::common::{
-    paint_line_selection, Highlight, Layout, MARGIN, MONO, CODE_GUTTER_GAP, CODE_PAD_X, LINE_GAP,
+    paint_line_selection, Highlight, Layout, CODE_GUTTER_GAP, CODE_PAD_X, LINE_GAP, MARGIN, MONO,
 };
 
 /// A fenced code block identified during a pre-scan of the body. The main
@@ -73,13 +73,13 @@ pub(crate) fn scan_code_blocks(body: &str, caret_line: Option<usize>) -> Vec<Cod
     let mut blocks = Vec::new();
     let mut i = 0;
     while i < lines.len() {
-        if let Some(open_ticks) = wisp_core::opening_fence(lines[i]) {
+        if let Some(open_ticks) = wisp_md::opening_fence(lines[i]) {
             // A closing fence must have at least as many backticks as the
             // opener and no info string. This matches CommonMark and lets
             // users write nested fences (e.g. 4 backticks around a 3-backtick
             // block) without the inner ``` prematurely closing the outer.
             let mut j = i + 1;
-            while j < lines.len() && !wisp_core::is_closing_fence(lines[j], open_ticks) {
+            while j < lines.len() && !wisp_md::is_closing_fence(lines[j], open_ticks) {
                 j += 1;
             }
             let close_line = if j < lines.len() { Some(j) } else { None };

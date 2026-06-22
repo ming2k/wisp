@@ -1,17 +1,18 @@
-//! The editor model: a caret over a note's Markdown source, with the text
+//! The editor model: a caret over a Markdown source buffer, with the text
 //! operations a keyboard drives.
 //!
-//! The note body stays the source of truth (plain Markdown); the caret is a
+//! The body string stays the source of truth (plain Markdown); the caret is a
 //! byte offset kept on a UTF-8 char boundary at all times. Movement is
 //! char-wise and line-wise; the visual column-snapping that BiDi/proportional
 //! fonts need is layered on at render time via flux-text, but the logical
 //! model here is exact and fully testable without a GPU.
 //!
+//! The engine owns no identity or persistence — callers keep the surrounding
+//! `Note` (id, timestamps) themselves and hand the editor a body buffer.
+//!
 //! A selection is an optional *anchor* byte offset distinct from the caret.
 //! The selected range is `[min(anchor, caret), max(anchor, caret))`; a
 //! collapsed selection (anchor == caret, or no anchor) is just the caret.
-
-use crate::note::Note;
 
 /// Maximum number of undo snapshots retained. Older snapshots are dropped
 /// once the cap is reached (a modest editor ring — not a memory hog).
@@ -40,11 +41,12 @@ struct Snapshot {
     anchor: Option<usize>,
 }
 
-/// A note plus an insertion point.
+/// A Markdown source buffer plus an insertion point. Owns no identity —
+/// callers track the surrounding `Note` separately.
 #[derive(Debug, Clone)]
 pub struct Editor {
-    note: Note,
-    /// Byte offset into `note.body`, always on a char boundary.
+    body: String,
+    /// Byte offset into `body`, always on a char boundary.
     caret: usize,
     /// Selection anchor (byte offset). When set and distinct from `caret`,
     /// the range between them is selected.
@@ -60,12 +62,20 @@ pub struct Editor {
     last_op: Option<OpTag>,
 }
 
+impl Default for Editor {
+    /// An empty buffer at the start (caret at the end of zero bytes).
+    fn default() -> Self {
+        Self::new(String::new())
+    }
+}
+
 impl Editor {
-    /// Open an editor on `note`, caret at the end (where you resume writing).
-    pub fn new(note: Note) -> Self {
-        let caret = note.body.len();
+    /// Open an editor on `body`, caret at the end (where you resume writing).
+    pub fn new(body: impl Into<String>) -> Self {
+        let body = body.into();
+        let caret = body.len();
         Editor {
-            note,
+            body,
             caret,
             anchor: None,
             goal_col: None,
@@ -75,28 +85,20 @@ impl Editor {
         }
     }
 
-    /// A fresh, empty note ready to type into.
-    pub fn empty() -> Self {
-        Self::new(Note::new())
-    }
-
-    pub fn note(&self) -> &Note {
-        &self.note
-    }
-
-    /// Mutable access to the note (e.g. to hand to the store for saving).
-    pub fn note_mut(&mut self) -> &mut Note {
-        &mut self.note
-    }
-
     pub fn body(&self) -> &str {
-        &self.note.body
+        &self.body
+    }
+
+    /// Mutable access to the body. Use sparingly: bypasses the undo history
+    /// (no snapshot is pushed), so callers that want an undoable edit should
+    /// drive the editor's editing methods instead.
+    pub fn body_mut(&mut self) -> &mut String {
+        &mut self.body
     }
 
     pub fn caret(&self) -> usize {
         self.caret
     }
-
     /// Selection anchor, if any. The anchor is the fixed end of a selection;
     /// the caret is the mobile end. `None` means no selection.
     pub fn anchor(&self) -> Option<usize> {
@@ -119,7 +121,7 @@ impl Editor {
     /// Move the caret to `byte`, snapping down to a valid UTF-8 boundary.
     /// Clears any active selection.
     pub fn set_caret(&mut self, byte: usize) {
-        self.caret = snap_boundary(&self.note.body, byte.min(self.note.body.len()));
+        self.caret = snap_boundary(&self.body, byte.min(self.body.len()));
         self.anchor = None;
         self.goal_col = None;
         self.last_op = None;
@@ -131,7 +133,7 @@ impl Editor {
         if self.anchor.is_none() {
             self.anchor = Some(self.caret);
         }
-        self.caret = snap_boundary(&self.note.body, byte.min(self.note.body.len()));
+        self.caret = snap_boundary(&self.body, byte.min(self.body.len()));
         self.goal_col = None;
         self.last_op = None;
     }
@@ -139,9 +141,9 @@ impl Editor {
     /// Select the byte range `[lo, hi)` (clamped/snap to char boundaries),
     /// placing the caret at `hi` and the anchor at `lo`.
     pub fn select_range(&mut self, lo: usize, hi: usize) {
-        let n = self.note.body.len();
-        let lo = snap_boundary(&self.note.body, lo.min(n));
-        let hi = snap_boundary(&self.note.body, hi.min(n));
+        let n = self.body.len();
+        let lo = snap_boundary(&self.body, lo.min(n));
+        let hi = snap_boundary(&self.body, hi.min(n));
         self.anchor = Some(lo);
         self.caret = hi;
         self.goal_col = None;
@@ -213,7 +215,7 @@ impl Editor {
 
     fn snapshot(&self) -> Snapshot {
         Snapshot {
-            body: self.note.body.clone(),
+            body: self.body.clone(),
             caret: self.caret,
             anchor: self.anchor,
         }
@@ -238,7 +240,7 @@ impl Editor {
 
     fn restore(&mut self, snap: Snapshot) {
         let n = snap.body.len();
-        self.note.body = snap.body;
+        self.body = snap.body;
         self.caret = snap.caret.min(n);
         self.anchor = snap.anchor.filter(|&a| a <= n);
         self.goal_col = None;
@@ -251,25 +253,25 @@ impl Editor {
     /// the whitespace run, and a newline click selects exactly that one line
     /// break. See [`word_bounds`] for the full boundary rules.
     pub fn select_word_at(&mut self, byte: usize) {
-        let n = self.note.body.len();
+        let n = self.body.len();
         let b = byte.min(n);
-        let (lo, hi) = word_bounds(&self.note.body, b);
+        let (lo, hi) = word_bounds(&self.body, b);
         self.select_range(lo, hi);
     }
 
     /// Select the entire document.
     pub fn select_all(&mut self) {
         self.anchor = Some(0);
-        self.caret = self.note.body.len();
+        self.caret = self.body.len();
         self.goal_col = None;
     }
 
     /// Caret position as `(line_index, byte_column)` — line is 0-based, column
     /// is the byte offset within that line.
     pub fn caret_line_col(&self) -> (usize, usize) {
-        let before = &self.note.body[..self.caret];
+        let before = &self.body[..self.caret];
         let line = before.bytes().filter(|&b| b == b'\n').count();
-        let col = self.caret - line_start(&self.note.body, self.caret);
+        let col = self.caret - line_start(&self.body, self.caret);
         (line, col)
     }
 
@@ -284,16 +286,15 @@ impl Editor {
         }
         self.begin_op(OpTag::Insert);
         if let Some((lo, hi)) = sel {
-            self.note.body.replace_range(lo..hi, "");
+            self.body.replace_range(lo..hi, "");
             self.caret = lo;
         }
         self.anchor = None;
         if !s.is_empty() {
-            self.note.body.insert_str(self.caret, s);
+            self.body.insert_str(self.caret, s);
             self.caret += s.len();
         }
         self.goal_col = None;
-        self.touch();
         true
     }
 
@@ -328,7 +329,7 @@ impl Editor {
         // Soft-break `\n` within a paragraph: a `\n` that is NOT followed
         // by another `\n` (i.e. not part of a `\n\n` paragraph break).
         // Step past it instead of turning it into `\n\n`.
-        let bytes = self.note.body.as_bytes();
+        let bytes = self.body.as_bytes();
         if bytes.get(self.caret) == Some(&b'\n') && bytes.get(self.caret + 1) != Some(&b'\n') {
             self.caret += 1;
             self.goal_col = None;
@@ -350,7 +351,7 @@ impl Editor {
     /// `Ctrl+Enter` — a quick escape hatch so typing inside ` ``` ` doesn't
     /// box you in.
     pub fn exit_code_block(&mut self) -> bool {
-        let ctx = match crate::doc::code_block_at(&self.note.body, self.caret) {
+        let ctx = match crate::doc::code_block_at(&self.body, self.caret) {
             Some(c) => c,
             None => return false,
         };
@@ -361,10 +362,10 @@ impl Editor {
                 // newline (or to end of body if there's no trailing
                 // newline). No insertion needed — the closer is already
                 // there.
-                let after = self.note.body[close_start..]
+                let after = self.body[close_start..]
                     .find('\n')
                     .map(|i| close_start + i + 1)
-                    .unwrap_or(self.note.body.len());
+                    .unwrap_or(self.body.len());
                 if self.caret == after {
                     return false;
                 }
@@ -377,18 +378,16 @@ impl Editor {
                 // fresh blank line for the caret to land on. Anything
                 // already typed below the caret stays inside the block as
                 // code content; the closer goes after the last line.
-                let body_len = self.note.body.len();
-                let needs_leading_newline =
-                    !self.note.body.is_empty() && !self.note.body.ends_with('\n');
+                let body_len = self.body.len();
+                let needs_leading_newline = !self.body.is_empty() && !self.body.ends_with('\n');
                 let prefix = if needs_leading_newline { "\n" } else { "" };
                 let ticks = "`".repeat(ctx.open_backticks);
                 let snippet = format!("{prefix}{ticks}\n");
                 self.begin_op(OpTag::Insert);
-                self.note.body.push_str(&snippet);
+                self.body.push_str(&snippet);
                 self.caret = body_len + snippet.len();
                 self.anchor = None;
                 self.goal_col = None;
-                self.touch();
                 true
             }
         }
@@ -403,17 +402,16 @@ impl Editor {
         }
         self.begin_op(OpTag::Delete);
         let start = if let Some((lo, hi)) = sel {
-            self.note.body.replace_range(lo..hi, "");
+            self.body.replace_range(lo..hi, "");
             lo
         } else {
-            let s = prev_boundary(&self.note.body, self.caret);
-            self.note.body.replace_range(s..self.caret, "");
+            let s = prev_boundary(&self.body, self.caret);
+            self.body.replace_range(s..self.caret, "");
             s
         };
         self.caret = start;
         self.anchor = None;
         self.goal_col = None;
-        self.touch();
         true
     }
 
@@ -421,20 +419,19 @@ impl Editor {
     /// active. Returns whether anything changed.
     pub fn delete_forward(&mut self) -> bool {
         let sel = self.selection();
-        if sel.is_none() && self.caret >= self.note.body.len() {
+        if sel.is_none() && self.caret >= self.body.len() {
             return false;
         }
         self.begin_op(OpTag::Delete);
         if let Some((lo, hi)) = sel {
-            self.note.body.replace_range(lo..hi, "");
+            self.body.replace_range(lo..hi, "");
             self.caret = lo;
         } else {
-            let end = next_boundary(&self.note.body, self.caret);
-            self.note.body.replace_range(self.caret..end, "");
+            let end = next_boundary(&self.body, self.caret);
+            self.body.replace_range(self.caret..end, "");
         }
         self.anchor = None;
         self.goal_col = None;
-        self.touch();
         true
     }
 
@@ -448,27 +445,25 @@ impl Editor {
         if let Some((lo, hi)) = sel {
             if hi > lo {
                 self.begin_op(OpTag::Delete);
-                self.note.body.replace_range(lo..hi, "");
+                self.body.replace_range(lo..hi, "");
                 self.caret = lo;
                 self.anchor = None;
                 self.goal_col = None;
-                self.touch();
                 return true;
             }
         }
         if self.caret == 0 {
             return false;
         }
-        let target = prev_word_start(&self.note.body, self.caret);
+        let target = prev_word_start(&self.body, self.caret);
         if target >= self.caret {
             return false;
         }
         self.begin_op(OpTag::Delete);
-        self.note.body.replace_range(target..self.caret, "");
+        self.body.replace_range(target..self.caret, "");
         self.caret = target;
         self.anchor = None;
         self.goal_col = None;
-        self.touch();
         true
     }
 
@@ -482,27 +477,25 @@ impl Editor {
         if let Some((lo, hi)) = sel {
             if hi > lo {
                 self.begin_op(OpTag::Delete);
-                self.note.body.replace_range(lo..hi, "");
+                self.body.replace_range(lo..hi, "");
                 self.caret = lo;
                 self.anchor = None;
                 self.goal_col = None;
-                self.touch();
                 return true;
             }
         }
-        let n = self.note.body.len();
+        let n = self.body.len();
         if self.caret >= n {
             return false;
         }
-        let target = next_word_end(&self.note.body, self.caret);
+        let target = next_word_end(&self.body, self.caret);
         if target <= self.caret {
             return false;
         }
         self.begin_op(OpTag::Delete);
-        self.note.body.replace_range(self.caret..target, "");
+        self.body.replace_range(self.caret..target, "");
         self.anchor = None;
         self.goal_col = None;
-        self.touch();
         true
     }
 
@@ -510,7 +503,7 @@ impl Editor {
 
     pub fn move_left(&mut self) {
         if self.caret > 0 {
-            self.caret = prev_boundary(&self.note.body, self.caret);
+            self.caret = prev_boundary(&self.body, self.caret);
         }
         self.anchor = None;
         self.goal_col = None;
@@ -518,8 +511,8 @@ impl Editor {
     }
 
     pub fn move_right(&mut self) {
-        if self.caret < self.note.body.len() {
-            self.caret = next_boundary(&self.note.body, self.caret);
+        if self.caret < self.body.len() {
+            self.caret = next_boundary(&self.body, self.caret);
         }
         self.anchor = None;
         self.goal_col = None;
@@ -530,7 +523,7 @@ impl Editor {
     /// characters (`[A-Za-z0-9_]`); other non-whitespace characters form their
     /// own runs. Skips trailing whitespace first, then the run.
     pub fn move_word_left(&mut self) {
-        self.caret = prev_word_start(&self.note.body, self.caret);
+        self.caret = prev_word_start(&self.body, self.caret);
         self.anchor = None;
         self.goal_col = None;
         self.last_op = None;
@@ -539,21 +532,21 @@ impl Editor {
     /// Jump one word to the right (end of the current word, then end of the
     /// next).
     pub fn move_word_right(&mut self) {
-        self.caret = next_word_end(&self.note.body, self.caret);
+        self.caret = next_word_end(&self.body, self.caret);
         self.anchor = None;
         self.goal_col = None;
         self.last_op = None;
     }
 
     pub fn move_home(&mut self) {
-        self.caret = line_start(&self.note.body, self.caret);
+        self.caret = line_start(&self.body, self.caret);
         self.anchor = None;
         self.goal_col = None;
         self.last_op = None;
     }
 
     pub fn move_end(&mut self) {
-        self.caret = line_end(&self.note.body, self.caret);
+        self.caret = line_end(&self.body, self.caret);
         self.anchor = None;
         self.goal_col = None;
         self.last_op = None;
@@ -562,17 +555,17 @@ impl Editor {
     pub fn move_up(&mut self) {
         let (_, col) = self.caret_line_col();
         let goal = self.goal_col.unwrap_or(col);
-        let cur_start = line_start(&self.note.body, self.caret);
+        let cur_start = line_start(&self.body, self.caret);
         if cur_start == 0 {
             self.anchor = None;
             self.last_op = None;
             return; // already on the first line
         }
         // Previous line spans [prev_start, cur_start - 1].
-        let prev_start = line_start(&self.note.body, cur_start - 1);
+        let prev_start = line_start(&self.body, cur_start - 1);
         let prev_len = (cur_start - 1) - prev_start;
         let target = prev_start + goal.min(prev_len);
-        self.caret = snap_boundary(&self.note.body, target);
+        self.caret = snap_boundary(&self.body, target);
         self.anchor = None;
         self.goal_col = Some(goal);
         self.last_op = None;
@@ -581,17 +574,17 @@ impl Editor {
     pub fn move_down(&mut self) {
         let (_, col) = self.caret_line_col();
         let goal = self.goal_col.unwrap_or(col);
-        let cur_end = line_end(&self.note.body, self.caret);
-        if cur_end >= self.note.body.len() {
+        let cur_end = line_end(&self.body, self.caret);
+        if cur_end >= self.body.len() {
             self.anchor = None;
             self.last_op = None;
             return; // already on the last line
         }
         let next_start = cur_end + 1; // skip the '\n'
-        let next_end = line_end(&self.note.body, next_start);
+        let next_end = line_end(&self.body, next_start);
         let next_len = next_end - next_start;
         let target = next_start + goal.min(next_len);
-        self.caret = snap_boundary(&self.note.body, target);
+        self.caret = snap_boundary(&self.body, target);
         self.anchor = None;
         self.goal_col = Some(goal);
         self.last_op = None;
@@ -639,22 +632,18 @@ impl Editor {
     /// start through the line terminator, or body end on the last line).
     /// Driven by triple-click.
     pub fn select_line_at(&mut self, byte: usize) {
-        let n = self.note.body.len();
+        let n = self.body.len();
         let b = byte.min(n);
-        let lo = line_start(&self.note.body, b);
-        let hi = line_end(&self.note.body, b);
+        let lo = line_start(&self.body, b);
+        let hi = line_end(&self.body, b);
         // Include the trailing newline if there is one (so paste/deletion
         // takes the whole line, not just its contents).
-        let hi = if hi < n && self.note.body.as_bytes().get(hi) == Some(&b'\n') {
+        let hi = if hi < n && self.body.as_bytes().get(hi) == Some(&b'\n') {
             hi + 1
         } else {
             hi
         };
         self.select_range(lo, hi);
-    }
-
-    fn touch(&mut self) {
-        self.note.modified_ms = now_ms();
     }
 }
 
@@ -850,20 +839,12 @@ fn snap_boundary(s: &str, mut i: usize) -> usize {
     i
 }
 
-fn now_ms() -> u64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn ed(body: &str, caret: usize) -> Editor {
-        let mut e = Editor::new(Note::from_markdown(body));
+        let mut e = Editor::new(body);
         e.caret = caret;
         e
     }
@@ -879,7 +860,7 @@ mod tests {
 
     #[test]
     fn insert_advances_caret() {
-        let mut e = Editor::empty();
+        let mut e = Editor::default();
         e.insert("he");
         e.insert_char('y');
         assert_eq!(e.body(), "hey");
@@ -906,7 +887,7 @@ mod tests {
 
     #[test]
     fn newline_and_line_col() {
-        let mut e = Editor::empty();
+        let mut e = Editor::default();
         e.insert("ab");
         e.newline();
         e.insert("cd");
@@ -921,7 +902,10 @@ mod tests {
         // another `\n` — which would create `\n\n` and split the paragraph.
         let mut e = ed("hello\nworld", 5); // caret on the `\n`
         let changed = e.newline();
-        assert!(!changed, "stepping past a soft break is not a document edit");
+        assert!(
+            !changed,
+            "stepping past a soft break is not a document edit"
+        );
         assert_eq!(e.body(), "hello\nworld", "body unchanged");
         assert_eq!(e.caret, 6, "caret moved past the `\\n` to start of `world`");
     }
@@ -1317,7 +1301,7 @@ mod tests {
 
     #[test]
     fn undo_basic() {
-        let mut e = Editor::empty();
+        let mut e = Editor::default();
         e.insert("a");
         e.insert("b");
         assert_eq!(e.body(), "ab");
@@ -1328,7 +1312,7 @@ mod tests {
 
     #[test]
     fn redo_after_undo() {
-        let mut e = Editor::empty();
+        let mut e = Editor::default();
         e.insert("a");
         e.insert("b");
         e.undo();
@@ -1340,7 +1324,7 @@ mod tests {
 
     #[test]
     fn insert_coalesces_into_one_undo_step() {
-        let mut e = Editor::empty();
+        let mut e = Editor::default();
         e.insert("a");
         e.insert("b");
         e.insert("c");
@@ -1351,7 +1335,7 @@ mod tests {
 
     #[test]
     fn movement_breaks_coalescing() {
-        let mut e = Editor::empty();
+        let mut e = Editor::default();
         e.insert("abc");
         e.move_left();
         e.insert("X");
@@ -1365,7 +1349,7 @@ mod tests {
 
     #[test]
     fn backspace_coalesces_into_one_undo_step() {
-        let mut e = Editor::empty();
+        let mut e = Editor::default();
         e.insert("hello");
         e.move_end();
         e.backspace();
@@ -1377,7 +1361,7 @@ mod tests {
 
     #[test]
     fn insert_then_backspace_do_not_coalesce() {
-        let mut e = Editor::empty();
+        let mut e = Editor::default();
         e.insert("a");
         e.backspace();
         // Undo the backspace → "a" restored.
@@ -1390,7 +1374,7 @@ mod tests {
 
     #[test]
     fn new_edit_after_undo_drops_redo_branch() {
-        let mut e = Editor::empty();
+        let mut e = Editor::default();
         e.insert("a");
         e.undo();
         assert_eq!(e.body(), "");
@@ -1402,7 +1386,7 @@ mod tests {
 
     #[test]
     fn replacing_selection_is_one_undo_step() {
-        let mut e = Editor::empty();
+        let mut e = Editor::default();
         e.insert("foo bar");
         e.select_range(0, 3);
         e.insert("baz");
@@ -1413,7 +1397,7 @@ mod tests {
 
     #[test]
     fn history_cap_drops_oldest() {
-        let mut e = Editor::empty();
+        let mut e = Editor::default();
         // Each movement breaks coalescing so each insert becomes a new
         // history entry. Add more than HISTORY_CAP entries.
         for _ in 0..(HISTORY_CAP + 50) {
@@ -1436,7 +1420,7 @@ mod tests {
         // body would retain hundreds of MB. Each movement breaks coalescing
         // so every insert is its own undo step.
         let chunk = "x".repeat(4 * 1024 * 1024); // 4 MiB per insert
-        let mut e = Editor::empty();
+        let mut e = Editor::default();
         for _ in 0..40 {
             e.select_range(0, 0);
             e.insert(&chunk);
@@ -1461,7 +1445,7 @@ mod tests {
         // The space before "world" is what gets removed along with the
         // word (prev_word_start lands at the start of the run after
         // skipping whitespace); the trailing space stays.
-        let mut e = Editor::new(Note::from_markdown("hello world"));
+        let mut e = Editor::new("hello world");
         e.set_caret("hello world".len());
         assert!(e.delete_word_backward());
         assert_eq!(e.body(), "hello ");
@@ -1471,7 +1455,7 @@ mod tests {
     fn delete_word_backward_in_middle_of_word() {
         // Caret inside "wo|rld": deletes back to the start of the word
         // ("wo"), leaving the rest ("rld").
-        let mut e = Editor::new(Note::from_markdown("world"));
+        let mut e = Editor::new("world");
         e.set_caret("wo".len());
         assert!(e.delete_word_backward());
         assert_eq!(e.body(), "rld");
@@ -1479,7 +1463,7 @@ mod tests {
 
     #[test]
     fn delete_word_backward_at_start_is_noop() {
-        let mut e = Editor::new(Note::from_markdown("hello"));
+        let mut e = Editor::new("hello");
         e.set_caret(0);
         assert!(!e.delete_word_backward());
         assert_eq!(e.body(), "hello");
@@ -1490,7 +1474,7 @@ mod tests {
         // Same affordance as plain Backspace: an active selection takes
         // precedence over word-deletion, so Ctrl+Backspace with a
         // selection just removes the selection (no surprise word-extend).
-        let mut e = Editor::new(Note::from_markdown("hello world"));
+        let mut e = Editor::new("hello world");
         e.select_range("hel".len(), "hello".len());
         assert!(e.delete_word_backward());
         // Selection [3, 5) is "lo" → "hel" + " world" = "hel world".
@@ -1502,7 +1486,7 @@ mod tests {
         // Caret at start: next_word_end lands at the end of "hello"
         // (the following space is a different class), so only "hello" is
         // deleted; the space remains.
-        let mut e = Editor::new(Note::from_markdown("hello world"));
+        let mut e = Editor::new("hello world");
         e.set_caret(0);
         assert!(e.delete_word_forward());
         assert_eq!(e.body(), " world");
@@ -1510,7 +1494,7 @@ mod tests {
 
     #[test]
     fn delete_word_forward_at_end_is_noop() {
-        let mut e = Editor::new(Note::from_markdown("hello"));
+        let mut e = Editor::new("hello");
         e.set_caret("hello".len());
         assert!(!e.delete_word_forward());
         assert_eq!(e.body(), "hello");
@@ -1519,7 +1503,7 @@ mod tests {
     #[test]
     fn delete_word_backward_is_one_undo_step() {
         // A word-delete should be a single undo step, not one per byte.
-        let mut e = Editor::new(Note::from_markdown("hello brave world"));
+        let mut e = Editor::new("hello brave world");
         e.set_caret("hello brave ".len());
         e.delete_word_backward(); // deletes "brave "
         assert_eq!(e.body(), "hello world");

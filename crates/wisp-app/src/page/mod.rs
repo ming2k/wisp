@@ -4,7 +4,7 @@
 //! The painter is line-based so it can place the caret exactly: it tracks each
 //! source line's byte offset, styles it by its Markdown role, and — when a
 //! line holds the caret — measures the prefix to position the insertion bar.
-//! (The structured block model in `wisp_core::doc` is used for export/search;
+//! (The structured block model in `wisp_md::doc` is used for export/search;
 //! this is the editing layout.)
 //!
 //! Source-reveal model: block markers (`#`, `-`, `>`, `[ ]`) flip per line —
@@ -27,9 +27,9 @@ use std::collections::HashMap;
 
 use wisp_render::{flux, style, ImageCache, Rgba, TextEngine, Theme};
 
+mod block;
 mod common;
 mod inline;
-mod block;
 
 use block::*;
 use common::*;
@@ -115,12 +115,12 @@ pub fn paint_note(
     // lines share parse state (multi-line comments, etc.).
     let mut highlighter: Option<crate::syntax::HighlightLines<'static>> = None;
     let mut caret_box: Option<(f32, f32, f32)> = None; // x, y, text height
-    // Row stride of the caret's line, for visual-line Up/Down. Defaults to the
-    // body line-height, which is exactly the per-visual-line stride a caret
-    // inside a soft-wrapped paragraph uses (those lines are painted by
-    // `paint_paragraph`, which the main loop skips). The main loop overrides it
-    // for a caret that lands on a stand-alone line (blank, heading, bullet,
-    // quote, code) whose stride differs.
+                                                       // Row stride of the caret's line, for visual-line Up/Down. Defaults to the
+                                                       // body line-height, which is exactly the per-visual-line stride a caret
+                                                       // inside a soft-wrapped paragraph uses (those lines are painted by
+                                                       // `paint_paragraph`, which the main loop skips). The main loop overrides it
+                                                       // for a caret that lands on a stand-alone line (blank, heading, bullet,
+                                                       // quote, code) whose stride differs.
     let mut caret_advance = layout.lh(engine, &style(body_px, theme.text));
 
     for (line_idx, &(start, raw)) in source.iter().enumerate() {
@@ -439,8 +439,16 @@ pub fn paint_note(
                 }
             }
             let body_b2x = render_inline_with_reveal(
-                None, engine, theme, body_slice, body_src_lo, body_caret_src,
-                layout.source_mode, &sl.style, body_x, y,
+                None,
+                engine,
+                theme,
+                body_slice,
+                body_src_lo,
+                body_caret_src,
+                layout.source_mode,
+                &sl.style,
+                body_x,
+                y,
             );
             // Append the body's byte_to_x, skipping the first entry — it
             // duplicates the marker end / body start already in `b2x`.
@@ -571,8 +579,16 @@ pub fn paint_note(
                 engine.draw(canvas, MARGIN, y, marker_text, &sl.style);
             }
             let _ = render_inline_with_reveal(
-                Some(canvas), engine, theme, body_slice, body_src_lo, inline_body_caret_src,
-                layout.source_mode, &sl.style, inline_body_x, y,
+                Some(canvas),
+                engine,
+                theme,
+                body_slice,
+                body_src_lo,
+                inline_body_caret_src,
+                layout.source_mode,
+                &sl.style,
+                inline_body_x,
+                y,
             );
             if !reveal_source {
                 prose_end_x = b2x.last().copied();
@@ -655,8 +671,7 @@ pub fn paint_note(
                             disp_col,
                         )
                     };
-                    caret_x_base
-                        + engine.shaper().x_for_byte(caret_text, caret_col, &sl.style)
+                    caret_x_base + engine.shaper().x_for_byte(caret_text, caret_col, &sl.style)
                 };
                 caret_box = Some((caret_x, y, text_h));
             }
@@ -949,8 +964,16 @@ pub fn hit_test_note(
                     }
                 }
                 let body_b2x = render_inline_with_reveal(
-                    None, engine, theme, body_slice, body_src_lo, body_caret_src,
-                    layout.source_mode, &sl.style, body_x, 0.0,
+                    None,
+                    engine,
+                    theme,
+                    body_slice,
+                    body_src_lo,
+                    body_caret_src,
+                    layout.source_mode,
+                    &sl.style,
+                    body_x,
+                    0.0,
                 );
                 b2x.extend(body_b2x.iter().skip(1));
                 // Find the last byte boundary whose canvas x is <= click x.

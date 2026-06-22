@@ -23,7 +23,8 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use weave::{key, mods, Frame, Input, MouseButton, Rect, TextBuf};
-use wisp_core::{Aliases, Editor, Groups, Note, NoteId, Settings, StartupMode, Store};
+use wisp_core::{Aliases, Groups, Note, NoteId, Settings, StartupMode, Store};
+use wisp_md::Editor;
 use wisp_render::{flux, ImageCache, TextEngine, Theme};
 
 use crate::chrome::{self, Action, NoteRow, PanelTab, SaveState, View};
@@ -44,6 +45,11 @@ const SCROLLBAR_MARGIN: f32 = 3.0;
 /// need this state.
 pub struct App {
     store: Option<Store>,
+    /// The note currently open in the editor: identity (id, timestamps) and
+    /// the body as last loaded / saved. The editor's live body lives in
+    /// `editor`; this `note.body` is updated only on save. Read the live
+    /// body via `editor.body()`, never via `note.body`.
+    note: Note,
     editor: Editor,
     /// The note body has unsaved edits.
     dirty: bool,
@@ -135,7 +141,7 @@ pub struct App {
     /// Cached parse of the current body, for the image-reference scan.
     /// TODO: used by the deferred image-paste / file-drop paths.
     #[allow(dead_code)]
-    parsed_blocks: Vec<wisp_core::Block>,
+    parsed_blocks: Vec<wisp_md::Block>,
     #[allow(dead_code)]
     parsed_for_body: String,
     /// wisp's own theme follows the user preference (weave already tracks
@@ -210,7 +216,7 @@ impl App {
             .map(|s| s.load_settings())
             .unwrap_or_default();
 
-        let (store, editor, dirty, stash, editor_note_unsaved, store_warning) = match opened {
+        let (store, note, editor, dirty, stash, editor_note_unsaved, store_warning) = match opened {
             Ok(mut store) => match store.acquire_lock() {
                 Ok(()) => {
                     let aliases = store.load_aliases();
@@ -220,7 +226,7 @@ impl App {
                     // Pick the note to activate. Prefer session_current,
                     // then the startup-mode fallback (most-recent saved),
                     // then a blank buffer.
-                    let (editor, dirty, unsaved) = if let Some(id) = session_current {
+                    let (note, editor, dirty, unsaved) = if let Some(id) = session_current {
                         if let Ok(mut note) = store.load(id) {
                             let mut dirty = false;
                             if let Some(draft) = store.load_draft(id) {
@@ -229,11 +235,14 @@ impl App {
                                     dirty = true;
                                 }
                             }
-                            (Editor::new(note), dirty, false)
+                            let editor = Editor::new(note.body.clone());
+                            (note, editor, dirty, false)
                         } else {
                             // Session id is stale (trashed / deleted); fall
                             // back to a fresh blank buffer.
-                            (Editor::new(Note::new()), false, true)
+                            let note = Note::new();
+                            let editor = Editor::new(&note.body);
+                            (note, editor, false, true)
                         }
                     } else if matches!(settings.startup, StartupMode::LastNote) {
                         let list = store.list(&aliases).unwrap_or_default();
@@ -246,15 +255,21 @@ impl App {
                                     dirty = true;
                                 }
                             }
-                            (Editor::new(note), dirty, false)
+                            let editor = Editor::new(note.body.clone());
+                            (note, editor, dirty, false)
                         } else {
-                            (Editor::new(Note::new()), false, true)
+                            let note = Note::new();
+                            let editor = Editor::new(&note.body);
+                            (note, editor, false, true)
                         }
                     } else {
-                        (Editor::new(Note::new()), false, true)
+                        let note = Note::new();
+                        let editor = Editor::new(&note.body);
+                        (note, editor, false, true)
                     };
                     (
                         Some(store),
+                        note,
                         editor,
                         dirty,
                         std::collections::HashMap::new(),
@@ -272,9 +287,12 @@ impl App {
                     // store_warning to gate that.
                     let msg = format!("could not lock note store ({e}); notes won't be saved");
                     log::warn!("{msg}");
+                    let note = Note::new();
+                    let editor = Editor::new(&note.body);
                     (
                         Some(store),
-                        Editor::new(Note::new()),
+                        note,
+                        editor,
                         false,
                         std::collections::HashMap::new(),
                         true,
@@ -285,9 +303,12 @@ impl App {
             Err(e) => {
                 let msg = format!("could not open note store ({e}); editing in memory only");
                 log::warn!("{msg}");
+                let note = Note::new();
+                let editor = Editor::new(&note.body);
                 (
                     None,
-                    Editor::new(Note::new()),
+                    note,
+                    editor,
                     false,
                     std::collections::HashMap::new(),
                     true,
@@ -325,12 +346,13 @@ impl App {
             .unwrap_or_default();
 
         let mut note_bodies = std::collections::HashMap::new();
-        note_bodies.insert(editor.note().id, editor.body().to_string());
+        note_bodies.insert(note.id, editor.body().to_string());
 
         let dark = settings.is_dark(None);
 
         App {
             store,
+            note,
             editor,
             dirty,
             store_warning,
@@ -397,6 +419,16 @@ impl App {
         }
     }
 
+    /// Replace the note open in the editor. Stores `note` (for identity and
+    /// save metadata) and resets the editor over a clone of its body. The
+    /// editor's undo history is wiped — a fresh `Editor::new` starts empty.
+    /// Use this wherever the old code did `self.editor = Editor::new(note)`.
+    fn set_editor_note(&mut self, note: Note) {
+        let body = note.body.clone();
+        self.note = note;
+        self.editor = Editor::new(body);
+    }
+
     fn flux_family(&self) -> wisp_render::Family {
         match self.settings.font_family {
             wisp_core::FontFamily::Sans => flux::text::Family::FLUX_TEXT_FAMILY_DEFAULT,
@@ -426,7 +458,7 @@ impl App {
     /// Whether `id` has unsaved in-flight edits (current editor dirty, or a
     /// stashed body from a previous edit session on this note).
     fn is_note_dirty(&self, id: NoteId) -> bool {
-        (self.editor.note().id == id && self.dirty) || self.stash.contains_key(&id)
+        (self.note.id == id && self.dirty) || self.stash.contains_key(&id)
     }
 
     fn save_current(&mut self) {
@@ -440,8 +472,8 @@ impl App {
             log::warn!("note not saved: store is locked by another instance");
             return;
         }
-        let id = self.editor.note().id;
-        let mut note_snapshot = self.editor.note().clone();
+        let id = self.note.id;
+        let mut note_snapshot = self.note.clone();
         note_snapshot.body = self.editor.body().to_string();
         match store.save(&mut note_snapshot) {
             Ok(()) => {
@@ -463,7 +495,7 @@ impl App {
     /// list immediately ("every created note is visible").
     fn note_edit(&mut self) {
         self.dirty = true;
-        let id = self.editor.note().id;
+        let id = self.note.id;
         let body = self.editor.body().to_string();
 
         if self.editor_note_unsaved {
@@ -472,7 +504,7 @@ impl App {
             // edits follow the normal dirty flow (draft after 2.5s idle,
             // explicit save on Ctrl+S).
             if let Some(store) = self.store.as_ref() {
-                let mut note_snapshot = self.editor.note().clone();
+                let mut note_snapshot = self.note.clone();
                 note_snapshot.body = body.clone();
                 match store.save(&mut note_snapshot) {
                     Ok(()) => {
@@ -502,7 +534,7 @@ impl App {
         if let Some(t) = self.last_edit_at {
             if !self.autosave_done_since_last_edit && t.elapsed() > AUTOSAVE_DELAY {
                 if let Some(store) = self.store.as_ref() {
-                    let _ = store.save_draft(self.editor.note().id, self.editor.body());
+                    let _ = store.save_draft(self.note.id, self.editor.body());
                 }
                 self.autosave_done_since_last_edit = true;
             }
@@ -513,11 +545,11 @@ impl App {
     /// current note's in-flight body so switching back restores the unsaved
     /// edits; restores the target's stashed body if one exists.
     fn open_note(&mut self, id: NoteId) {
-        if id == self.editor.note().id && !self.viewing_trash {
+        if id == self.note.id && !self.viewing_trash {
             return;
         }
         // Stash the current note's body if it has unsaved edits.
-        let cur_id = self.editor.note().id;
+        let cur_id = self.note.id;
         if self.dirty {
             self.stash.insert(cur_id, self.editor.body().to_string());
         } else {
@@ -545,13 +577,13 @@ impl App {
             false
         };
 
-        self.editor = Editor::new(note);
+        self.set_editor_note(note);
         self.dirty = dirty;
         self.editor_note_unsaved = false;
         self.viewing_trash = false;
         self.scroll_y = 0.0;
         self.note_bodies
-            .insert(self.editor.note().id, self.editor.body().to_string());
+            .insert(self.note.id, self.editor.body().to_string());
         self.save_session();
     }
 
@@ -667,7 +699,7 @@ impl App {
     /// the next remaining note.
     fn activate_editor(&mut self, note: Note) {
         let id = note.id;
-        self.editor = Editor::new(note);
+        self.set_editor_note(note);
         self.dirty = false;
         self.editor_note_unsaved = false;
         self.viewing_trash = false;
@@ -680,7 +712,7 @@ impl App {
     /// persisted until the user types something (see `note_edit`), so it
     /// does not appear in the sidebar list as an empty row.
     fn new_note(&mut self) {
-        self.editor = Editor::new(Note::new());
+        self.set_editor_note(Note::new());
         self.dirty = false;
         self.editor_note_unsaved = true;
         self.viewing_trash = false;
@@ -794,7 +826,7 @@ impl App {
     /// launch restores the user's last context.
     fn save_session(&self) {
         if let Some(store) = self.store.as_ref() {
-            let current = Some(self.editor.note().id);
+            let current = Some(self.note.id);
             if let Err(e) = store.save_session(current) {
                 log::warn!("could not save session: {e}");
             }
@@ -806,9 +838,9 @@ impl App {
             return;
         };
         // Save any in-flight edits before trashing so nothing is lost.
-        if self.editor.note().id == id {
+        if self.note.id == id {
             if self.dirty {
-                let mut note_snapshot = self.editor.note().clone();
+                let mut note_snapshot = self.note.clone();
                 note_snapshot.body = self.editor.body().to_string();
                 if let Err(e) = store.save(&mut note_snapshot) {
                     log::error!("could not save note {id} before trashing: {e}");
@@ -832,7 +864,7 @@ impl App {
         if let Err(e) = store.discard_draft(id) {
             log::warn!("could not discard draft for trashed {id}: {e}");
         }
-        if self.editor.note().id == id {
+        if self.note.id == id {
             // Activate the most-recent remaining note, or show a blank
             // buffer. The blank buffer becomes a real note on first edit,
             // so we never leave the user without a writable surface.
@@ -874,12 +906,12 @@ impl App {
             return;
         };
         // If we're already previewing this same trashed note, do nothing.
-        if self.viewing_trash && self.editor.note().id == id {
+        if self.viewing_trash && self.note.id == id {
             return;
         }
         // Stash the current active note's body if it has unsaved edits so
         // the user can return to it without losing in-flight work.
-        let cur_id = self.editor.note().id;
+        let cur_id = self.note.id;
         if self.dirty {
             self.stash.insert(cur_id, self.editor.body().to_string());
         } else {
@@ -888,13 +920,13 @@ impl App {
         let Ok(note) = store.load_trash(id) else {
             return;
         };
-        self.editor = Editor::new(note);
+        self.set_editor_note(note);
         self.dirty = false;
         self.editor_note_unsaved = false;
         self.viewing_trash = true;
         self.scroll_y = 0.0;
         self.note_bodies
-            .insert(self.editor.note().id, self.editor.body().to_string());
+            .insert(self.note.id, self.editor.body().to_string());
         // Do NOT save_session — we don't want the next launch to restore a
         // trashed id as if it were an active note.
     }
@@ -913,7 +945,7 @@ impl App {
         self.refresh_notes();
         // If the user was previewing the restored note, reopen it as a
         // normal editable note (clears viewing_trash via open_note).
-        if self.viewing_trash && self.editor.note().id == id {
+        if self.viewing_trash && self.note.id == id {
             // Drop the preview body from note_bodies so the reload from
             // disk is authoritative; then open_note picks up the live copy.
             self.open_note(id);
@@ -931,7 +963,7 @@ impl App {
             log::error!("could not permanently delete note {id}: {e}");
             return;
         }
-        if self.viewing_trash && self.editor.note().id == id {
+        if self.viewing_trash && self.note.id == id {
             // The note we were previewing is gone; switch to the most
             // recent remaining active note, or start a fresh blank one.
             if let Some((next_id, _)) = self.notes.first().cloned() {
@@ -1524,8 +1556,7 @@ impl App {
             // right direction (otherwise the second press would re-target the
             // old y and stall).
             if let Some((_, cy_abs, stride)) = self.last_caret_rect {
-                self.last_caret_rect =
-                    Some((goal_x, cy_abs + (direction as f32) * stride, stride));
+                self.last_caret_rect = Some((goal_x, cy_abs + (direction as f32) * stride, stride));
             }
         }
     }
@@ -1813,7 +1844,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             let current = if app.editor_note_unsaved {
                 None
             } else {
-                Some(app.editor.note().id)
+                Some(app.note.id)
             };
             let data_dir = app.data_dir.clone();
             // Copy out the notice strings so we don't hold an immutable
@@ -2012,7 +2043,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             let body_changed = app.parsed_for_body != body;
             if body_changed {
                 app.parsed_for_body = body.clone();
-                app.parsed_blocks = wisp_core::parse(&app.parsed_for_body);
+                app.parsed_blocks = wisp_md::parse(&app.parsed_for_body);
             }
             if app.store.is_some() {
                 let device_ptr = host.device() as *mut flux::sys::flux_device;
@@ -2025,7 +2056,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .parsed_blocks
                     .iter()
                     .filter_map(|b| match b {
-                        wisp_core::Block::Image { src, .. } => Some(src.clone()),
+                        wisp_md::Block::Image { src, .. } => Some(src.clone()),
                         _ => None,
                     })
                     .collect();

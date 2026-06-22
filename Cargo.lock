@@ -1770,6 +1770,7 @@ dependencies = [
  "syntect",
  "weave",
  "wisp-core",
+ "wisp-md",
  "wisp-render",
 ]
 
@@ -1781,6 +1782,10 @@ dependencies = [
  "fs2",
  "log",
 ]
+
+[[package]]
+name = "wisp-md"
+version = "0.1.0"
 
 [[package]]
 name = "wisp-render"

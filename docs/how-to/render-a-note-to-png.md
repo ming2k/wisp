@@ -30,13 +30,13 @@ implies a correct window frame.
 
 ## Render your own note
 
-To render arbitrary Markdown, construct an `Editor` over a `Note` and call the
-headless renderer. In `wisp-app`:
+To render arbitrary Markdown, construct an `Editor` over a body buffer and call
+the headless renderer. In `wisp-app`:
 
 ```rust
-use wisp_core::{Editor, Note};
+use wisp_md::Editor;
 
-let editor = Editor::new(Note::from_markdown("# Title\n\nSome **body**."));
+let editor = Editor::new("# Title\n\nSome **body**.");
 headless::render_to_png(&editor, &[], std::path::Path::new("scratch/mine.png"))?;
 ```
 

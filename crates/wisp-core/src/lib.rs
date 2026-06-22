@@ -1,19 +1,18 @@
-//! wisp-core — the document model and the auto-managed note store.
+//! wisp-core — identity, persistence, and user data for the note store.
 //!
 //! No graphics dependency: everything here is pure logic, unit-testable and
-//! reusable for headless tooling (import/export, search indexing).
+//! reusable for headless tooling (search indexing, store maintenance). The
+//! Markdown WYSIWYG engine (block parsing, inline spans, the editor) now
+//! lives in the `wisp-md` crate; wisp-core depends on it for the
+//! `Note` body shape but owns the surrounding identity, storage, and
+//! preferences.
 //!
-//! Modules: [`id`] (note identity), [`note`] (the note), [`doc`] (Markdown
-//! parsing into blocks and inline spans), [`edit`] (the caret/editor model),
-//! [`settings`] (persisted preferences), [`aliases`] (user-set note titles),
-//! [`groups`] (user-defined note groups), and [`store`] (the auto-managed
-//! note + media store). See `docs/explanation/architecture.md` and
-//! `docs/dev/roadmap.md`.
+//! Modules: [`id`] (note identity), [`note`] (the note), [`settings`] (persisted
+//! preferences), [`aliases`] (user-set note titles), [`groups`] (user-defined
+//! note groups), and [`store`] (the auto-managed note + media store). See
+//! `docs/explanation/architecture.md` and `docs/dev/roadmap.md`.
 
 pub mod aliases;
-pub mod doc;
-pub mod edit;
-pub mod export;
 pub mod fsutil;
 pub mod groups;
 pub mod id;
@@ -22,9 +21,6 @@ pub mod settings;
 pub mod store;
 
 pub use aliases::Aliases;
-pub use doc::{inline_spans, is_closing_fence, opening_fence, parse, wikilink_at, Block, Span};
-pub use edit::Editor;
-pub use export::to_html;
 pub use groups::Groups;
 pub use id::NoteId;
 pub use note::Note;

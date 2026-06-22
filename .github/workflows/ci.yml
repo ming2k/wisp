@@ -2,8 +2,8 @@
 #
 # Two tracks:
 # - `core` runs on every push/PR and needs only a Rust toolchain — it covers
-#   wisp-core (the model/store/editor, ~80 unit tests), formatting, and the
-#   API docs build. This is the fast feedback loop.
+#   wisp-md and wisp-core (the Markdown stack, model, and store), formatting,
+#   and the API docs build. This is the fast feedback loop.
 # - `full` builds the whole workspace against the sibling flux checkout. It
 #   needs the full GPU shaping stack (Vulkan loader, FreeType, HarfBuzz,
 #   Fontconfig, FriBidi, Wayland and X11 protocols) plus a C23-capable
@@ -28,14 +28,15 @@ env:
 
 jobs:
   core:
-    name: wisp-core (${{ matrix.os }}, no GPU)
+    name: wisp-md + wisp-core (${{ matrix.os }}, no GPU)
     strategy:
       fail-fast: false
       matrix:
-        # The model/store/editor are pure Rust with no GPU dependency, so we
-        # exercise them on all three desktop platforms — the durable-write
-        # (fsync + parent-dir sync), advisory lock, and path-confinement code
-        # all have platform-specific behaviour worth catching in CI.
+        # The Markdown stack and the store are pure Rust with no GPU
+        # dependency, so we exercise them on all three desktop platforms —
+        # the durable-write (fsync + parent-dir sync), advisory lock, and
+        # path-confinement code all have platform-specific behaviour worth
+        # catching in CI.
         os: [ubuntu-24.04, macos-14, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
@@ -56,12 +57,12 @@ jobs:
           workspaces: "."
       - name: cargo fmt --check
         run: cargo fmt --all -- --check
-      - name: cargo clippy (wisp-core)
-        run: cargo clippy -p wisp-core --all-targets
-      - name: cargo test (wisp-core)
-        run: cargo test -p wisp-core --no-fail-fast
-      - name: cargo doc (wisp-core)
-        run: cargo doc -p wisp-core --no-deps
+      - name: cargo clippy (wisp-md, wisp-core)
+        run: cargo clippy -p wisp-md -p wisp-core --all-targets
+      - name: cargo test (wisp-md, wisp-core)
+        run: cargo test -p wisp-md -p wisp-core --no-fail-fast
+      - name: cargo doc (wisp-md, wisp-core)
+        run: cargo doc -p wisp-md -p wisp-core --no-deps
 
   full:
     name: Full workspace + flux

@@ -14,7 +14,8 @@ mod window;
 
 use std::path::Path;
 
-use wisp_core::{Editor, Note, Store};
+use wisp_core::{Note, Store};
+use wisp_md::Editor;
 use wisp_render::flux;
 
 /// Install a panic hook that writes a crash log into the wisp config dir and
@@ -80,14 +81,14 @@ fn main() {
             }
         }
         cli::Command::PngSample(out) => {
-            let editor = Editor::new(Note::from_markdown(page::SAMPLE));
+            let editor = Editor::new(page::SAMPLE);
             if let Err(e) = headless::render_to_png(&editor, &[], &out) {
                 log::error!("render failed: {e}");
                 std::process::exit(1);
             }
             log::info!(
                 "rendered note {:?} -> {}",
-                editor.note().title(),
+                Note::from_markdown(editor.body()).title(),
                 out.display()
             );
         }
@@ -165,7 +166,7 @@ fn render_media_demo(out: &std::path::Path) -> Result<(), Box<dyn std::error::Er
          Notes are **managed for you**; the image lives in the store next to \
          this note, content-addressed so duplicates dedupe."
     );
-    let editor = Editor::new(Note::from_markdown(body));
+    let editor = Editor::new(body);
     let media = vec![(reference.clone(), store.read_media(&reference)?)];
     headless::render_to_png(&editor, &media, out)
 }

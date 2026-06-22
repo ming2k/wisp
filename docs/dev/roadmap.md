@@ -43,7 +43,7 @@ verified, not a layer left dangling. Status legend: ✅ done · 🚧 in progress
 
 ## M5 — WYSIWYG editor ✅
 Done:
-- ✅ Editor model (`wisp_core::Editor`): caret on a UTF-8 boundary,
+- ✅ Editor model (`wisp_md::Editor`): caret on a UTF-8 boundary,
   insert/backspace/delete, char/line movement with goal-column. Unit-tested.
 - ✅ Caret-aware page layout: per-line styling with exact caret placement.
 - ✅ Live inline Markdown styling (Typora-style): `**bold**` / `` `code` ``
@@ -71,7 +71,7 @@ Done:
 - ✅ Richer blocks: nested bullets (indent-based), GFM task lists
   (`- [ ]` / `- [x]` with checkbox glyph), blockquotes (left bar + muted
   text), and GFM pipe tables (column-aligned, tinted header). Rendered in
-  the page painter; the structured `wisp_core::doc` parser still emits
+  the page painter; the structured `wisp_md::doc` parser still emits
   paragraphs/bullets for export compatibility.
 
 ## M6 — Media ✅
@@ -108,7 +108,7 @@ Done:
   `bundle.sh` under `packaging/macos/`.
 - ✅ Export (Markdown / HTML / PDF). `wisp --export md|html|pdf [PATH]`
   writes the current note. Markdown is the body verbatim; HTML is a
-  self-contained document emitted by `wisp_core::to_html` (8 unit tests);
+  self-contained document emitted by `wisp_md::to_html` (8 unit tests);
   PDF rasterizes the page offscreen and embeds it via `printpdf`.
 
 Remaining:
