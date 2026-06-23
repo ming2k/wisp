@@ -192,17 +192,24 @@ pub enum ObjKind {
     Bullet,
     Code,
     Image,
+    /// A blockquote line (`> text`). Text-bearing, like Paragraph, but
+    /// rendered with a quote bar; modelled as one object per `>` source
+    /// line to match the current per-line renderer.
+    Blockquote,
+    /// A thematic break (`---` / `***` / `___`). Contentless — a horizontal
+    /// rule, no spans.
+    ThematicBreak,
     // Future (out of scope for ADR-0009 M1): Score, Audio, Formula, …
 }
 
 impl ObjKind {
     /// Whether objects of this kind carry inline text (`Heading`,
-    /// `Paragraph`, `Bullet`). Editing positions ([`edit::ObjPos`]) live
+    /// `Paragraph`, `Bullet`, `Blockquote`). Editing positions ([`edit::ObjPos`]) live
     /// inside these objects; non-text kinds have no character offset.
     pub fn is_text_bearing(self) -> bool {
         matches!(
             self,
-            ObjKind::Heading | ObjKind::Paragraph | ObjKind::Bullet
+            ObjKind::Heading | ObjKind::Paragraph | ObjKind::Bullet | ObjKind::Blockquote
         )
     }
 }
@@ -219,6 +226,10 @@ pub enum ObjData {
     Bullet { spans: Vec<Span> },
     Code { lang: Option<String>, body: String },
     Image { alt: String, src: String },
+    /// A blockquote line. `spans` is the content after the `>` marker.
+    Blockquote { spans: Vec<Span> },
+    /// A thematic break (`---`). No content.
+    ThematicBreak,
 }
 
 impl ObjData {
@@ -233,6 +244,8 @@ impl ObjData {
             ObjData::Bullet { .. } => ObjKind::Bullet,
             ObjData::Code { .. } => ObjKind::Code,
             ObjData::Image { .. } => ObjKind::Image,
+            ObjData::Blockquote { .. } => ObjKind::Blockquote,
+            ObjData::ThematicBreak => ObjKind::ThematicBreak,
         }
     }
 }
@@ -340,6 +353,32 @@ impl Obj {
             source_range: None,
         }
     }
+
+    /// A blockquote line carrying `spans` (the content after the `>`).
+    pub fn blockquote(spans: Vec<Span>) -> Self {
+        Self {
+            id: ObjId::new(),
+            kind: ObjKind::Blockquote,
+            parent: ObjId::DUMMY,
+            children: Vec::new(),
+            data: ObjData::Blockquote { spans },
+            edges: Vec::new(),
+            source_range: None,
+        }
+    }
+
+    /// A thematic break (`---`). No content.
+    pub fn thematic_break() -> Self {
+        Self {
+            id: ObjId::new(),
+            kind: ObjKind::ThematicBreak,
+            parent: ObjId::DUMMY,
+            children: Vec::new(),
+            data: ObjData::ThematicBreak,
+            edges: Vec::new(),
+            source_range: None,
+        }
+    }
 }
 
 impl ObjId {
@@ -358,7 +397,8 @@ impl Obj {
         let spans = match &self.data {
             ObjData::Heading { spans, .. }
             | ObjData::Paragraph { spans }
-            | ObjData::Bullet { spans } => spans,
+            | ObjData::Bullet { spans }
+            | ObjData::Blockquote { spans } => spans,
             _ => return String::new(),
         };
         let mut s = String::new();
@@ -385,7 +425,8 @@ impl Obj {
         let spans = match &mut self.data {
             ObjData::Heading { spans, .. }
             | ObjData::Paragraph { spans }
-            | ObjData::Bullet { spans } => spans,
+            | ObjData::Bullet { spans }
+            | ObjData::Blockquote { spans } => spans,
             _ => return,
         };
         insert_into_spans(spans, offset, text);
@@ -401,7 +442,8 @@ impl Obj {
         let spans = match &mut self.data {
             ObjData::Heading { spans, .. }
             | ObjData::Paragraph { spans }
-            | ObjData::Bullet { spans } => spans,
+            | ObjData::Bullet { spans }
+            | ObjData::Blockquote { spans } => spans,
             _ => return,
         };
         delete_from_spans(spans, from, to);
@@ -423,7 +465,8 @@ impl Obj {
         let spans = match &mut self.data {
             ObjData::Heading { spans, .. }
             | ObjData::Paragraph { spans }
-            | ObjData::Bullet { spans } => spans,
+            | ObjData::Bullet { spans }
+            | ObjData::Blockquote { spans } => spans,
             _ => return,
         };
         split_spans_at(spans, from);

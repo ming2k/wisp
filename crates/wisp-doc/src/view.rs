@@ -64,6 +64,15 @@ pub enum PageBlock {
         alt: String,
         src: String,
     },
+    /// A blockquote line. Rendered with a quote bar; content in `spans`.
+    Blockquote {
+        id: ObjId,
+        spans: Vec<Span>,
+    },
+    /// A thematic break (horizontal rule). No content.
+    ThematicBreak {
+        id: ObjId,
+    },
 }
 
 impl PageBlock {
@@ -75,7 +84,9 @@ impl PageBlock {
             | PageBlock::Paragraph { id, .. }
             | PageBlock::Bullet { id, .. }
             | PageBlock::Code { id, .. }
-            | PageBlock::Image { id, .. } => *id,
+            | PageBlock::Image { id, .. }
+            | PageBlock::Blockquote { id, .. }
+            | PageBlock::ThematicBreak { id } => *id,
         }
     }
 }
@@ -95,6 +106,8 @@ pub fn page_view(doc: &Doc) -> PageView {
             ObjData::Bullet { spans } => blocks.push(PageBlock::Bullet { id, spans }),
             ObjData::Code { lang, body } => blocks.push(PageBlock::Code { id, lang, body }),
             ObjData::Image { alt, src } => blocks.push(PageBlock::Image { id, alt, src }),
+            ObjData::Blockquote { spans } => blocks.push(PageBlock::Blockquote { id, spans }),
+            ObjData::ThematicBreak => blocks.push(PageBlock::ThematicBreak { id }),
             ObjData::Page { .. } => {}
         }
     }
@@ -187,6 +200,23 @@ mod tests {
     fn page_view_empty_doc_yields_no_blocks() {
         let view = page_view(&Doc::new());
         assert!(view.blocks.is_empty());
+    }
+
+    #[test]
+    fn page_view_projects_blockquote_and_thematic_break() {
+        let mut doc = Doc::new();
+        let bq = doc.push_child(doc.root(), Obj::blockquote(vec![Span::plain("q")]));
+        let hr = doc.push_child(doc.root(), Obj::thematic_break());
+
+        let view = page_view(&doc);
+        assert_eq!(view.blocks.len(), 2);
+        assert_eq!(view.blocks[0].id(), bq);
+        assert_eq!(view.blocks[1].id(), hr);
+        match &view.blocks[0] {
+            PageBlock::Blockquote { spans, .. } => assert_eq!(spans[0].text, "q"),
+            other => panic!("expected Blockquote, got {other:?}"),
+        }
+        assert!(matches!(view.blocks[1], PageBlock::ThematicBreak { .. }));
     }
 
     #[test]

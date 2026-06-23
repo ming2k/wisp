@@ -70,6 +70,12 @@ fn body_to_html(body: &str) -> String {
                     out.push_str(&escape_html(&alt));
                 }
             }
+            Block::Blockquote { text } => {
+                out.push_str("<blockquote>");
+                out.push_str(&inline_to_html(&text));
+                out.push_str("</blockquote>\n");
+            }
+            Block::ThematicBreak => out.push_str("<hr>\n"),
         }
     }
     out

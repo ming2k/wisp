@@ -25,6 +25,10 @@ pub enum Block {
     Code { lines: Vec<String> },
     /// A standalone image: `![alt](src)` on its own line.
     Image { alt: String, src: String },
+    /// A blockquote line (`> text`). One `Block` per source `>` line.
+    Blockquote { text: String },
+    /// A thematic break (`---` / `***` / `___`).
+    ThematicBreak,
 }
 
 /// Number of backticks in an opening code fence on `line`, or `None` if the
@@ -212,6 +216,20 @@ pub fn parse_md(body: &str) -> wisp_doc::Doc {
             doc.push_child(root, obj);
             continue;
         }
+        if thematic_break(t) {
+            flush_para(&mut doc, root, &mut para, &mut para_start, para_end);
+            let mut obj = wisp_doc::Obj::thematic_break();
+            obj.source_range = Some((line_start, line_end_text));
+            doc.push_child(root, obj);
+            continue;
+        }
+        if let Some(quote) = blockquote(t) {
+            flush_para(&mut doc, root, &mut para, &mut para_start, para_end);
+            let mut obj = wisp_doc::Obj::blockquote(to_doc_spans(&quote));
+            obj.source_range = Some((line_start, line_end_text));
+            doc.push_child(root, obj);
+            continue;
+        }
         if let Some(Block::Heading { level, text }) = heading(t) {
             flush_para(&mut doc, root, &mut para, &mut para_start, para_end);
             let mut obj = wisp_doc::Obj::heading(level, to_doc_spans(&text));
@@ -342,6 +360,10 @@ fn project_to_blocks(doc: &wisp_doc::Doc) -> Vec<Block> {
                 alt: alt.clone(),
                 src: src.clone(),
             }),
+            wisp_doc::ObjData::Blockquote { spans } => out.push(Block::Blockquote {
+                text: spans_to_markup(spans),
+            }),
+            wisp_doc::ObjData::ThematicBreak => out.push(Block::ThematicBreak),
             // The root Page container is never a child of itself in
             // practice; skip defensively if it ever is.
             wisp_doc::ObjData::Page { .. } => {}
@@ -472,6 +494,11 @@ fn serialize_obj(out: &mut String, obj: &wisp_doc::Obj) {
             out.push_str(src);
             out.push(')');
         }
+        ObjData::Blockquote { spans } => {
+            out.push_str("> ");
+            out.push_str(&spans_to_markup(spans));
+        }
+        ObjData::ThematicBreak => out.push_str("---"),
     }
 }
 
@@ -719,6 +746,33 @@ fn image(line: &str) -> Option<Block> {
     })
 }
 
+/// Parse a blockquote line (`>` optionally followed by a space and text).
+/// `>` alone yields an empty blockquote. Returns the inner text (after the
+/// `>` marker), not a full `Block`, so `parse_md` can build the IR span.
+fn blockquote(line: &str) -> Option<String> {
+    let t = line.trim_end();
+    if t == ">" {
+        return Some(String::new());
+    }
+    t.strip_prefix("> ").map(|rest| rest.to_string())
+}
+
+/// Parse a thematic break: a line whose trimmed content is three or more of
+/// the same char (`-`, `*`, or `_`) and nothing else. (CommonMark allows up
+/// to three leading spaces and intervening spaces; we match the common form
+/// — a solid run of one repeated char — which is what wisp's renderer draws.)
+fn thematic_break(line: &str) -> bool {
+    let t = line.trim();
+    if t.len() < 3 {
+        return false;
+    }
+    let first = t.as_bytes()[0];
+    if !matches!(first, b'-' | b'*' | b'_') {
+        return false;
+    }
+    t.bytes().all(|b| b == first)
+}
+
 fn bullet(line: &str) -> Option<String> {
     let trimmed = line.trim_start();
     let mut chars = trimmed.chars();
@@ -886,6 +940,74 @@ mod tests {
             }
             other => panic!("expected Code, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parse_md_blockquote_is_a_child_blockquote_obj() {
+        let doc = parse_md("> a quote");
+        let obj = doc.get(doc.children(doc.root())[0]);
+        assert_eq!(obj.kind, wisp_doc::ObjKind::Blockquote);
+        match &obj.data {
+            wisp_doc::ObjData::Blockquote { spans } => {
+                assert_eq!(spans.len(), 1);
+                assert_eq!(spans[0].text, "a quote");
+            }
+            other => panic!("expected Blockquote, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_md_thematic_break_is_a_child_thematic_break_obj() {
+        for src in ["---", "***", "___"] {
+            let doc = parse_md(src);
+            let obj = doc.get(doc.children(doc.root())[0]);
+            assert_eq!(obj.kind, wisp_doc::ObjKind::ThematicBreak, "{src:?}");
+            assert!(matches!(obj.data, wisp_doc::ObjData::ThematicBreak));
+        }
+    }
+
+    #[test]
+    fn parse_md_blockquote_and_hr_mix_with_other_blocks() {
+        let doc = parse_md("# Title\n\n> quote\n\n---\n\nbody");
+        let kinds: Vec<_> = doc
+            .children(doc.root())
+            .iter()
+            .map(|&id| doc.get(id).kind)
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                wisp_doc::ObjKind::Heading,
+                wisp_doc::ObjKind::Blockquote,
+                wisp_doc::ObjKind::ThematicBreak,
+                wisp_doc::ObjKind::Paragraph,
+            ]
+        );
+    }
+
+    #[test]
+    fn serialize_md_round_trips_blockquote_and_thematic_break() {
+        // parse → serialize → parse must preserve structure for the new
+        // kinds (lossless modulo canonical formatting).
+        let src = "> quoted words\n\n---\n\n> another";
+        let reparsed = parse_md(&serialize_md(&parse_md(src)));
+        let kinds: Vec<_> = reparsed
+            .children(reparsed.root())
+            .iter()
+            .map(|&id| reparsed.get(id).kind)
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                wisp_doc::ObjKind::Blockquote,
+                wisp_doc::ObjKind::ThematicBreak,
+                wisp_doc::ObjKind::Blockquote,
+            ]
+        );
+        // And the serialize output uses the canonical markers.
+        let out = serialize_md(&parse_md("> q\n\n---"));
+        assert!(out.contains("> q"), "blockquote marker: {out:?}");
+        assert!(out.contains("\n---\n") || out.ends_with("---"), "hr marker: {out:?}");
     }
 
     #[test]
