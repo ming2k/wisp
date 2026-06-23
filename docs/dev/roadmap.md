@@ -143,6 +143,13 @@ for paragraph-quality work:
   contract. Paragraph body now wraps optimally (no stranded final lines,
   balanced CJK); greedy remains as the fallback for pathological length
   (>3000 atoms) and for code blocks.
+- ✅ **CJK punctuation (kinsoku + bracket compression).** Kinsoku shori in
+  `flux-text-layout` forbids a no-start char (。，、）》」…) at a line start
+  and a no-end opening bracket （（《「… at a line end — both greedy and
+  K-P honour it. The shaper (`libflux`) trims the empty ½-em half of
+  full-width brackets so they attach to their content. (Stop punctuation
+  。，、still full-width; its corner-placed ink needs a per-glyph policy
+  deferred to a later pass.)
 
 ## M9 — Document-IR migration (ADR-0009) 🚧
 The typed object-graph IR (`wisp-doc`) is the intended in-memory truth of a
