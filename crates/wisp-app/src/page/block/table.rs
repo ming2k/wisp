@@ -44,8 +44,8 @@ pub(crate) fn paint_table(
         let raw_style = style(body_px, theme.text);
         for (offset, row) in block.rows.iter().enumerate() {
             let line_idx = block.first_line + offset; // rows are contiguous
-                                                       // Re-emit each row as `| a | b |` so the caret maps cleanly to the
-                                                       // raw source bytes.
+                                                      // Re-emit each row as `| a | b |` so the caret maps cleanly to the
+                                                      // raw source bytes.
             let line = reconstruct_table_line(row);
             let lh = layout.lh(engine, &raw_style);
             if let Some((cl, _cc)) = caret_lc {
@@ -126,7 +126,12 @@ pub(crate) fn reconstruct_table_line(cells: &[String]) -> String {
 
 /// Pre-scan `body` and return a map of `line_idx -> &TableBlock` so the main
 /// paint loop can detect when it enters a table region.
-pub(crate) fn scan_tables(body: &str, engine: &TextEngine, body_px: f32, theme: Theme) -> Vec<TableBlock> {
+pub(crate) fn scan_tables(
+    body: &str,
+    engine: &TextEngine,
+    body_px: f32,
+    theme: Theme,
+) -> Vec<TableBlock> {
     let lines: Vec<&str> = body.split('\n').collect();
     let mut blocks = Vec::new();
     let mut i = 0;

@@ -7,5 +7,6 @@ rust-version.workspace = true
 
 [dependencies]
 flux.workspace = true
+flux-text.workspace = true
 flux-text-layout.workspace = true
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

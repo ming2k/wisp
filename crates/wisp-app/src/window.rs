@@ -5,7 +5,7 @@
 //! closures:
 //!
 //! 1. **build** — inside an open `loom_begin/end` pair. wisp consumes the
-//!    per-frame [`weave::Input`] snapshot (Editor routing, scroll, shortcuts)
+//!    per-frame [`iris::Input`] snapshot (Editor routing, scroll, shortcuts)
 //!    and then builds the chrome through [`chrome::build`].
 //! 2. **paint** — inside an open `flux_canvas_begin/end` pair, *before*
 //!    `loom_render`. wisp draws the page with [`page::paint_note`] so it
@@ -22,10 +22,10 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use weave::{key, mods, Frame, Input, MouseButton, Rect, TextBuf};
+use iris::{key, mods, Frame, Input, MouseButton, Rect, TextBuf};
 use wisp_core::{Aliases, Groups, Note, NoteId, Settings, StartupMode, Store};
 use wisp_md::Editor;
-use wisp_render::{flux, ImageCache, TextEngine, Theme};
+use wisp_render::{flux, flux_text, ImageCache, TextEngine, Theme};
 
 use crate::chrome::{self, Action, NoteRow, PanelTab, SaveState, View};
 use crate::page;
@@ -51,6 +51,13 @@ pub struct App {
     /// body via `editor.body()`, never via `note.body`.
     note: Note,
     editor: Editor,
+    /// The note body parsed into the typed object graph IR (ADR-0009).
+    /// Kept in sync with the editor body: rebuilt on note load and on
+    /// save. The renderer still consumes the editor's body string today;
+    /// this field is the bridgehead for the M2 migration (the renderer
+    /// will eventually consume `page_view(&doc)` instead of re-parsing
+    /// the body line-by-line).
+    doc: wisp_doc::Doc,
     /// The note body has unsaved edits.
     dirty: bool,
     /// Set when the store could not be opened (running in memory only).
@@ -138,11 +145,9 @@ pub struct App {
     /// When the editor body last changed; drives the autosave debounce.
     last_edit_at: Option<Instant>,
     autosave_done_since_last_edit: bool,
-    /// Cached parse of the current body, for the image-reference scan.
-    /// TODO: used by the deferred image-paste / file-drop paths.
-    #[allow(dead_code)]
-    parsed_blocks: Vec<wisp_md::Block>,
-    #[allow(dead_code)]
+    /// The body string the Doc was last parsed from. When the editor body
+    /// changes, the Doc is rebuilt — so this tracks whether the cached Doc
+    /// is current.
     parsed_for_body: String,
     /// wisp's own theme follows the user preference (weave already tracks
     /// the system colour scheme; if the user pinned a mode in settings,
@@ -350,9 +355,12 @@ impl App {
 
         let dark = settings.is_dark(None);
 
+        let doc = wisp_md::parse_md(&note.body);
+
         App {
             store,
             note,
+            doc,
             editor,
             dirty,
             store_warning,
@@ -389,7 +397,6 @@ impl App {
             caret_blink_next: Instant::now() + CARET_BLINK_PERIOD,
             last_edit_at: None,
             autosave_done_since_last_edit: false,
-            parsed_blocks: Vec::new(),
             parsed_for_body: String::new(),
             dark,
             display_size: (960.0, 640.0),
@@ -426,14 +433,15 @@ impl App {
     fn set_editor_note(&mut self, note: Note) {
         let body = note.body.clone();
         self.note = note;
+        self.doc = wisp_md::parse_md(&body);
         self.editor = Editor::new(body);
     }
 
     fn flux_family(&self) -> wisp_render::Family {
         match self.settings.font_family {
-            wisp_core::FontFamily::Sans => flux::text::Family::FLUX_TEXT_FAMILY_DEFAULT,
-            wisp_core::FontFamily::Serif => flux::text::Family::FLUX_TEXT_FAMILY_SERIF,
-            wisp_core::FontFamily::Mono => flux::text::Family::FLUX_TEXT_FAMILY_MONO,
+            wisp_core::FontFamily::Sans => flux_text::Family::FLUX_TEXT_FAMILY_DEFAULT,
+            wisp_core::FontFamily::Serif => flux_text::Family::FLUX_TEXT_FAMILY_SERIF,
+            wisp_core::FontFamily::Mono => flux_text::Family::FLUX_TEXT_FAMILY_MONO,
         }
     }
 
@@ -475,6 +483,11 @@ impl App {
         let id = self.note.id;
         let mut note_snapshot = self.note.clone();
         note_snapshot.body = self.editor.body().to_string();
+        // Rebuild the IR from the editor body so the Doc stays in sync
+        // with what was saved. Today the Doc is a bridgehead (nothing
+        // renders from it yet); once the renderer migrates to page_view
+        // this line becomes a no-op (the Doc will already be current).
+        self.doc = wisp_md::parse_md(&note_snapshot.body);
         match store.save(&mut note_snapshot) {
             Ok(()) => {
                 self.dirty = false;
@@ -1478,6 +1491,7 @@ impl App {
         Some(page::hit_test_note(
             engine,
             theme,
+            &self.doc,
             self.editor.body(),
             Some(self.editor.caret()),
             &self.images,
@@ -1810,7 +1824,7 @@ impl App {
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let app: Rc<RefCell<App>> = Rc::new(RefCell::new(App::from_store()));
     let dark = app.borrow().dark;
-    let mut config = weave::Config::new("wisp")?;
+    let mut config = iris::Config::new("wisp")?;
     if dark {
         config = config.force_dark();
     }
@@ -1958,20 +1972,20 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             {
                 // Over the editor page (and no chrome textfield owns
                 // focus): I-beam.
-                weave::Cursor::Text
+                iris::Cursor::Text
             } else if cursor_over_text {
                 // loom flagged a textfield under the cursor in this build.
-                weave::Cursor::Text
+                iris::Cursor::Text
             } else {
-                weave::Cursor::Default
+                iris::Cursor::Default
             };
-            weave::set_cursor(cursor);
+            iris::set_cursor(cursor);
         }
     };
 
     let paint = {
         let app = Rc::clone(&app);
-        move |host: weave::PaintHost| {
+        move |host: iris::PaintHost| {
             let mut app = app.borrow_mut();
             // Only paint the page in the editor view; the chrome owns the
             // surface in Settings (and weave clears to theme bg anyway).
@@ -2043,7 +2057,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             let body_changed = app.parsed_for_body != body;
             if body_changed {
                 app.parsed_for_body = body.clone();
-                app.parsed_blocks = wisp_md::parse(&app.parsed_for_body);
+                app.doc = wisp_md::parse_md(&app.parsed_for_body);
             }
             if app.store.is_some() {
                 let device_ptr = host.device() as *mut flux::sys::flux_device;
@@ -2053,10 +2067,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 // borrow of `app.parsed_blocks` across the `&mut app.images`
                 // upload call.
                 let image_refs: Vec<String> = app
-                    .parsed_blocks
+                    .doc
+                    .children(app.doc.root())
                     .iter()
-                    .filter_map(|b| match b {
-                        wisp_md::Block::Image { src, .. } => Some(src.clone()),
+                    .filter_map(|&id| match &app.doc.get(id).data {
+                        wisp_doc::ObjData::Image { src, .. } => Some(src.clone()),
                         _ => None,
                     })
                     .collect();
@@ -2118,6 +2133,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     &*canvas_handle,
                     engine,
                     theme,
+                    &app.doc,
                     &body,
                     caret,
                     selection,
@@ -2167,7 +2183,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    weave::Application::run(config, build, Some(paint))?;
+    iris::Application::run(config, build, Some(paint))?;
     Ok(())
 }
 

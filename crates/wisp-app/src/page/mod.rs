@@ -50,6 +50,7 @@ pub fn paint_note(
     canvas: &flux::Canvas,
     engine: &TextEngine,
     theme: Theme,
+    doc: &wisp_doc::Doc,
     body: &str,
     caret: Option<usize>,
     selection: Option<(usize, usize)>,
@@ -84,7 +85,7 @@ pub fn paint_note(
     // bars tile into a single surface; (2) a block whose opening fence holds
     // the caret is "uncommitted" and paints as raw source until the caret
     // leaves — so ` ```lang ` only snaps into a rendered code block on Enter.
-    let code_blocks = scan_code_blocks(body, caret_lc.map(|(l, _)| l));
+    let code_blocks = block::code_blocks_from_doc(doc, body, caret_lc.map(|(l, _)| l));
     let code_status = code_line_status(body, &code_blocks);
 
     // Pre-scan paragraphs: groups of consecutive body lines. The main loop
@@ -93,7 +94,7 @@ pub fn paint_note(
     // never a `\n` glyph). Source lines inside a paragraph are skipped by
     // the regular per-line path below. In source mode, paragraphs are not
     // grouped — each source line renders on its own row.
-    let paragraphs = scan_paragraphs(body, &code_status);
+    let paragraphs = block::paragraphs_from_doc(doc, body);
     let mut paras_by_line: HashMap<usize, usize> = HashMap::new();
     for (idx, p) in paragraphs.iter().enumerate() {
         for l in p.first_line..p.last_line_exclusive {
@@ -741,6 +742,7 @@ pub fn paint_note(
 pub fn hit_test_note(
     engine: &TextEngine,
     theme: Theme,
+    doc: &wisp_doc::Doc,
     body: &str,
     caret: Option<usize>,
     images: &ImageCache,
@@ -758,7 +760,7 @@ pub fn hit_test_note(
 
     // Same code-block pre-scan as `paint_note`: click mapping must follow
     // the painted layout, including the inactive-block raw-source fallback.
-    let code_blocks = scan_code_blocks(body, caret_lc.map(|(l, _)| l));
+    let code_blocks = block::code_blocks_from_doc(doc, body, caret_lc.map(|(l, _)| l));
     let code_status = code_line_status(body, &code_blocks);
     let source: Vec<(usize, &str)> = source_lines(body).collect();
     let code_gutter_w = code_gutter_width(engine, theme, &source, &code_blocks, body_px, layout);
@@ -768,7 +770,7 @@ pub fn hit_test_note(
     // Same paragraph pre-scan as `paint_note`: clicks inside a paragraph
     // must map to the line the user sees (raw source line under the caret,
     // soft-wrapped visual line elsewhere).
-    let paragraphs = scan_paragraphs(body, &code_status);
+    let paragraphs = block::paragraphs_from_doc(doc, body);
     let mut paras_by_line: HashMap<usize, usize> = HashMap::new();
     for (idx, p) in paragraphs.iter().enumerate() {
         for l in p.first_line..p.last_line_exclusive {

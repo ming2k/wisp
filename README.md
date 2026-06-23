@@ -16,15 +16,15 @@ while they think.
 
 ## Quick Start
 
-wisp links the C libraries from sibling `flux` and `loom` checkouts, so build
-each once, then run wisp. Full prerequisites are in [Setup](docs/dev/setup.md).
+wisp links the C libraries from the `optics` graphics stack (a sibling
+checkout at `../optics`), so build them once, then run wisp. Full
+prerequisites are in [Setup](docs/dev/setup.md).
 
 ```bash
-# Build flux (once) — Vulkan + canvas + text in one library since v0.1
-cd ../flux && meson setup build -Dshaping=fthb && meson compile -C build
-
-# Build loom (once) — the UI engine (formerly flux-ui)
-cd ../loom && meson setup build && meson compile -C build
+# Build the optics C libraries (once):
+cd ../optics/flux && meson setup build -Dtext=true && meson compile -C build
+cd ../optics/lens && meson setup build && meson compile -C build
+cd ../optics/iris && meson setup build && meson compile -C build
 
 # Run wisp
 cd ../wisp

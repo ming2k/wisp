@@ -1,15 +1,16 @@
-# wisp builds against sibling flux + loom + weave checkouts (split-repo layout
-# since flux v0.1 — formerly a single flux monorepo with core/text/ui subdirs).
+# wisp builds against the optics graphics stack (../optics), a consolidation
+# of the former split repos: flux (rendering), lens (immediate-mode UI,
+# formerly loom), iris (app toolkit, formerly weave).
 #
 # Each `-sys` crate probes its library's meson *uninstalled* pkg-config file
 # in the build dir, so we link the freshly-built C libraries directly with no
-# `meson install` step. weave-sys also reads LOOM_BUILD_DIR and FLUX_BUILD_DIR
-# so its `Requires: loom >= 0.1.0` (and loom's `Requires: flux >= 0.1.0`)
+# `meson install` step. iris-sys also reads LENS_BUILD_DIR and FLUX_BUILD_DIR
+# so its `Requires: lens >= 0.1.0` (and lens's `Requires: flux >= 0.1.0`)
 # resolve to the matching freshly-built libraries, not any stale system copy.
 #
 # If you relocate a checkout, update these paths together with the hardcoded
 # rpath dirs in `crates/wisp-app/build.rs`.
 [env]
-FLUX_BUILD_DIR = { value = "../flux/build", relative = true, force = true }
-LOOM_BUILD_DIR = { value = "../loom/build", relative = true, force = true }
-WEAVE_BUILD_DIR = { value = "../weave/build", relative = true, force = true }
+FLUX_BUILD_DIR = { value = "../optics/flux/build", relative = true, force = true }
+LENS_BUILD_DIR = { value = "../optics/lens/build", relative = true, force = true }
+IRIS_BUILD_DIR = { value = "../optics/iris/build", relative = true, force = true }

@@ -65,9 +65,89 @@ pub(crate) enum CodeLineStatus {
     Closing(usize),
 }
 
+/// Derive code blocks from the IR instead of re-scanning the body.
+///
+/// Produces the same `Vec<CodeBlock>` as [`scan_code_blocks`] by walking
+/// the Doc's `Code` objects and converting their `source_range` byte
+/// offsets into source-line indices. This is the M2 migration step
+/// (ADR-0009): the structural truth comes from `parse_md`, not from a
+/// second fence-detection pass over the body string.
+pub(crate) fn code_blocks_from_doc(
+    doc: &wisp_doc::Doc,
+    body: &str,
+    caret_line: Option<usize>,
+) -> Vec<CodeBlock> {
+    let lines: Vec<&str> = body.split('\n').collect();
+    let line_starts = byte_line_starts(body);
+    let mut blocks = Vec::new();
+    for &id in doc.children(doc.root()) {
+        let obj = doc.get(id);
+        if !matches!(obj.kind, wisp_doc::ObjKind::Code) {
+            continue;
+        }
+        let (start, end) = obj.source_range.unwrap_or((0, 0));
+        let open_line = byte_to_line(&line_starts, start);
+        let end_line = byte_to_line(&line_starts, end.saturating_sub(1)).max(open_line);
+        // Check whether the range's last line is a closing fence (vs an
+        // unterminated block that ran to EOF).
+        let open_text = lines.get(open_line).copied().unwrap_or("");
+        let end_text = lines.get(end_line).copied().unwrap_or("");
+        let open_ticks = wisp_md::opening_fence(open_text).unwrap_or(3);
+        let close_line = if end_line > open_line && wisp_md::is_closing_fence(end_text, open_ticks)
+        {
+            Some(end_line)
+        } else {
+            None
+        };
+        let content_end = close_line.unwrap_or(lines.len());
+        let active = caret_line != Some(open_line);
+        let lang = match &obj.data {
+            wisp_doc::ObjData::Code { lang, .. } => lang.clone(),
+            _ => None,
+        };
+        blocks.push(CodeBlock {
+            open_line,
+            content_end,
+            close_line,
+            active,
+            lang,
+        });
+    }
+    blocks
+}
+
+/// Byte offsets of the start of each source line in `body` (line 0
+/// starts at byte 0). Shared by [`code_blocks_from_doc`] and
+/// [`paragraphs_from_doc`] to convert `source_range` byte offsets into
+/// line indices.
+pub(crate) fn byte_line_starts(body: &str) -> Vec<usize> {
+    let mut starts = vec![0];
+    for (i, b) in body.bytes().enumerate() {
+        if b == b'\n' {
+            starts.push(i + 1);
+        }
+    }
+    starts
+}
+
+/// Line index containing byte `offset`, using a precomputed [`byte_line_starts`]
+/// table. Clamped to the last line if `offset` is past the end.
+pub(crate) fn byte_to_line(line_starts: &[usize], offset: usize) -> usize {
+    match line_starts.binary_search(&offset) {
+        Ok(i) => i,
+        Err(i) => i.saturating_sub(1),
+    }
+}
+
 /// Scan `body` for fenced code blocks. `caret_line` marks a block inactive
 /// when the caret sits on its opening fence, so the renderer can defer the
 /// code-block look until the user commits the fence (Enter).
+///
+/// **Superseded by [`code_blocks_from_doc`]** (ADR-0009 M2): the renderer
+/// now derives code blocks from the IR. Kept as a reference implementation
+/// and for its test coverage of `CodeBlock` / `CodeLineStatus`; remove once
+/// `code_blocks_from_doc` has equivalent tests.
+#[allow(dead_code)]
 pub(crate) fn scan_code_blocks(body: &str, caret_line: Option<usize>) -> Vec<CodeBlock> {
     let lines: Vec<&str> = body.split('\n').collect();
     let mut blocks = Vec::new();
@@ -106,6 +186,7 @@ pub(crate) fn scan_code_blocks(body: &str, caret_line: Option<usize>) -> Vec<Cod
 }
 
 /// First word of a fenced-code info string, if any.
+#[allow(dead_code)]
 fn fence_lang(line: &str) -> Option<String> {
     let rest = line.trim_start();
     let ticks = rest.bytes().take_while(|&b| b == b'`').count();

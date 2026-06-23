@@ -387,6 +387,9 @@ mod tests {
         let code_status = code_line_status(body, &blocks);
         let source = src(body);
         let inv = invisible_blank_lines(&source, &code_status);
-        assert!(inv.is_empty(), "blanks inside code blocks are never invisible");
+        assert!(
+            inv.is_empty(),
+            "blanks inside code blocks are never invisible"
+        );
     }
 }

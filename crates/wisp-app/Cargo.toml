@@ -11,9 +11,10 @@ path = "src/main.rs"
 
 [dependencies]
 wisp-core = { path = "../wisp-core" }
+wisp-doc = { path = "../wisp-doc" }
 wisp-md = { path = "../wisp-md" }
 wisp-render = { path = "../wisp-render" }
-weave.workspace = true
+iris.workspace = true
 png = "0.18"
 arboard = { version = "3", features = ["image-data", "wayland-data-control"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

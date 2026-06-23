@@ -9,12 +9,13 @@ license = "GPL-3.0-or-later"
 rust-version = "1.80"
 
 [workspace.dependencies]
-# flux graphics stack — split repos (sibling checkouts, in active development):
-#   L1 flux   → ../flux   (rendering engine + text, single library since v0.1)
-#   L2 loom   → ../loom   (immediate-mode UI engine, formerly flux-ui)
-#   L3 weave  → ../weave  (application toolkit: window, event loop, a11y)
-flux = { path = "../flux/crates/flux" }
-flux-text-layout = { path = "../flux/crates/flux-text-layout" }
+# optics graphics stack — C libs in ../optics/{flux,lens,iris}, Rust bindings
+# in ../optics/{flux-rs,lens-rs,iris-rs}:
+flux = { path = "../optics/flux-rs/crates/flux" }
+flux-text = { path = "../optics/flux-rs/crates/flux-text" }
+flux-text-layout = { path = "../optics/flux-rs/crates/flux-text-layout" }
+lens = { path = "../optics/lens-rs/crates/lens" }
+iris = { path = "../optics/iris-rs/crates/iris" }
 loom = { path = "../loom/crates/loom" }
 weave = { path = "../weave/crates/weave" }
 

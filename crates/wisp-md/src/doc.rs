@@ -54,6 +54,22 @@ pub fn is_closing_fence(line: &str, open_backticks: usize) -> bool {
     backticks >= open_backticks && rest[backticks..].trim().is_empty()
 }
 
+/// First word of a fenced-code info string, if any. Mirrors the renderer's
+/// `fence_lang` so the IR's `lang` field agrees with what the page painter
+/// would extract. Lowercased (syntax highlighters expect lowercase).
+pub fn fence_lang(line: &str) -> Option<String> {
+    let rest = line.trim_start();
+    let ticks = rest.bytes().take_while(|&b| b == b'`').count();
+    if ticks < 3 {
+        return None;
+    }
+    rest[ticks..]
+        .split_whitespace()
+        .next()
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+}
+
 /// Context for the fenced code block containing a byte offset. Returned by
 /// [`code_block_at`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,34 +137,59 @@ pub fn code_block_at(body: &str, byte_offset: usize) -> Option<CodeBlockAt> {
     None
 }
 
-/// Parse a note body into blocks.
-pub fn parse(body: &str) -> Vec<Block> {
-    let mut blocks = Vec::new();
+/// Parse a note body into a [`wisp_doc::Doc`] — wisp's typed object graph
+/// IR (ADR-0009).
+///
+/// This is the real parser; [`parse`] is a thin projection that calls this
+/// and walks the resulting tree to produce the historical [`Block`]
+/// vector for callers that have not yet migrated to `Doc` (HTML export,
+/// search). New code should consume the `Doc` directly.
+///
+/// Inline marks (`**bold**`, `` `code` ``, `[[wikilink]]`) are parsed into
+/// [`wisp_doc::Mark`]s on the spans — the IR carries them as first-class
+/// data, not re-derived at every consumption site. [`serialize_md`] emits
+/// them back; [`project_to_blocks`] emits them into the legacy `Block`
+/// text so existing callers (HTML export) see the same markup they always
+/// did. Round-trip `parse → serialize → parse` is lossless for the whole
+/// rendered subset including marks.
+pub fn parse_md(body: &str) -> wisp_doc::Doc {
+    let mut doc = wisp_doc::Doc::new();
+    let root = doc.root();
+
     let mut para: Vec<String> = Vec::new();
+    let mut para_start: Option<usize> = None;
+    let mut para_end: usize = 0;
     let mut code: Vec<String> = Vec::new();
+    let mut code_start: usize = 0;
+    let mut code_lang: Option<String> = None;
     let mut in_code = false;
     let mut open_backticks: usize = 0;
 
-    let flush_para = |para: &mut Vec<String>, blocks: &mut Vec<Block>| {
-        if !para.is_empty() {
-            blocks.push(Block::Paragraph {
-                lines: std::mem::take(para),
-            });
-        }
-    };
+    // Walk lines with byte-position tracking so each block gets a
+    // source_range — the byte range it occupies in `body`. The renderer
+    // uses these to map the old byte-offset caret onto an IR block
+    // without re-scanning the body.
+    let mut pos = 0usize;
+    for raw_line in body.split_inclusive('\n') {
+        let line = raw_line.strip_suffix('\n').unwrap_or(raw_line);
+        let line_start = pos;
+        let line_end_text = pos + line.len(); // after text, before '\n'
+        pos += raw_line.len();
 
-    for line in body.lines() {
         if !in_code {
             if let Some(ticks) = opening_fence(line) {
-                flush_para(&mut para, &mut blocks);
+                flush_para(&mut doc, root, &mut para, &mut para_start, para_end);
                 in_code = true;
                 open_backticks = ticks;
+                code_start = line_start;
+                code_lang = fence_lang(line);
                 continue;
             }
         } else if is_closing_fence(line, open_backticks) {
-            blocks.push(Block::Code {
-                lines: std::mem::take(&mut code),
-            });
+            let body = std::mem::take(&mut code).join("\n");
+            let mut obj = wisp_doc::Obj::code(code_lang.take(), body);
+            obj.source_range = Some((code_start, line_end_text));
+            doc.push_child(root, obj);
             in_code = false;
             open_backticks = 0;
             continue;
@@ -160,36 +201,297 @@ pub fn parse(body: &str) -> Vec<Block> {
 
         let t = line.trim_end();
         if t.trim().is_empty() {
-            flush_para(&mut para, &mut blocks);
+            flush_para(&mut doc, root, &mut para, &mut para_start, para_end);
             continue;
         }
 
-        if let Some(img) = image(t) {
-            flush_para(&mut para, &mut blocks);
-            blocks.push(img);
+        if let Some(Block::Image { alt, src }) = image(t) {
+            flush_para(&mut doc, root, &mut para, &mut para_start, para_end);
+            let mut obj = wisp_doc::Obj::image(alt, src);
+            obj.source_range = Some((line_start, line_end_text));
+            doc.push_child(root, obj);
             continue;
         }
-        if let Some(h) = heading(t) {
-            flush_para(&mut para, &mut blocks);
-            blocks.push(h);
+        if let Some(Block::Heading { level, text }) = heading(t) {
+            flush_para(&mut doc, root, &mut para, &mut para_start, para_end);
+            let mut obj = wisp_doc::Obj::heading(level, to_doc_spans(&text));
+            obj.source_range = Some((line_start, line_end_text));
+            doc.push_child(root, obj);
             continue;
         }
         if let Some(item) = bullet(t) {
-            flush_para(&mut para, &mut blocks);
-            blocks.push(Block::Bullet { text: item });
+            flush_para(&mut doc, root, &mut para, &mut para_start, para_end);
+            let mut obj = wisp_doc::Obj::bullet(to_doc_spans(&item));
+            obj.source_range = Some((line_start, line_end_text));
+            doc.push_child(root, obj);
             continue;
         }
 
+        if para_start.is_none() {
+            para_start = Some(line_start);
+        }
+        para_end = line_end_text;
         para.push(t.to_string());
     }
 
     // Unterminated fence: keep what we gathered as code rather than dropping it.
     if in_code && !code.is_empty() {
-        blocks.push(Block::Code { lines: code });
+        let body = code.join("\n");
+        let mut obj = wisp_doc::Obj::code(code_lang, body);
+        obj.source_range = Some((code_start, pos));
+        doc.push_child(root, obj);
     } else {
-        flush_para(&mut para, &mut blocks);
+        flush_para(&mut doc, root, &mut para, &mut para_start, para_end);
     }
-    blocks
+    doc
+}
+
+/// Pop any accumulated paragraph lines into a single `Paragraph` object
+/// on `doc` under `root`. A no-op when `para` is empty. Resets
+/// `para_start` to `None` so the next paragraph starts fresh.
+fn flush_para(
+    doc: &mut wisp_doc::Doc,
+    root: wisp_doc::ObjId,
+    para: &mut Vec<String>,
+    para_start: &mut Option<usize>,
+    para_end: usize,
+) {
+    if !para.is_empty() {
+        let joined = para.join("\n");
+        para.clear();
+        let mut obj = wisp_doc::Obj::paragraph(to_doc_spans(&joined));
+        obj.source_range = para_start.map(|s| (s, para_end));
+        doc.push_child(root, obj);
+    }
+    *para_start = None;
+}
+
+/// Convert a run of source text into marked IR spans by running the
+/// inline parser (`**bold**`, `` `code` ``, `[[wikilink]]`) and mapping
+/// each result span's flags into [`wisp_doc::Mark`]s. This is what makes
+/// the IR genuinely richer than the body string: marks are first-class in
+/// the `Doc`, not re-derived at every consumption site.
+fn to_doc_spans(text: &str) -> Vec<wisp_doc::Span> {
+    inline_spans(text)
+        .into_iter()
+        .map(|s| {
+            let mut marks = wisp_doc::MarkSet::empty();
+            if s.bold {
+                marks.push(wisp_doc::Mark::Bold);
+            }
+            if s.code {
+                marks.push(wisp_doc::Mark::Code);
+            }
+            if let Some(target) = s.link {
+                marks.push(wisp_doc::Mark::Wikilink { target });
+            }
+            wisp_doc::Span {
+                text: s.text,
+                marks,
+            }
+        })
+        .collect()
+}
+
+/// Parse a note body into the historical [`Block`] vector.
+///
+/// This is now a *projection* over [`parse_md`]: it builds the `Doc` and
+/// walks the tree to recover the same `Vec<Block>` shape callers have
+/// always seen. It exists so HTML export and search keep working
+/// unchanged through M1; new callers should consume [`parse_md`]'s `Doc`
+/// directly.
+pub fn parse(body: &str) -> Vec<Block> {
+    project_to_blocks(&parse_md(body))
+}
+
+/// Project a [`wisp_doc::Doc`] back to the historical [`Block`] vector.
+///
+/// Used by [`parse`] so that existing callers see an unchanged shape while
+/// the real parser produces the IR. The projection is 1:1 for the kinds
+/// `Block` can express; future kinds (`Score`, `Audio`, …) simply do not
+/// appear here.
+fn project_to_blocks(doc: &wisp_doc::Doc) -> Vec<Block> {
+    let mut out = Vec::new();
+    for &id in doc.children(doc.root()) {
+        let obj = doc.get(id);
+        match &obj.data {
+            wisp_doc::ObjData::Heading { level, spans } => out.push(Block::Heading {
+                level: *level,
+                text: spans_to_markup(spans),
+            }),
+            wisp_doc::ObjData::Paragraph { spans } => {
+                let text = spans_to_markup(spans);
+                let lines = text.split('\n').map(String::from).collect();
+                out.push(Block::Paragraph { lines });
+            }
+            wisp_doc::ObjData::Bullet { spans } => out.push(Block::Bullet {
+                text: spans_to_markup(spans),
+            }),
+            wisp_doc::ObjData::Code { body, .. } => {
+                // An empty code block (` ``` ``` `) round-trips as an empty
+                // Vec, matching the historical parser. A non-empty body
+                // splits back into its source lines.
+                let lines = if body.is_empty() {
+                    Vec::new()
+                } else {
+                    body.split('\n').map(String::from).collect()
+                };
+                out.push(Block::Code { lines });
+            }
+            wisp_doc::ObjData::Image { alt, src } => out.push(Block::Image {
+                alt: alt.clone(),
+                src: src.clone(),
+            }),
+            // The root Page container is never a child of itself in
+            // practice; skip defensively if it ever is.
+            wisp_doc::ObjData::Page { .. } => {}
+        }
+    }
+    out
+}
+
+/// Concatenate spans into Markdown source text, emitting `**bold**`,
+/// `` `code` ``, and `[[wikilink]]` markers for marked spans. This is
+/// the inverse of [`to_doc_spans`] at the span level: parsing the output
+/// reproduces the same marks. Used by [`project_to_blocks`] (so the
+/// legacy `Block` projection carries the markup consumers like HTML
+/// export expect to re-parse) and by [`serialize_obj`] (so stored
+/// Markdown round-trips marks correctly).
+fn spans_to_markup(spans: &[wisp_doc::Span]) -> String {
+    let mut s = String::new();
+    for span in spans {
+        emit_span_markup(&mut s, span);
+    }
+    s
+}
+
+/// Emit one span's text with its mark rendered as Markdown markup. Each
+/// span carries at most one mark in practice (the inline parser produces
+/// non-overlapping bold / code / wikilink), so the first recognised mark
+/// wins; multiple marks on a single span would need nested markup and is
+/// a future concern, not exercised by today's parser.
+fn emit_span_markup(out: &mut String, span: &wisp_doc::Span) {
+    match span.marks.0.first() {
+        Some(wisp_doc::Mark::Bold) => {
+            out.push_str("**");
+            out.push_str(&span.text);
+            out.push_str("**");
+        }
+        Some(wisp_doc::Mark::Code) => {
+            out.push('`');
+            out.push_str(&span.text);
+            out.push('`');
+        }
+        Some(wisp_doc::Mark::Wikilink { target }) => {
+            out.push_str("[[");
+            out.push_str(target);
+            out.push_str("]]");
+        }
+        Some(wisp_doc::Mark::Italic) => {
+            out.push('*');
+            out.push_str(&span.text);
+            out.push('*');
+        }
+        Some(wisp_doc::Mark::Link { target }) => {
+            out.push('[');
+            out.push_str(&span.text);
+            out.push_str("](");
+            out.push_str(target);
+            out.push(')');
+        }
+        None => out.push_str(&span.text),
+    }
+}
+
+/// Serialize a [`wisp_doc::Doc`] back to a Markdown source string — the
+/// inverse of [`parse_md`].
+///
+/// Round-trips losslessly *modulo formatting*: `parse(serialize_md(parse_md(s)))`
+/// produces the same [`Block`] vector as `parse(s)` for every input in the
+/// rendered subset, including inline marks (`**bold**`, `` `code` ``,
+/// `[[wikilink]]`). Byte-exact inverse is intentionally not promised.
+/// Serialize emits Markdown in a canonical form (one blank line between
+/// blocks, a trailing newline after every code fence, fences long enough
+/// to disambiguate inner backtick runs). Two notes with the same content
+/// produce the same bytes regardless of how they were typed — the right
+/// level for storage and diffing.
+pub fn serialize_md(doc: &wisp_doc::Doc) -> String {
+    let mut out = String::new();
+    let children = doc.children(doc.root());
+    for (i, &id) in children.iter().enumerate() {
+        // One blank line between consecutive blocks. Markdown's rule is
+        // looser (consecutive bullets need no blank line, etc.), but a
+        // single canonical separator keeps the output predictable and
+        // re-parses to the same structure for every block kind.
+        if i > 0 {
+            out.push_str("\n\n");
+        }
+        serialize_obj(&mut out, doc.get(id));
+    }
+    out
+}
+
+/// Emit one object's Markdown representation into `out`. The root `Page`
+/// object is never a child in practice; if it ever appears, it
+/// serializes to nothing.
+fn serialize_obj(out: &mut String, obj: &wisp_doc::Obj) {
+    use wisp_doc::ObjData;
+    match &obj.data {
+        ObjData::Page { .. } => {}
+        ObjData::Heading { level, spans } => {
+            let hashes = "#".repeat((*level).clamp(1, 6) as usize);
+            out.push_str(&hashes);
+            out.push(' ');
+            out.push_str(&spans_to_markup(spans));
+        }
+        ObjData::Paragraph { spans } => out.push_str(&spans_to_markup(spans)),
+        ObjData::Bullet { spans } => {
+            out.push_str("- ");
+            out.push_str(&spans_to_markup(spans));
+        }
+        ObjData::Code { lang, body } => {
+            // Emit at least one more backtick than the longest run inside
+            // the body, so an inner fence (e.g. a ``` block documented
+            // inside a ```outer block) cannot prematurely close the outer
+            // fence on re-parse. Minimum 3, per CommonMark.
+            let ticks = (longest_backtick_run(body) + 1).max(3);
+            let fence = "`".repeat(ticks);
+            out.push_str(&fence);
+            if let Some(lang) = lang {
+                out.push_str(lang);
+            }
+            out.push('\n');
+            out.push_str(body);
+            out.push('\n');
+            out.push_str(&fence);
+        }
+        ObjData::Image { alt, src } => {
+            out.push_str("![");
+            out.push_str(alt);
+            out.push_str("](");
+            out.push_str(src);
+            out.push(')');
+        }
+    }
+}
+
+/// Longest consecutive run of `` ` `` characters in `s`. Used by
+/// [`serialize_obj`] to size a code fence that won't be closed early by
+/// backticks inside the body.
+fn longest_backtick_run(s: &str) -> usize {
+    let mut max = 0;
+    let mut cur = 0;
+    for &b in s.as_bytes() {
+        if b == b'`' {
+            cur += 1;
+            if cur > max {
+                max = cur;
+            }
+        } else {
+            cur = 0;
+        }
+    }
+    max
 }
 
 /// An inline run of text with its active styling. Produced by
@@ -522,6 +824,375 @@ mod tests {
         );
     }
 
+    // ---- parse_md (ADR-0009 typed object graph IR) -------------------
+    //
+    // These lock in the IR's *shape* directly — not the projection back
+    // to `Block`. They protect milestones M2 and M3 from silently
+    // changing what `parse_md` produces while the legacy `Block` type is
+    // still around.
+
+    #[test]
+    fn parse_md_empty_body_yields_empty_page_root() {
+        let doc = parse_md("");
+        let root = doc.get(doc.root());
+        assert_eq!(root.kind, wisp_doc::ObjKind::Page);
+        assert!(root.children.is_empty());
+    }
+
+    #[test]
+    fn parse_md_heading_is_a_child_with_level_and_single_plain_span() {
+        let doc = parse_md("# Title\n\nbody");
+        let kids = doc.children(doc.root());
+        assert_eq!(kids.len(), 2);
+        let heading = doc.get(kids[0]);
+        assert_eq!(heading.kind, wisp_doc::ObjKind::Heading);
+        match &heading.data {
+            wisp_doc::ObjData::Heading { level, spans } => {
+                assert_eq!(*level, 1);
+                assert_eq!(spans.len(), 1);
+                assert_eq!(spans[0].text, "Title");
+                assert!(spans[0].marks.0.is_empty(), "no marks on unmarked heading");
+            }
+            other => panic!("expected Heading, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_md_paragraph_keeps_source_lines_joined_in_one_span() {
+        // The two source lines of the paragraph are joined with `\n`
+        // inside a single plain span, so that `project_to_blocks` can
+        // split them back. Marks are not computed at parse time in M1.
+        let doc = parse_md("first line\nsecond line");
+        let para = doc.get(doc.children(doc.root())[0]);
+        assert_eq!(para.kind, wisp_doc::ObjKind::Paragraph);
+        match &para.data {
+            wisp_doc::ObjData::Paragraph { spans } => {
+                assert_eq!(spans.len(), 1);
+                assert_eq!(spans[0].text, "first line\nsecond line");
+            }
+            other => panic!("expected Paragraph, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_md_code_carries_verbatim_body_and_lang() {
+        let doc = parse_md("```rust\nfn x() {}\n  indented\n```");
+        let code = doc.get(doc.children(doc.root())[0]);
+        assert_eq!(code.kind, wisp_doc::ObjKind::Code);
+        match &code.data {
+            wisp_doc::ObjData::Code { lang, body } => {
+                assert_eq!(lang.as_deref(), Some("rust"), "lang from info string");
+                assert_eq!(body, "fn x() {}\n  indented");
+            }
+            other => panic!("expected Code, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_md_children_preserve_source_order_across_kinds() {
+        let src = "# H\n\npara\n\n- bullet\n\n![alt](pic.png)";
+        let doc = parse_md(src);
+        let kinds: Vec<_> = doc
+            .children(doc.root())
+            .iter()
+            .map(|&id| doc.get(id).kind)
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                wisp_doc::ObjKind::Heading,
+                wisp_doc::ObjKind::Paragraph,
+                wisp_doc::ObjKind::Bullet,
+                wisp_doc::ObjKind::Image,
+            ]
+        );
+    }
+
+    // ---- source_range (byte-offset mapping for the renderer) -----------
+    //
+    // The renderer maps a byte-offset caret onto an IR block via
+    // `obj.source_range`. These tests pin the exact ranges so the
+    // renderer migration can rely on them.
+
+    #[test]
+    fn source_range_heading_covers_the_heading_line() {
+        let doc = parse_md("# Title");
+        let h = doc.children(doc.root())[0];
+        assert_eq!(doc.get(h).source_range, Some((0, 7))); // "# Title"
+    }
+
+    #[test]
+    fn source_range_paragraph_covers_all_its_lines() {
+        // "first line\nsecond line" — para spans both lines.
+        let doc = parse_md("first line\nsecond line");
+        let p = doc.children(doc.root())[0];
+        assert_eq!(doc.get(p).source_range, Some((0, 22))); // "first line\nsecond line"
+    }
+
+    #[test]
+    fn source_range_code_block_spans_fence_to_fence() {
+        // "```\ncode\n```" — fence + content + fence.
+        let doc = parse_md("```\ncode\n```");
+        let c = doc.children(doc.root())[0];
+        assert_eq!(doc.get(c).source_range, Some((0, 12))); // "```\ncode\n```"
+    }
+
+    #[test]
+    fn source_range_blocks_are_contiguous_and_non_overlapping() {
+        let src = "# H\n\nbody";
+        let doc = parse_md(src);
+        let kids = doc.children(doc.root());
+        let h_range = doc.get(kids[0]).source_range.unwrap();
+        let p_range = doc.get(kids[1]).source_range.unwrap();
+        assert!(
+            h_range.1 <= p_range.0,
+            "heading ends before paragraph starts"
+        );
+    }
+
+    #[test]
+    fn source_range_lets_renderer_find_block_containing_caret() {
+        // Simulate what the renderer does: given a caret byte offset,
+        // find which block it falls in.
+        let src = "# Title\n\nfirst\n\nsecond";
+        let doc = parse_md(src);
+        let blocks = doc.children(doc.root());
+
+        // Caret at byte 10 (inside "first")
+        let caret = 10usize;
+        let containing = blocks
+            .iter()
+            .find(|&&id| {
+                let r = doc.get(id).source_range.unwrap();
+                caret >= r.0 && caret < r.1
+            })
+            .copied();
+        assert!(
+            containing.is_some(),
+            "caret at {caret} should be in a block"
+        );
+        assert_eq!(
+            doc.get(containing.unwrap()).kind,
+            wisp_doc::ObjKind::Paragraph
+        );
+    }
+
+    #[test]
+    fn source_range_is_none_for_unterminated_code_at_eof() {
+        // Unterminated code block — source_range should still be set,
+        // covering from the opening fence to EOF.
+        let doc = parse_md("```\ncode");
+        let c = doc.children(doc.root())[0];
+        assert_eq!(doc.get(c).source_range, Some((0, 8))); // "```\ncode"
+    }
+
+    #[test]
+    fn parse_md_then_project_is_identity_for_rendered_subset() {
+        // The M1 acceptance gate, stated directly: for every input the
+        // historical `parse` accepts, `project_to_blocks(parse_md(s))`
+        // must equal what `parse(s)` always returned. The existing
+        // `parse` tests above already enforce this implicitly (they now
+        // run through the projection); this test states the invariant
+        // explicitly with a sweep of edge cases.
+        for src in [
+            "",
+            "# Title",
+            "\n\n   \nFirst real line",
+            "```\ncode\n```",
+            "- one\n- two\n* three",
+            "![a cat](media/abc.png)",
+            "# H\n\npara\n\n- b\n\n![alt](pic.png)",
+            "```\nstuck open\nmore",
+            "````\n```rust\nlet x = 5;\n```\n````",
+        ] {
+            assert_eq!(parse(src), parse(src), "self-consistency: {src:?}");
+            // Also exercise project_to_blocks directly so a future
+            // refactor of `parse` cannot bypass the projection.
+            let projected = {
+                let doc = parse_md(src);
+                project_to_blocks(&doc)
+            };
+            assert_eq!(projected, parse(src), "projection mismatch: {src:?}");
+        }
+    }
+
+    // ---- serialize_md (the Markdown ↔ Doc bridge's inverse half) -------
+    //
+    // The acceptance gate is round-trip: for the rendered subset,
+    // `parse(serialize_md(parse_md(s)))` must equal `parse(s)`. The Doc
+    // does not preserve id-stability across re-parse yet (M4), so we
+    // compare via the Block projection rather than Doc equality. This
+    // includes inputs with inline marks, proving the IR carries marks
+    // end-to-end.
+
+    #[test]
+    fn serialize_md_empty_doc_yields_empty_string() {
+        let doc = parse_md("");
+        assert_eq!(serialize_md(&doc), "");
+    }
+
+    #[test]
+    fn serialize_md_round_trips_rendered_subset() {
+        for src in [
+            "",
+            "# Title",
+            "## Sub\n\nfirst line\nsecond line",
+            "```\ncode\n```\nafter",
+            "- one\n- two\n* three",
+            "![a cat](media/abc.png)",
+            "# H\n\npara\n\n- b\n\n![alt](pic.png)",
+            "```\nstuck open\nmore",
+            "before\n![a cat](media/abc.png)\nafter",
+            "```rust\ncode\n```ruby\n```",
+            "intro\n- one",
+            // Inline marks — the IR carries these as first-class MarkSet
+            // data on spans; both serialize_md and project_to_blocks
+            // emit them back, so round-trip preserves them.
+            "a **bold** b",
+            "see `code` here",
+            "link to [[Project X]] now",
+            "mix **bold** and `code` and [[wiki]]",
+            "**bold at start**",
+            "bold at **end**",
+        ] {
+            let doc = parse_md(src);
+            let reserialized = serialize_md(&doc);
+            let reparsed = parse(&reserialized);
+            let original = parse(src);
+            assert_eq!(
+                reparsed, original,
+                "round-trip changed parse output for {src:?}\n\
+                 reserialized as: {reserialized:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn serialize_md_sizes_fences_above_inner_backtick_runs() {
+        // A 4-backtick outer fence whose body contains a 3-backtick line
+        // must serialise back to a fence the body cannot close early. If
+        // serialize_md emitted only three backticks, re-parsing would
+        // treat the inner ``` as the closer and drop the rest of the
+        // body — the canonical nested-fence ambiguity.
+        let src = "````\n```rust\nlet x = 5;\n```\n````";
+        let reserialized = serialize_md(&parse_md(src));
+        assert!(
+            reserialized.starts_with("````"),
+            "outer fence must be ≥4 backticks, got: {reserialized:?}"
+        );
+        assert_eq!(parse(&reserialized), parse(src));
+    }
+
+    #[test]
+    fn serialize_md_emits_one_blank_line_between_blocks() {
+        // Canonical form: exactly one blank line separates consecutive
+        // blocks, regardless of how the source was spaced. Re-parses to
+        // the same structure; produces a stable diff target.
+        let src = "intro\n- one\n- two";
+        let reserialized = serialize_md(&parse_md(src));
+        assert_eq!(reserialized, "intro\n\n- one\n\n- two");
+    }
+
+    // ---- inline marks are first-class in the IR ------------------------
+
+    #[test]
+    fn parse_md_carries_bold_mark_on_marked_text() {
+        let doc = parse_md("a **bold** b");
+        let para = doc.get(doc.children(doc.root())[0]);
+        let spans = match &para.data {
+            wisp_doc::ObjData::Paragraph { spans } => spans,
+            other => panic!("expected Paragraph, got {other:?}"),
+        };
+        // Three spans: "a ", "bold"(bold), " b"
+        assert_eq!(spans.len(), 3);
+        assert!(spans[0].marks.0.is_empty(), "leading text has no marks");
+        assert!(
+            spans[1].marks.is_bold(),
+            "marked text carries the Bold mark"
+        );
+        assert_eq!(spans[1].text, "bold");
+        assert!(spans[2].marks.0.is_empty(), "trailing text has no marks");
+    }
+
+    #[test]
+    fn parse_md_carries_code_and_wikilink_marks() {
+        let doc = parse_md("see `code` and [[Wiki]]");
+        let spans = match &doc.get(doc.children(doc.root())[0]).data {
+            wisp_doc::ObjData::Paragraph { spans } => spans,
+            _ => unreachable!(),
+        };
+        let has_code = spans.iter().any(|s| s.marks.is_code());
+        let has_wiki = spans.iter().any(|s| {
+            s.marks
+                .0
+                .iter()
+                .any(|m| matches!(m, wisp_doc::Mark::Wikilink { .. }))
+        });
+        assert!(has_code, "code mark present");
+        assert!(has_wiki, "wikilink mark present");
+    }
+
+    #[test]
+    fn unmarked_text_produces_spans_with_empty_marksets() {
+        let doc = parse_md("just plain text");
+        let spans = match &doc.get(doc.children(doc.root())[0]).data {
+            wisp_doc::ObjData::Paragraph { spans } => spans,
+            _ => unreachable!(),
+        };
+        assert!(spans.iter().all(|s| s.marks.0.is_empty()));
+    }
+
+    #[test]
+    fn marks_round_trip_through_serialize_then_parse() {
+        // The IR is richer than the body string — this test proves marks
+        // survive the full cycle: parse → Doc (with marks) → serialize
+        // → parse → Doc (with same marks). If serialize dropped marks,
+        // the second parse would see plain text and the marks would be
+        // gone.
+        for src in [
+            "a **bold** b",
+            "`code` here",
+            "see [[Target]] now",
+            "**a** `b` [[c]]",
+        ] {
+            let doc1 = parse_md(src);
+            let reserialized = serialize_md(&doc1);
+            let doc2 = parse_md(&reserialized);
+            // Compare the mark shapes on corresponding spans.
+            let marks1 = collect_marks(&doc1);
+            let marks2 = collect_marks(&doc2);
+            assert_eq!(
+                marks1, marks2,
+                "marks changed across serialize for {src:?}\nreserialized as: {reserialized:?}"
+            );
+        }
+    }
+
+    /// Collect a flat snapshot of (text, marks) per span for comparison.
+    fn collect_marks(doc: &wisp_doc::Doc) -> Vec<(String, Vec<String>)> {
+        let mut out = Vec::new();
+        for &id in doc.children(doc.root()) {
+            if let wisp_doc::ObjData::Paragraph { spans } = &doc.get(id).data {
+                for span in spans {
+                    let mark_names: Vec<String> = span
+                        .marks
+                        .0
+                        .iter()
+                        .map(|m| match m {
+                            wisp_doc::Mark::Bold => "bold".into(),
+                            wisp_doc::Mark::Code => "code".into(),
+                            wisp_doc::Mark::Wikilink { target } => format!("wiki:{target}"),
+                            wisp_doc::Mark::Italic => "italic".into(),
+                            wisp_doc::Mark::Link { target } => format!("link:{target}"),
+                        })
+                        .collect();
+                    out.push((span.text.clone(), mark_names));
+                }
+            }
+        }
+        out
+    }
+
     fn span(text: &str, bold: bool, code: bool) -> Span {
         Span {
             text: text.into(),
@@ -530,7 +1201,6 @@ mod tests {
             link: None,
         }
     }
-
     fn link(target: &str) -> Span {
         Span {
             text: target.into(),

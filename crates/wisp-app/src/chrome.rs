@@ -8,7 +8,7 @@
 //! [`crate::page`]). The split is by fixed widths so the app knows the editor's
 //! origin without querying loom's layout: [`sidebar_width`].
 
-use weave::{Align, Color, Frame, Icon, LayoutOpts, OverlayOpts, Rect, TextBuf, Theme};
+use iris::{Align, Color, Frame, Icon, LayoutOpts, OverlayOpts, Rect, TextBuf, Theme};
 
 use std::collections::HashMap;
 
@@ -121,7 +121,11 @@ pub fn chrome_theme(dark: bool) -> Theme {
     // Scrollbar pills: white-on-dark / black-on-light, calm at rest and
     // brightening through hover to drag. The sidebar surface is tinted a
     // few ticks off the body bg, so a neutral pill reads cleanly over it.
-    let (pr, pg, pb) = if dark { (0xff, 0xff, 0xff) } else { (0x00, 0x00, 0x00) };
+    let (pr, pg, pb) = if dark {
+        (0xff, 0xff, 0xff)
+    } else {
+        (0x00, 0x00, 0x00)
+    };
     let track_a = if dark { 0x14 } else { 0x10 };
     theme
         .with_corner_radius(4.0)
@@ -1850,7 +1854,10 @@ fn settings_page(f: &mut Frame, st: &mut ChromeState<'_>) {
                 st.settings.tab_width = TAB_WIDTHS[tab_idx];
                 f.checkbox("Code line numbers", &mut st.settings.code_line_numbers);
                 f.checkbox("Show invisible spaces", &mut st.settings.show_invisibles);
-                f.checkbox("Source mode (show Markdown markup)", &mut st.settings.source_mode);
+                f.checkbox(
+                    "Source mode (show Markdown markup)",
+                    &mut st.settings.source_mode,
+                );
                 f.checkbox("Auto-pair brackets and quotes", &mut st.settings.auto_pair);
                 f.checkbox("Show word count", &mut st.settings.show_word_count);
                 let mut startup_sel = match st.settings.startup {

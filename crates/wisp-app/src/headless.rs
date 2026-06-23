@@ -37,10 +37,12 @@ pub fn render_to_png(
     let frame = surface.begin_frame()?;
     engine.frame_reset();
     canvas.begin(&frame, Some(theme.background.to_flux()))?;
+    let doc = wisp_md::parse_md(editor.body());
     page::paint_note(
         &canvas,
         &engine,
         theme,
+        &doc,
         editor.body(),
         Some(editor.caret()),
         None,
@@ -66,7 +68,7 @@ pub fn render_to_png(
 /// loom, so the sidebar styling can be eyeballed without a window/display
 /// server. Builds one quiescent frame (no input) over a sample note list.
 pub fn render_chrome_to_png(out: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    use weave::{Input, Rect, TextBuf, Ui};
+    use iris::{Input, Rect, TextBuf, Ui};
     use wisp_core::{NoteId, Settings};
 
     use crate::chrome;

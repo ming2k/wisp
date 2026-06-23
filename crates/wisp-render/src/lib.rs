@@ -8,6 +8,7 @@
 //! `wisp-core`); it only knows how to turn geometry + text into pixels.
 
 pub use flux;
+pub use flux_text;
 
 mod color;
 mod image;

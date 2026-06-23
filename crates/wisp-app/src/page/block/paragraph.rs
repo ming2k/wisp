@@ -25,6 +25,7 @@
 
 use wisp_render::{flux, style, TextEngine, Theme};
 
+use super::code::{byte_line_starts, byte_to_line};
 use crate::page::block::code::CodeLineStatus;
 use crate::page::common::{Highlight, Layout, MARGIN, PARA_GAP};
 use crate::page::inline::{is_body_line, render_inline_with_reveal};
@@ -57,13 +58,13 @@ impl ParagraphBlock {
 /// paragraph, so the caret at the terminating `\n` renders at the end of
 /// the text. Returns `(joined, para_src_lo)` where `para_src_lo` is the
 /// source byte offset of `joined[0]`.
-fn join_paragraph_source(
-    block: &ParagraphBlock,
-    source: &[(usize, &str)],
-) -> (String, usize) {
+fn join_paragraph_source(block: &ParagraphBlock, source: &[(usize, &str)]) -> (String, usize) {
     let mut joined = String::new();
     let para_src_lo = source[block.first_line].0;
-    for (i, &(_, raw)) in source[block.first_line..block.last_line_exclusive].iter().enumerate() {
+    for (i, &(_, raw)) in source[block.first_line..block.last_line_exclusive]
+        .iter()
+        .enumerate()
+    {
         if i > 0 {
             joined.push('\x01');
         }
@@ -75,19 +76,42 @@ fn join_paragraph_source(
     (joined, para_src_lo)
 }
 
+/// Derive paragraph blocks from the IR instead of re-scanning the body.
+///
+/// Produces the same `Vec<ParagraphBlock>` as [`scan_paragraphs`] by
+/// walking the Doc's `Paragraph` objects and converting their
+/// `source_range` into line indices. Unlike the old scanner, this does
+/// NOT need `code_status` — the IR already separates paragraphs from
+/// code blocks, so there is no ambiguity about which lines are body text.
+pub(crate) fn paragraphs_from_doc(doc: &wisp_doc::Doc, body: &str) -> Vec<ParagraphBlock> {
+    let line_starts = byte_line_starts(body);
+    let mut blocks = Vec::new();
+    for &id in doc.children(doc.root()) {
+        let obj = doc.get(id);
+        if !matches!(obj.kind, wisp_doc::ObjKind::Paragraph) {
+            continue;
+        }
+        let (start, end) = obj.source_range.unwrap_or((0, 0));
+        let first_line = byte_to_line(&line_starts, start);
+        let last_line = byte_to_line(&line_starts, end.saturating_sub(1)).max(first_line);
+        blocks.push(ParagraphBlock {
+            first_line,
+            last_line_exclusive: last_line + 1,
+        });
+    }
+    blocks
+}
+
 /// Pre-scan `body` and group consecutive body lines into paragraphs. Lines
 /// inside a fenced code block are skipped (matches the main loop's awareness
 /// of code regions). The returned blocks cover only body text; headings,
 /// bullets, blanks, code, and images stay in the regular line path.
 ///
-/// Blank lines are never absorbed into a paragraph: a `\n\n` boundary is a
-/// paragraph separator. Blank lines between blocks are invisible (zero
-/// vertical advance) — the visible paragraph gap comes from `PARA_GAP` added
-/// by [`paint_paragraph`] after its last visual line.
-pub(crate) fn scan_paragraphs(
-    body: &str,
-    code_status: &[CodeLineStatus],
-) -> Vec<ParagraphBlock> {
+/// **Superseded by [`paragraphs_from_doc`]** (ADR-0009 M2). Kept as a
+/// reference implementation; remove once `paragraphs_from_doc` has
+/// equivalent tests.
+#[allow(dead_code)]
+pub(crate) fn scan_paragraphs(body: &str, code_status: &[CodeLineStatus]) -> Vec<ParagraphBlock> {
     let lines: Vec<&str> = body.split('\n').collect();
     let in_code_at = |i: usize| {
         matches!(
@@ -194,7 +218,16 @@ pub(crate) fn paint_paragraph(
 
         // Second pass: draw the text on top of the selection / highlights.
         let _ = render_inline_with_reveal(
-            Some(canvas), engine, theme, slice, src_lo, caret_src, reveal_all, &st, MARGIN, y,
+            Some(canvas),
+            engine,
+            theme,
+            slice,
+            src_lo,
+            caret_src,
+            reveal_all,
+            &st,
+            MARGIN,
+            y,
         );
 
         // Caret geometry: byte → x via byte_to_x.
@@ -395,10 +428,7 @@ mod tests {
         assert_eq!(last_hi, line.len());
 
         // Find the bold span: src range must include the `**` markers.
-        let bold = spans
-            .iter()
-            .find(|(s, _, _)| s.bold)
-            .expect("a bold span");
+        let bold = spans.iter().find(|(s, _, _)| s.bold).expect("a bold span");
         assert_eq!(bold.1, 0);
         assert_eq!(bold.2, 8); // `**bold**`
         assert_eq!(bold.0.text, "bold");
