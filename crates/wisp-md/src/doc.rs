@@ -21,6 +21,8 @@ pub enum Block {
     Paragraph { lines: Vec<String> },
     /// A single bullet-list item (`-`, `*`, or `+`).
     Bullet { text: String },
+    /// A GFM task-list item (`- [ ] text` / `- [x] text`).
+    TaskItem { text: String, checked: bool },
     /// A fenced code block (``` … ```), inner lines verbatim.
     Code { lines: Vec<String> },
     /// A standalone image: `![alt](src)` on its own line.
@@ -237,6 +239,13 @@ pub fn parse_md(body: &str) -> wisp_doc::Doc {
             doc.push_child(root, obj);
             continue;
         }
+        if let Some((item, checked)) = task_item(t) {
+            flush_para(&mut doc, root, &mut para, &mut para_start, para_end);
+            let mut obj = wisp_doc::Obj::task_item(to_doc_spans(&item), checked);
+            obj.source_range = Some((line_start, line_end_text));
+            doc.push_child(root, obj);
+            continue;
+        }
         if let Some(item) = bullet(t) {
             flush_para(&mut doc, root, &mut para, &mut para_start, para_end);
             let mut obj = wisp_doc::Obj::bullet(to_doc_spans(&item));
@@ -344,6 +353,10 @@ fn project_to_blocks(doc: &wisp_doc::Doc) -> Vec<Block> {
             }
             wisp_doc::ObjData::Bullet { spans } => out.push(Block::Bullet {
                 text: spans_to_markup(spans),
+            }),
+            wisp_doc::ObjData::TaskItem { spans, checked } => out.push(Block::TaskItem {
+                text: spans_to_markup(spans),
+                checked: *checked,
             }),
             wisp_doc::ObjData::Code { body, .. } => {
                 // An empty code block (` ``` ``` `) round-trips as an empty
@@ -469,6 +482,11 @@ fn serialize_obj(out: &mut String, obj: &wisp_doc::Obj) {
         ObjData::Paragraph { spans } => out.push_str(&spans_to_markup(spans)),
         ObjData::Bullet { spans } => {
             out.push_str("- ");
+            out.push_str(&spans_to_markup(spans));
+        }
+        ObjData::TaskItem { spans, checked } => {
+            out.push_str("- [");
+            out.push_str(if *checked { "x] " } else { " ] " });
             out.push_str(&spans_to_markup(spans));
         }
         ObjData::Code { lang, body } => {
@@ -788,6 +806,30 @@ fn bullet(line: &str) -> Option<String> {
     }
 }
 
+/// Parse a GFM task-list item: a bullet marker (`-`/`*`/`+`) followed by
+/// `[ ] ` / `[ ]\t` (unchecked) or `[x] `/`[X] `/`[x]\t`/`[X]\t` (checked).
+/// Returns `(item text, checked)`. Mirrors the renderer's `classify` so the
+/// parser and the painter agree on what counts as a task item.
+fn task_item(line: &str) -> Option<(String, bool)> {
+    let trimmed = line.trim_start();
+    let mut chars = trimmed.chars();
+    let marker = chars.next()?;
+    if !matches!(marker, '-' | '*' | '+') {
+        return None;
+    }
+    let rest = chars.as_str();
+    let rest = rest.strip_prefix(' ')?;
+    if let Some(after) = rest.strip_prefix("[ ] ").or_else(|| rest.strip_prefix("[ ]\t")) {
+        return Some((after.trim_start().to_string(), false));
+    }
+    for prefix in ["[x] ", "[X] ", "[x]\t", "[X]\t"] {
+        if let Some(after) = rest.strip_prefix(prefix) {
+            return Some((after.trim_start().to_string(), true));
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -939,6 +981,56 @@ mod tests {
                 assert_eq!(body, "fn x() {}\n  indented");
             }
             other => panic!("expected Code, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_md_task_item_becomes_task_obj_with_checked_flag() {
+        let doc = parse_md("- [ ] todo");
+        let obj = doc.get(doc.children(doc.root())[0]);
+        assert_eq!(obj.kind, wisp_doc::ObjKind::TaskItem);
+        match &obj.data {
+            wisp_doc::ObjData::TaskItem { spans, checked } => {
+                assert!(!checked, "unchecked box");
+                assert_eq!(spans[0].text, "todo");
+            }
+            other => panic!("expected TaskItem, got {other:?}"),
+        }
+
+        // Checked form accepts lowercase and uppercase x.
+        for src in ["- [x] done", "- [X] done"] {
+            let doc = parse_md(src);
+            let obj = doc.get(doc.children(doc.root())[0]);
+            match &obj.data {
+                wisp_doc::ObjData::TaskItem { checked, .. } => assert!(*checked, "{src:?}"),
+                other => panic!("expected TaskItem for {src:?}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn parse_md_task_item_takes_precedence_over_bullet() {
+        // `- [ ] x` is a task item, not a bullet whose text is "[ ] x".
+        let doc = parse_md("- [ ] x");
+        let obj = doc.get(doc.children(doc.root())[0]);
+        assert_eq!(obj.kind, wisp_doc::ObjKind::TaskItem);
+        // A plain bullet still parses as a Bullet.
+        let doc2 = parse_md("- plain bullet");
+        assert_eq!(doc2.get(doc2.children(doc2.root())[0]).kind, wisp_doc::ObjKind::Bullet);
+    }
+
+    #[test]
+    fn serialize_md_round_trips_task_item_checked_state() {
+        for (src, checked) in [("- [ ] buy milk", false), ("- [x] buy milk", true)] {
+            let reparsed = parse_md(&serialize_md(&parse_md(src)));
+            let obj = reparsed.get(reparsed.children(reparsed.root())[0]);
+            match &obj.data {
+                wisp_doc::ObjData::TaskItem { spans, checked: c } => {
+                    assert_eq!(*c, checked, "{src:?}");
+                    assert_eq!(spans[0].text, "buy milk");
+                }
+                other => panic!("expected TaskItem for {src:?}, got {other:?}"),
+            }
         }
     }
 

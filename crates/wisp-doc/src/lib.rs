@@ -196,6 +196,9 @@ pub enum ObjKind {
     /// rendered with a quote bar; modelled as one object per `>` source
     /// line to match the current per-line renderer.
     Blockquote,
+    /// A GFM task-list item (`- [ ] text` / `- [x] text`). Text-bearing,
+    /// like Bullet, plus a `checked` flag.
+    TaskItem,
     /// A thematic break (`---` / `***` / `___`). Contentless — a horizontal
     /// rule, no spans.
     ThematicBreak,
@@ -204,12 +207,16 @@ pub enum ObjKind {
 
 impl ObjKind {
     /// Whether objects of this kind carry inline text (`Heading`,
-    /// `Paragraph`, `Bullet`, `Blockquote`). Editing positions ([`edit::ObjPos`]) live
+    /// `Paragraph`, `Bullet`, `Blockquote`, `TaskItem`). Editing positions ([`edit::ObjPos`]) live
     /// inside these objects; non-text kinds have no character offset.
     pub fn is_text_bearing(self) -> bool {
         matches!(
             self,
-            ObjKind::Heading | ObjKind::Paragraph | ObjKind::Bullet | ObjKind::Blockquote
+            ObjKind::Heading
+                | ObjKind::Paragraph
+                | ObjKind::Bullet
+                | ObjKind::Blockquote
+                | ObjKind::TaskItem
         )
     }
 }
@@ -228,6 +235,9 @@ pub enum ObjData {
     Image { alt: String, src: String },
     /// A blockquote line. `spans` is the content after the `>` marker.
     Blockquote { spans: Vec<Span> },
+    /// A GFM task-list item. `spans` is the item text; `checked` is the
+    /// checkbox state (`[x]` vs `[ ]`).
+    TaskItem { spans: Vec<Span>, checked: bool },
     /// A thematic break (`---`). No content.
     ThematicBreak,
 }
@@ -245,6 +255,7 @@ impl ObjData {
             ObjData::Code { .. } => ObjKind::Code,
             ObjData::Image { .. } => ObjKind::Image,
             ObjData::Blockquote { .. } => ObjKind::Blockquote,
+            ObjData::TaskItem { .. } => ObjKind::TaskItem,
             ObjData::ThematicBreak => ObjKind::ThematicBreak,
         }
     }
@@ -379,6 +390,19 @@ impl Obj {
             source_range: None,
         }
     }
+
+    /// A GFM task-list item carrying `spans` and a `checked` flag.
+    pub fn task_item(spans: Vec<Span>, checked: bool) -> Self {
+        Self {
+            id: ObjId::new(),
+            kind: ObjKind::TaskItem,
+            parent: ObjId::DUMMY,
+            children: Vec::new(),
+            data: ObjData::TaskItem { spans, checked },
+            edges: Vec::new(),
+            source_range: None,
+        }
+    }
 }
 
 impl ObjId {
@@ -398,7 +422,8 @@ impl Obj {
             ObjData::Heading { spans, .. }
             | ObjData::Paragraph { spans }
             | ObjData::Bullet { spans }
-            | ObjData::Blockquote { spans } => spans,
+            | ObjData::Blockquote { spans }
+            | ObjData::TaskItem { spans, .. } => spans,
             _ => return String::new(),
         };
         let mut s = String::new();
@@ -426,7 +451,8 @@ impl Obj {
             ObjData::Heading { spans, .. }
             | ObjData::Paragraph { spans }
             | ObjData::Bullet { spans }
-            | ObjData::Blockquote { spans } => spans,
+            | ObjData::Blockquote { spans }
+            | ObjData::TaskItem { spans, .. } => spans,
             _ => return,
         };
         insert_into_spans(spans, offset, text);
@@ -443,7 +469,8 @@ impl Obj {
             ObjData::Heading { spans, .. }
             | ObjData::Paragraph { spans }
             | ObjData::Bullet { spans }
-            | ObjData::Blockquote { spans } => spans,
+            | ObjData::Blockquote { spans }
+            | ObjData::TaskItem { spans, .. } => spans,
             _ => return,
         };
         delete_from_spans(spans, from, to);
@@ -466,7 +493,8 @@ impl Obj {
             ObjData::Heading { spans, .. }
             | ObjData::Paragraph { spans }
             | ObjData::Bullet { spans }
-            | ObjData::Blockquote { spans } => spans,
+            | ObjData::Blockquote { spans }
+            | ObjData::TaskItem { spans, .. } => spans,
             _ => return,
         };
         split_spans_at(spans, from);

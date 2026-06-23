@@ -52,6 +52,15 @@ fn body_to_html(body: &str) -> String {
                 out.push_str(&inline_to_html(&text));
                 out.push_str("</li>\n</ul>\n");
             }
+            Block::TaskItem { text, checked } => {
+                // GFM task list: a disabled checkbox input inside the item.
+                let state = if checked { " checked" } else { "" };
+                out.push_str("<ul>\n<li><input disabled type=\"checkbox\"");
+                out.push_str(state);
+                out.push_str("> ");
+                out.push_str(&inline_to_html(&text));
+                out.push_str("</li>\n</ul>\n");
+            }
             Block::Code { lines } => {
                 out.push_str("<pre><code>");
                 out.push_str(&escape_html(&lines.join("\n")));

@@ -69,6 +69,12 @@ pub enum PageBlock {
         id: ObjId,
         spans: Vec<Span>,
     },
+    /// A GFM task-list item. Rendered like a bullet with a checkbox glyph.
+    TaskItem {
+        id: ObjId,
+        spans: Vec<Span>,
+        checked: bool,
+    },
     /// A thematic break (horizontal rule). No content.
     ThematicBreak {
         id: ObjId,
@@ -86,6 +92,7 @@ impl PageBlock {
             | PageBlock::Code { id, .. }
             | PageBlock::Image { id, .. }
             | PageBlock::Blockquote { id, .. }
+            | PageBlock::TaskItem { id, .. }
             | PageBlock::ThematicBreak { id } => *id,
         }
     }
@@ -107,6 +114,9 @@ pub fn page_view(doc: &Doc) -> PageView {
             ObjData::Code { lang, body } => blocks.push(PageBlock::Code { id, lang, body }),
             ObjData::Image { alt, src } => blocks.push(PageBlock::Image { id, alt, src }),
             ObjData::Blockquote { spans } => blocks.push(PageBlock::Blockquote { id, spans }),
+            ObjData::TaskItem { spans, checked } => {
+                blocks.push(PageBlock::TaskItem { id, spans, checked })
+            }
             ObjData::ThematicBreak => blocks.push(PageBlock::ThematicBreak { id }),
             ObjData::Page { .. } => {}
         }
@@ -217,6 +227,28 @@ mod tests {
             other => panic!("expected Blockquote, got {other:?}"),
         }
         assert!(matches!(view.blocks[1], PageBlock::ThematicBreak { .. }));
+    }
+
+    #[test]
+    fn page_view_projects_task_item_with_checked_state() {
+        let mut doc = Doc::new();
+        let t0 = doc.push_child(doc.root(), Obj::task_item(vec![Span::plain("a")], false));
+        let t1 = doc.push_child(doc.root(), Obj::task_item(vec![Span::plain("b")], true));
+
+        let view = page_view(&doc);
+        assert_eq!(view.blocks.len(), 2);
+        match &view.blocks[0] {
+            PageBlock::TaskItem { id, spans, checked } => {
+                assert_eq!(*id, t0);
+                assert!(!checked);
+                assert_eq!(spans[0].text, "a");
+            }
+            other => panic!("expected TaskItem, got {other:?}"),
+        }
+        match &view.blocks[1] {
+            PageBlock::TaskItem { checked, .. } => assert!(*checked),
+            other => panic!("expected TaskItem, got {other:?}"),
+        }
     }
 
     #[test]
