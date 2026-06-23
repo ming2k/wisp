@@ -37,7 +37,16 @@ fn main() {
     // Hardcoded against the optics layout documented in
     // `.cargo/config.toml`. If you relocate a checkout, update these together
     // with the *_BUILD_DIR entries there.
-    for dir in ["../optics/flux/build", "../optics/iris/build/libs/iris"] {
+    for dir in [
+        "../optics/flux/build",
+        // libflux_text.so is built under the meson `libs/flux-text/` subdir,
+        // not the build root like libflux.so — give it its own rpath.
+        "../optics/flux/build/libs/flux-text",
+        // liblens.so is a transitive dep of libiris.so but lives in its own
+        // build tree; the iris rpath does not cover it.
+        "../optics/lens/build/libs/lens",
+        "../optics/iris/build/libs/iris",
+    ] {
         println!("cargo:rustc-link-arg=-Wl,-rpath,{dir}");
     }
     println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
