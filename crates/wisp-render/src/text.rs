@@ -54,9 +54,43 @@ impl TextEngine {
 
     /// Greedy word-wrap `s` to fit `max_width`. Forwards to the Layer-1
     /// `flux_text_layout::wrap` helper so callers don't need to thread the
-    /// inner shaper separately.
+    /// inner shaper separately. Each atom is measured as raw source at
+    /// `style`; use [`wrap_with`](Self::wrap_with) when the drawn
+    /// representation differs from the raw bytes.
     pub fn wrap(&self, s: &str, style: &Style, max_width: f32) -> Vec<WrappedLine> {
         flux_text_layout::wrap(&self.text, s, style, max_width)
+    }
+
+    /// Like [`wrap`](Self::wrap), but each atom's width comes from `measure`
+    /// rather than the raw-source shape. Forwards to
+    /// `flux_text_layout::wrap_with` so callers can account for a drawn
+    /// representation that differs from the raw bytes (hidden inline markup,
+    /// per-run marks).
+    pub fn wrap_with(
+        &self,
+        s: &str,
+        style: &Style,
+        max_width: f32,
+        measure: impl Fn(std::ops::Range<usize>) -> f32,
+    ) -> Vec<WrappedLine> {
+        flux_text_layout::wrap_with(&self.text, s, style, max_width, measure)
+    }
+
+    /// Knuth-Plass optimal wrap with a caller-supplied measure — same
+    /// contract as [`wrap_with`](Self::wrap_with) but minimising
+    /// whole-paragraph demerit (badness + fitness-class evenness) instead of
+    /// filling each line greedily. Forwards to
+    /// `flux_text_layout::wrap_optimal_with`; falls back to greedy for very
+    /// long inputs. Used for paragraph body, where global optimisation
+    /// avoids stranding short lines.
+    pub fn wrap_optimal_with(
+        &self,
+        s: &str,
+        style: &Style,
+        max_width: f32,
+        measure: impl Fn(std::ops::Range<usize>) -> f32,
+    ) -> Vec<WrappedLine> {
+        flux_text_layout::wrap_optimal_with(&self.text, s, style, max_width, measure)
     }
 
     /// Paint `s` with its top-left at `(x, y)` (logical pixels).

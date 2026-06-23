@@ -22,7 +22,7 @@ verified, not a layer left dangling. Status legend: ✅ done · 🚧 in progress
   arena.
 - Real shaped text renders headlessly: headings, body, code block (see
   `scratch/wisp-note.png`).
-- (Soft-wrapping deferred until `flux::text` grows a Layer-1 wrapping API.)
+- (Soft-wrapping was deferred from M3; it has since landed — see M8.)
 
 ## M4 — Document model + store (wisp-core) ✅
 - `Note` (Markdown source-of-truth) + `doc::parse` → flat `Block` model
@@ -114,8 +114,54 @@ Done:
 Remaining:
 - ⬜ Code signing / notarisation for macOS distribution; MSI / flatpak for
   Linux distribution.
-- ⬜ Multi-page word-wrapped PDF export (needs a wrapping layout layer in
-  `flux::text` or in wisp's page painter).
+- ⬜ Multi-page word-wrapped PDF export. The wrapping layer now exists
+  (`flux-text-layout`, see M8); what remains is paginating the wrapped
+  block flow across PDF pages.
+
+## M8 — Typography & layout 🚧
+The Layer-1 wrapping layer deferred since M3 has landed, and is now the home
+for paragraph-quality work:
+
+- ✅ **Layer-1 wrap** in the `flux-text-layout` crate (pure-Rust composition
+  over `flux::text::Text::measure`). The editor soft-wraps via
+  `TextEngine::wrap`; this mirrors the Layer-0 / Layer-1 split recorded in
+  `../optics/flux/docs/adr/0015-text-layering.md`.
+- ✅ **Inter-script auto-space.** A ¼-em gap is inserted at CJK↔non-CJK
+  boundaries in the shaper (`libflux` `text/layout.c`) and mirrored in
+  `wrap`'s width accounting, so "你好hello" no longer renders glued.
+  Measure / draw / caret stay consistent because all four consume one
+  placed-glyph list.
+- ✅ **Multi-run measurement.** `wrap` now comes in a `wrap_with` form that
+  takes a caller-supplied measure over byte ranges, so atoms are measured at
+  their *drawn* width (hidden markup, bold weight) rather than the raw
+  source. The paragraph painter feeds it a per-byte drawn-width table from
+  one measure-only pass of the inline renderer; `flux-text-layout` stays
+  free of any markup model.
+- ✅ **Knuth-Plass optimal line breaking.** `wrap_optimal_with` chooses
+  break points to minimise whole-paragraph demerit (badness + fitness-class
+  evenness) via the classic K-P DP, dropping in over the same `measure`
+  contract. Paragraph body now wraps optimally (no stranded final lines,
+  balanced CJK); greedy remains as the fallback for pathological length
+  (>3000 atoms) and for code blocks.
+
+## M9 — Document-IR migration (ADR-0009) 🚧
+The typed object-graph IR (`wisp-doc`) is the intended in-memory truth of a
+note, but the migration from "edit the Markdown source" to "edit the IR" is
+half-done:
+
+- ✅ **IR types + read model** (ADR-0009 milestone 1). `Doc` / `Obj` /
+  `ObjKind` shipped; `wisp_md::parse_md` / `serialize_md` are the
+  bidirectional Markdown ↔ Doc bridge.
+- 🚧 **View projection** (milestone 2). The renderer reads `Doc` for
+  paragraphs and headings (`paragraphs_from_doc`), but tables, blockquotes,
+  task lists, and horizontal rules are still drawn from source-line
+  scanning — they are **not** first-class `ObjKind`s yet (`Page / Heading /
+  Paragraph / Bullet / Code / Image` only).
+- ⬜ **Editor over the IR** (milestone 3). `wisp_md::Editor` still edits the
+  Markdown source buffer; the editor does not mutate `Doc` directly. This
+  is what gates block-level structured editing, stable block references,
+  and the non-text `ObjKind`s (`Score / Audio / Formula`, see
+  `wisp-doc/src/lib.rs`).
 
 ## Decisions still needed before 1.0
 
@@ -141,8 +187,9 @@ ships through the OS package manager, which owns updates.
 These belong in the sibling repos, landed as wisp needs them:
 - flux: grow the safe `flux` crate (done: offscreen/read_pixels; next: paint,
   paths, gradients, glyph-run wrappers, image update).
-- flux::text: possibly italic + per-run font-family, and a Layer-1 wrapping
-  API the editor can consume for soft-wrapping.
+- flux::text: possibly italic + per-run font-family. (A Layer-1 wrapping
+  API the editor can consume for soft-wrapping has landed in
+  `flux-text-layout` — see M8.)
 - loom: widget coverage the chrome still grows on demand (icons, layout
   helpers, overlay patterns).
 - weave: candidates for incremental adoption in wisp-app are the system

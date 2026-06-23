@@ -23,7 +23,7 @@
 //! [`crate::page::inline::render_inline_with_reveal`]: see that function's
 //! docs for the per-element adjacency model.
 
-use wisp_render::{flux, style, TextEngine, Theme};
+use wisp_render::{flux, style, Style, TextEngine, Theme, WrappedLine};
 
 use super::code::{byte_line_starts, byte_to_line};
 use crate::page::block::code::CodeLineStatus;
@@ -74,6 +74,43 @@ fn join_paragraph_source(block: &ParagraphBlock, source: &[(usize, &str)]) -> (S
         joined.push('\x01');
     }
     (joined, para_src_lo)
+}
+
+/// Wrap a paragraph's joined source using the *drawn* representation's
+/// widths, so line breaks match what the painter actually draws (hidden
+/// inline markup, bold weight) rather than the raw source bytes. The drawn
+/// widths come from one measure-only pass of the inline renderer over the
+/// whole paragraph — the same measure logic that paints each line — so wrap
+/// and paint cannot disagree about a line's width.
+///
+/// Breaking is Knuth-Plass (whole-paragraph optimal via
+/// [`TextEngine::wrap_optimal_with`]), so the paragraph is balanced rather
+/// than greedily filled — avoiding, e.g., a single word stranded on the
+/// final line. It falls back to greedy for pathological length.
+///
+/// The caret line draws its markup revealed (wider); it is wrapped against
+/// the hidden width like every other line, so it may sit slightly fuller
+/// while the caret is on it. That is the same transient reveal behaviour the
+/// editor already accepts (Typora-style), and it self-corrects as the caret
+/// moves.
+fn wrap_paragraph(
+    engine: &TextEngine,
+    theme: Theme,
+    joined: &str,
+    base: &Style,
+    content_w: f32,
+) -> Vec<WrappedLine> {
+    // One measure-only pass over the whole paragraph (canvas=None => nothing
+    // drawn, caret_src=None => markup hidden = the steady-state widths).
+    // `byte_to_x[i]` is the canvas x at source byte i; with x0=0 it is the
+    // cumulative drawn width up to that byte, so any range's width is a
+    // constant-time difference.
+    let drawn_x = render_inline_with_reveal(
+        None, engine, theme, joined, 0, None, false, base, 0.0, 0.0,
+    );
+    engine.wrap_optimal_with(joined, base, content_w, |r: std::ops::Range<usize>| {
+        drawn_x.get(r.end).copied().unwrap_or(0.0) - drawn_x.get(r.start).copied().unwrap_or(0.0)
+    })
 }
 
 /// Derive paragraph blocks from the IR instead of re-scanning the body.
@@ -178,7 +215,7 @@ pub(crate) fn paint_paragraph(
     });
     let reveal_all = layout.source_mode;
 
-    let wrapped = engine.wrap(&joined, &st, content_w);
+    let wrapped = wrap_paragraph(engine, theme, &joined, &st, content_w);
     for wline in &wrapped {
         let slice = &joined[wline.lo..wline.hi];
         let src_lo = para_src_lo + wline.lo;
@@ -282,7 +319,7 @@ pub(crate) fn hit_test_paragraph(
     });
     let reveal_all = layout.source_mode;
 
-    let wrapped = engine.wrap(&joined, &st, content_w);
+    let wrapped = wrap_paragraph(engine, theme, &joined, &st, content_w);
     let mut y = *line_y;
     for wline in &wrapped {
         let next_y = y + lh;
