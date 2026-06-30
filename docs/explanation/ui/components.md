@@ -65,7 +65,7 @@ already shown, while the palette is a `Ctrl+P` modal over *all* notes.
 ## Settings page
 
 The main-region content when `View::Settings` is active. Built by
-`settings_page`, it groups preferences under labeled sections using loom
+`settings_page`, it groups preferences under labeled sections using lens
 widgets:
 
 | Section | Widget | Bound state |
@@ -98,7 +98,7 @@ short context cue.
 
 The right cue is `Ctrl+S save · Ctrl+F find` in the editor and
 `Esc back to editor` in settings. Both labels are kept short because a
-single-row label in loom overflows instead of truncating; a flex spacer
+single-row label in lens overflows instead of truncating; a flex spacer
 absorbs the slack between them.
 
 ## Note palette
@@ -135,7 +135,7 @@ map.
 ## Context menu
 
 `ContextMenuState` is a right-click menu over a sidebar note row, rendered as a
-loom **overlay** anchored at the row's rect. The `target_in_trash` flag picks
+lens **overlay** anchored at the row's rect. The `target_in_trash` flag picks
 which set of entries the menu shows. It is a small state machine:
 
 | State | `target` | `editing` | Shown |
@@ -152,6 +152,6 @@ commits through the host (empty text clears the alias). `Trash` pushes
 the note back to `notes/`); `Delete permanently` pushes
 `Action::DeletePermanently(id)` (removes `trash/<id>.md`, irreversible). The
 overlay's open/close lifecycle is owned by chrome via `Frame::overlay_open` /
-`overlay_close` keyed `CTX_MENU_ID`; loom auto-dismisses it on click-outside,
+`overlay_close` keyed `CTX_MENU_ID`; lens auto-dismisses it on click-outside,
 which chrome detects and resyncs from. Aliases themselves are documented in
 [ADR-0005](../../adr/0005-aliases-sidecar.md).

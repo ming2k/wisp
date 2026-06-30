@@ -64,12 +64,12 @@ runs, so the painter draws source lines as written. Wrapping arrives when
 ## Chrome
 
 The window composites two renderers onto one flux canvas each frame: wisp's
-own page painter for the document, and **loom** (an immediate-mode UI engine,
+own page painter for the document, and **lens** (an immediate-mode UI engine,
 used in embedded mode) for the chrome — the collapsible sidebar (activity
 strip + note-list panel) and the settings page. The sidebar has a fixed
 width, so the app knows where the editor region begins without querying
-loom's layout: it paints the note into the space to the right, and loom draws
-the sidebar (and, in settings view, the settings widgets) over the rest. loom
+lens's layout: it paints the note into the space to the right, and lens draws
+the sidebar (and, in settings view, the settings widgets) over the rest. lens
 draws through the same `flux::Canvas`, so there is still one frame envelope
 and one present.
 

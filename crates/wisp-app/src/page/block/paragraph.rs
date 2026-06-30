@@ -66,7 +66,13 @@ fn join_paragraph_source(block: &ParagraphBlock, source: &[(usize, &str)]) -> (S
         .enumerate()
     {
         if i > 0 {
-            joined.push('\x01');
+            let prev_raw = source[block.first_line + i - 1].1;
+            // CommonMark hard breaks: two spaces or a backslash at the end of the line.
+            if prev_raw.ends_with("  ") || prev_raw.ends_with('\\') {
+                joined.push('\n');
+            } else {
+                joined.push('\x01');
+            }
         }
         joined.push_str(raw);
     }
@@ -105,9 +111,8 @@ fn wrap_paragraph(
     // `byte_to_x[i]` is the canvas x at source byte i; with x0=0 it is the
     // cumulative drawn width up to that byte, so any range's width is a
     // constant-time difference.
-    let drawn_x = render_inline_with_reveal(
-        None, engine, theme, joined, 0, None, false, base, 0.0, 0.0,
-    );
+    let drawn_x =
+        render_inline_with_reveal(None, engine, theme, joined, 0, None, false, base, 0.0, 0.0);
     engine.wrap_optimal_with(joined, base, content_w, |r: std::ops::Range<usize>| {
         drawn_x.get(r.end).copied().unwrap_or(0.0) - drawn_x.get(r.start).copied().unwrap_or(0.0)
     })

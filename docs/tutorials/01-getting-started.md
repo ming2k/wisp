@@ -5,27 +5,23 @@ opening a window, and then open the editor. By the end you will have a working
 development build and will have seen wisp draw a note two different ways.
 
 You need a Linux machine with the toolchain from [Setup](../dev/setup.md) and
-`flux` and `loom` checkouts beside your wisp checkout.
+an `optics` checkout beside your wisp checkout.
 
-## 1. Build flux and loom
+## 1. Build the optics graphics stack
 
-wisp links the C libraries from the sibling `flux` and `loom` checkouts, so
-build them first. From your wisp checkout:
+wisp links the C libraries from the sibling `optics` checkout — flux, lens,
+and iris — which are one meson project. Build them together. From your wisp
+checkout:
 
 ```bash
-# flux: device + 2D canvas + text shaping, one library
-cd ../flux
-meson setup build -Dshaping=fthb
-meson compile -C build
-
-# loom: the immediate-mode UI engine for the chrome
-cd ../loom
-meson setup build
+cd ../optics
+meson setup build -Dtext=true   # -Dtext=true enables text shaping
 meson compile -C build
 ```
 
-When this finishes you will have `libflux.so` and `libloom.so` in their
-`build/` directories. wisp is already configured to find them.
+When this finishes you will have `libflux.so`, `libflux_text.so`,
+`liblens.so`, and `libiris.so` under `optics/build/libs/`. wisp is already
+configured to find them.
 
 ## 2. Build wisp
 
@@ -35,7 +31,7 @@ Back in the wisp checkout root:
 cargo build
 ```
 
-The first build compiles the flux + loom bindings and the three wisp crates.
+The first build compiles the flux + lens + iris bindings and the wisp crates.
 It finishes with `Finished` and no errors.
 
 ## 3. Render a note to an image
@@ -66,7 +62,7 @@ note store under `scratch/store/` and referenced it with Markdown.
 ## 5. Open the editor
 
 If you are on a system with a Vulkan device and a Linux desktop (Wayland or
-open the window:
+X11), open the window:
 
 ```bash
 cargo run -p wisp-app
@@ -80,8 +76,8 @@ styled. Press `Ctrl+S` to save the current note. Close the window to exit.
 
 ## What you learned
 
-You built flux and wisp, rendered notes headlessly to PNGs, and ran the live
-editor. To go deeper:
+You built the optics stack and wisp, rendered notes headlessly to PNGs, and
+ran the live editor. To go deeper:
 
 - [How-to guides](../how-to/index.md) for specific tasks.
 - [Rendering Pipeline](../explanation/rendering-pipeline.md) for how a note

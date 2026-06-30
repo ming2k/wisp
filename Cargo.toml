@@ -9,15 +9,14 @@ license = "GPL-3.0-or-later"
 rust-version = "1.80"
 
 [workspace.dependencies]
-# optics graphics stack — C libs in ../optics/{flux,lens,iris}, Rust bindings
-# in ../optics/{flux-rs,lens-rs,iris-rs}:
-flux = { path = "../optics/flux-rs/crates/flux" }
-flux-text = { path = "../optics/flux-rs/crates/flux-text" }
-flux-text-layout = { path = "../optics/flux-rs/crates/flux-text-layout" }
-lens = { path = "../optics/lens-rs/crates/lens" }
-iris = { path = "../optics/iris-rs/crates/iris" }
-loom = { path = "../loom/crates/loom" }
-weave = { path = "../weave/crates/weave" }
+rusqlite = "0.31"
+# optics graphics stack — C libs in ../optics/libs/{flux,lens,iris}, Rust
+# bindings in ../optics/bindings/{flux-rs,lens-rs,iris-rs}:
+flux = { path = "../optics/bindings/flux-rs/crates/flux" }
+flux-text = { path = "../optics/bindings/flux-rs/crates/flux-text" }
+flux-text-layout = { path = "../optics/bindings/flux-rs/crates/flux-text-layout" }
+lens = { path = "../optics/bindings/lens-rs/crates/lens" }
+iris = { path = "../optics/bindings/iris-rs/crates/iris" }
 
 # Cross-crate logging facade. wisp-core logs through `log`; wisp-app installs
 # `env_logger` so `RUST_LOG=wisp=info` (or `=debug`) surfaces everything.
@@ -41,3 +40,4 @@ codegen-units = 1
 strip = "symbols"
 debug = "line-tables-only"
 panic = "abort"
+

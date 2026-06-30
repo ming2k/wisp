@@ -1,7 +1,7 @@
 # Layout
 
 The window is a fixed-width sidebar on the left and a flexible main region on
-the right. The split is by **constants, not by querying loom's layout**, so
+the right. The split is by **constants, not by querying lens's layout**, so
 the app knows the editor's origin before the chrome builds. This keeps the
 editor's pixel-precise caret mapping independent of immediate-mode layout
 resolution.
@@ -39,7 +39,7 @@ frame.
 
 ## Why fixed widths
 
-loom is immediate-mode: layout is resolved *during* the build closure, and
+lens is immediate-mode: layout is resolved *during* the build closure, and
 querying it from outside the frame would require a retained query API wisp does
 not want to depend on. By pinning the sidebar to fixed constants, wisp derives
 the editor region **before** the chrome builds, so the page painter and the
@@ -66,7 +66,7 @@ instead of drifting to the center of the remaining space.
 ## HiDPI and units
 
 The painter and the chrome both work in **logical pixels** — DPI-independent
-units. The window-system scale factor is reported to loom once via
+units. The window-system scale factor is reported to lens once via
 `Ui::set_scale`, which scales the canvas transform so one logical pixel maps to
 `scale` device pixels. Text rasterises crisply at any scale because glyph
 coverage is carried per-pixel from the atlas. Geometry never has to convert

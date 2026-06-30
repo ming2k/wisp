@@ -75,6 +75,13 @@ pub enum PageBlock {
         spans: Vec<Span>,
         checked: bool,
     },
+    /// A GFM pipe table. `aligns`, `header`, `rows` mirror the IR payload.
+    Table {
+        id: ObjId,
+        aligns: Vec<crate::Align>,
+        header: Vec<Vec<Span>>,
+        rows: Vec<Vec<Vec<Span>>>,
+    },
     /// A thematic break (horizontal rule). No content.
     ThematicBreak {
         id: ObjId,
@@ -93,6 +100,7 @@ impl PageBlock {
             | PageBlock::Image { id, .. }
             | PageBlock::Blockquote { id, .. }
             | PageBlock::TaskItem { id, .. }
+            | PageBlock::Table { id, .. }
             | PageBlock::ThematicBreak { id } => *id,
         }
     }
@@ -117,6 +125,16 @@ pub fn page_view(doc: &Doc) -> PageView {
             ObjData::TaskItem { spans, checked } => {
                 blocks.push(PageBlock::TaskItem { id, spans, checked })
             }
+            ObjData::Table {
+                aligns,
+                header,
+                rows,
+            } => blocks.push(PageBlock::Table {
+                id,
+                aligns,
+                header,
+                rows,
+            }),
             ObjData::ThematicBreak => blocks.push(PageBlock::ThematicBreak { id }),
             ObjData::Page { .. } => {}
         }
@@ -233,7 +251,7 @@ mod tests {
     fn page_view_projects_task_item_with_checked_state() {
         let mut doc = Doc::new();
         let t0 = doc.push_child(doc.root(), Obj::task_item(vec![Span::plain("a")], false));
-        let t1 = doc.push_child(doc.root(), Obj::task_item(vec![Span::plain("b")], true));
+        let _t1 = doc.push_child(doc.root(), Obj::task_item(vec![Span::plain("b")], true));
 
         let view = page_view(&doc);
         assert_eq!(view.blocks.len(), 2);

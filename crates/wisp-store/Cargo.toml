@@ -1,0 +1,12 @@
+[package]
+name = "wisp-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rusqlite = { workspace = true, features = ["bundled"] }
+wisp-doc = { path = "../wisp-doc" }
+wisp-md = { path = "../wisp-md" }
+log = { workspace = true }

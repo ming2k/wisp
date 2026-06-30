@@ -91,7 +91,6 @@ fn render_note_png(note: Option<&Note>) -> Result<Vec<u8>, Box<dyn std::error::E
         &engine,
         theme,
         &doc,
-        body,
         None, // no caret in export
         None, // no selection
         None, // no preedit
@@ -100,6 +99,8 @@ fn render_note_png(note: Option<&Note>) -> Result<Vec<u8>, Box<dyn std::error::E
         PDF_W as f32,
         0.0,
         &page::Layout::DEFAULT,
+        None,
+        None,
         false,
     );
     canvas.end();

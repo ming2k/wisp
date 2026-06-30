@@ -2,6 +2,15 @@
 
 - Status: Accepted
 - Date: 2026-06-20
+- Update (2026-07-01): The stack has since been unified into a single
+  `optics` meson project (`../optics`) containing all three C libraries
+  (`libs/{flux,lens,iris}`) and their Rust bindings
+  (`bindings/{flux-rs,lens-rs,iris-rs}`). The libraries formerly called
+  **loom** and **weave** are now **lens** and **iris**, and all three share
+  one build directory wired through `FLUX/LENS/IRIS_BUILD_DIR`
+  (all `../optics/build`). The narrative below is frozen as written; for the
+  *current* layout, paths, and commands, read
+  [Setup](../dev/setup.md) and [The optics stack](../explanation/flux-stack.md).
 - Supersedes: [ADR-0004](0004-own-flux-text-bindings.md) (flux-text is no
   longer a separate library)
 - Amends: [ADR-0001](0001-flux-graphics-stack.md) (the stack composition)

@@ -31,7 +31,7 @@ and does not need to round-trip through the host.
 ## Overlay lifecycle
 
 Overlays are the one piece of chrome state that survives across frames *outside*
-the build closure. loom retains per-id open/close state on the `Ui` context;
+the build closure. lens retains per-id open/close state on the `Ui` context;
 chrome drives it with three calls, mirrored on both `Frame` and `Ui` so a host
 can open or dismiss an overlay from a keyboard handler that runs between frames.
 
@@ -39,13 +39,13 @@ can open or dismiss an overlay from a keyboard handler that runs between frames.
 |------|------|
 | `overlay_open(id)` | A widget wants to show the overlay this frame |
 | `overlay_close(id)` | The overlay should dismiss (Alias, Trash, click-outside) |
-| `overlay_is_open(id)` | Gate the body; resync chrome state if loom auto-dismissed |
+| `overlay_is_open(id)` | Gate the body; resync chrome state if lens auto-dismissed |
 
 wisp uses one overlay:
 
 - **`CTX_MENU_ID`** (`"note-context-menu"`) — the [context menu](components.md#context-menu).
   Opened on a row's right click, anchored at the row's rect. `build_context_menu`
-  runs every frame and reconciles chrome state with loom's retained flag, so
+  runs every frame and reconciles chrome state with lens's retained flag, so
   an auto-dismiss (click-outside) tears down `ContextMenuState` cleanly.
 
 Because overlays live on the retained context, a `close` issued from a host
@@ -54,7 +54,7 @@ to remember to dismiss anything itself.
 
 ## Keyboard routing
 
-wisp routes keyboard input itself rather than going through loom's text
+wisp routes keyboard input itself rather than going through lens's text
 field, because the editor, the palette, the find bar, the sidebar filter, and
 the inline alias editor all want raw keystrokes against their own
 buffers. The host (`window::App`) decides which consumer owns a keystroke based

@@ -33,9 +33,13 @@ headless rendering, or a swapchain on a `VkSurfaceKHR` for the window.
 
 ## Consequences
 
-- wisp depends on built sibling `flux` and `loom` checkouts; the binding
-  build is wired through `FLUX_BUILD_DIR` and `LOOM_BUILD_DIR`
-  (see [Setup](../dev/setup.md)).
+- wisp depends on the sibling `optics` checkout (`../optics`), whose single
+  meson project builds the flux, lens, and iris C libraries; the binding
+  build is wired through `FLUX/LENS/IRIS_BUILD_DIR`
+  (see [Setup](../dev/setup.md)). *(Updated 2026-07-01: this ADR originally
+  referred to separate `flux` and `loom` sibling checkouts and
+  `FLUX_BUILD_DIR` / `LOOM_BUILD_DIR`; the stack is now unified under
+  `optics`.)*
 - Missing safe wrappers are added to flux's binding crates on demand.
 - The offscreen surface enables deterministic, windowless visual checks; see
   [Rendering Pipeline](../explanation/rendering-pipeline.md).

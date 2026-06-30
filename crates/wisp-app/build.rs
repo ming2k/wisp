@@ -1,19 +1,20 @@
-//! Bake an rpath into the wisp binary pointing at the optics build trees,
-//! so it loads the freshly built `libflux.so` / `libiris.so` that match the
-//! headers the bindings were generated from — rather than any stale copy
-//! installed under `/usr/lib`.
+//! Bake an rpath into the wisp binary pointing at the optics build tree,
+//! so it loads the freshly built `libflux.so` / `liblens.so` / `libiris.so`
+//! that match the headers the bindings were generated from — rather than any
+//! stale copy installed under `/usr/lib`.
 //!
-//! The meson `.so` files live under `<build>/libs/<lib>/` (the pkg-config
-//! `Libs: -L${prefix}/libs/<lib>`), so the rpath must point there, not at the
-//! build-dir root. Paths are hardcoded against the optics layout
-//! (`../optics/flux`, `../optics/iris`); the iris .so transitively loads
-//! libflux, so both rpaths are required even though only iris appears in
-//! wisp's link line.
+//! The three C libraries share a single meson build directory
+//! (`../optics/build`); each `.so` lives under `build/libs/<lib>/`
+//! (the pkg-config `Libs: -L${prefix}/libs/<lib>`), with `libflux_text.so`
+//! one level deeper under `build/libs/flux/text/`. The rpath must point at
+//! those subdirs, not at the build-dir root. wisp links only `libiris`, but
+//! all four dirs are listed for robustness (the `.so`s carry their own
+//! `$ORIGIN`-relative RUNPATH that already resolves the transitive chain).
 //!
 //! ## Release / distributable builds
 //!
 //! Set `WISP_RELEASE=1` to suppress the dev-tree rpath entirely. Use this when
-//! flux + iris have been `meson install`-ed into a system prefix (e.g.
+//! flux + lens + iris have been `meson install`-ed into a system prefix (e.g.
 //! `/usr/local`) and the `-sys` crates already resolve them via pkg-config:
 //! the resulting binary then finds `libflux*.so` / `libiris.so` through the
 //! normal dynamic-loader search path (and a packager can set a fixed install
@@ -32,20 +33,19 @@ fn main() {
     }
 
     // Old-style DT_RPATH (not DT_RUNPATH) so it also covers transitive deps
-    // (libiris needs liblens needs libflux).
+    // (libiris needs liblens needs libflux needs libflux_text).
     println!("cargo:rustc-link-arg=-Wl,--disable-new-dtags");
     // Hardcoded against the optics layout documented in
-    // `.cargo/config.toml`. If you relocate a checkout, update these together
-    // with the *_BUILD_DIR entries there.
+    // `.cargo/config.toml` (single shared build dir at `../optics/build`).
+    // If you relocate a checkout, update these together with the
+    // `*_BUILD_DIR` entries there.
     for dir in [
-        "../optics/flux/build",
-        // libflux_text.so is built under the meson `libs/flux-text/` subdir,
-        // not the build root like libflux.so — give it its own rpath.
-        "../optics/flux/build/libs/flux-text",
-        // liblens.so is a transitive dep of libiris.so but lives in its own
-        // build tree; the iris rpath does not cover it.
-        "../optics/lens/build/libs/lens",
-        "../optics/iris/build/libs/iris",
+        "../optics/build/libs/flux",
+        // libflux_text.so is built under build/libs/flux/text/, one level
+        // deeper than libflux.so — give it its own rpath.
+        "../optics/build/libs/flux/text",
+        "../optics/build/libs/lens",
+        "../optics/build/libs/iris",
     ] {
         println!("cargo:rustc-link-arg=-Wl,-rpath,{dir}");
     }

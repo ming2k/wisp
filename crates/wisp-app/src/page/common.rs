@@ -294,7 +294,7 @@ pub(crate) fn paint_line_selection(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::page::{code_line_status, scan_code_blocks};
+    use crate::page::block::{code_line_status, scan_code_blocks};
 
     #[test]
     fn line_advance_blank_line_advances_one_row() {

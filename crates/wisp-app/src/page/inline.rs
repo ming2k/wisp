@@ -340,10 +340,14 @@ pub(crate) fn render_inline_with_reveal(
         let adjacent = reveal_all
             || caret_src.is_some_and(|c| c >= abs_lo.saturating_sub(1) && c <= abs_hi + 1);
 
-        if span.bold || span.code || span.link.is_some() {
+        if span.bold || span.italic || span.strike || span.code || span.link.is_some() {
             // Markup element. Leading + trailing markers, text in between.
             let (leading, trailing): (&str, &str) = if span.bold {
                 ("**", "**")
+            } else if span.strike {
+                ("~~", "~~")
+            } else if span.italic {
+                ("*", "*")
             } else if span.code {
                 ("`", "`")
             } else {
@@ -369,6 +373,9 @@ pub(crate) fn render_inline_with_reveal(
                 if span.bold {
                     s.weight = 700.0;
                 }
+                if span.italic {
+                    s.italic = true;
+                }
                 if span.code {
                     s.color = theme.muted.to_flux();
                 }
@@ -378,7 +385,17 @@ pub(crate) fn render_inline_with_reveal(
                 s
             };
             // Text bytes — per-char x so the caret/click resolve inside the run.
+            let start_x = pen_x;
             emit(&span.text, &text_st, &mut byte_to_x, &mut pen_x);
+
+            if span.strike {
+                if let Some(c) = canvas {
+                    // Strikethrough drawn across the text width roughly in the middle.
+                    let width = pen_x - start_x;
+                    let strike_y = y + engine.measure(&span.text, &text_st).height * 0.55;
+                    c.fill_rect(start_x, strike_y, width, 1.0, text_st.color);
+                }
+            }
 
             // Trailing markup bytes (same reveal rule as the leading markers).
             if adjacent {
@@ -440,6 +457,10 @@ pub(crate) fn inline_spans_with_src_ranges(line: &str) -> Vec<(wisp_md::Span, us
     for span in wisp_md::inline_spans(line) {
         let overhead = if span.bold {
             4 // "**" + "**"
+        } else if span.strike {
+            4 // "~~" + "~~"
+        } else if span.italic {
+            2 // "*" + "*"
         } else if span.code {
             2 // "`" + "`"
         } else if span.link.is_some() {

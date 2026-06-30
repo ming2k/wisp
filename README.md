@@ -1,7 +1,7 @@
 # wisp
 
 A what-you-see-is-what-you-get note-taking app built in Rust on the
-[flux](../flux) / [loom](../loom) graphics stack.
+[optics](../optics) graphics stack (flux / lens / iris).
 
 ## What It Is
 
@@ -17,14 +17,16 @@ while they think.
 ## Quick Start
 
 wisp links the C libraries from the `optics` graphics stack (a sibling
-checkout at `../optics`), so build them once, then run wisp. Full
+checkout at `../optics`). Build them once — all three C libraries live in one
+meson project, so a single `meson setup` + `compile` builds flux, lens, and
+iris together into a shared `build/` directory — then run wisp. Full
 prerequisites are in [Setup](docs/dev/setup.md).
 
 ```bash
-# Build the optics C libraries (once):
-cd ../optics/flux && meson setup build -Dtext=true && meson compile -C build
-cd ../optics/lens && meson setup build && meson compile -C build
-cd ../optics/iris && meson setup build && meson compile -C build
+# Build flux + lens + iris (once). -Dtext=true enables text shaping.
+cd ../optics
+meson setup build -Dtext=true
+meson compile -C build
 
 # Run wisp
 cd ../wisp

@@ -125,7 +125,7 @@ for paragraph-quality work:
 - ✅ **Layer-1 wrap** in the `flux-text-layout` crate (pure-Rust composition
   over `flux::text::Text::measure`). The editor soft-wraps via
   `TextEngine::wrap`; this mirrors the Layer-0 / Layer-1 split recorded in
-  `../optics/flux/docs/adr/0015-text-layering.md`.
+  `../optics/docs/adr/0015-text-layering.md`.
 - ✅ **Inter-script auto-space.** A ¼-em gap is inserted at CJK↔non-CJK
   boundaries in the shaper (`libflux` `text/layout.c`) and mirrored in
   `wrap`'s width accounting, so "你好hello" no longer renders glued.
@@ -190,15 +190,15 @@ external credentials) before it can land — captured here so it isn't lost:
 No auto-update or telemetry is planned: wisp is a Linux desktop app that
 ships through the OS package manager, which owns updates.
 
-## Flux / loom contributions expected along the way
+## Flux / lens / iris contributions expected along the way
 These belong in the sibling repos, landed as wisp needs them:
 - flux: grow the safe `flux` crate (done: offscreen/read_pixels; next: paint,
   paths, gradients, glyph-run wrappers, image update).
 - flux::text: possibly italic + per-run font-family. (A Layer-1 wrapping
   API the editor can consume for soft-wrapping has landed in
   `flux-text-layout` — see M8.)
-- loom: widget coverage the chrome still grows on demand (icons, layout
+- lens: widget coverage the chrome still grows on demand (icons, layout
   helpers, overlay patterns).
-- weave: candidates for incremental adoption in wisp-app are the system
+- iris: candidates for incremental adoption in wisp-app are the system
   colour-scheme watcher (currently wisp reads `gsettings` itself) and the
   portal file picker (for export / media ingest).

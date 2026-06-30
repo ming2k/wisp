@@ -194,7 +194,6 @@ fn fence_lang(line: &str) -> Option<String> {
         return None;
     }
     rest[ticks..]
-        .trim()
         .split_whitespace()
         .next()
         .map(|s| s.to_ascii_lowercase())
@@ -411,6 +410,9 @@ pub(crate) fn draw_highlighted_code_slice(
             }
             if run.bold {
                 st.weight = 700.0;
+            }
+            if run.italic {
+                st.italic = true;
             }
             let seg = &raw[seg_lo..seg_hi];
             engine.draw(canvas, x, y, seg, &st);

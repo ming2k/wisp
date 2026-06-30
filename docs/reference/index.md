@@ -7,5 +7,5 @@ examples, follow the [how-to guides](../how-to/index.md).
 |------|--------|
 | [API Reference](api.md) | Public types and functions of `wisp-md`, `wisp-core`, and `wisp-render` |
 | [CLI Reference](cli.md) | The `wisp` binary's commands and arguments |
-| [UI Widget Reference](ui-widgets.md) | Chrome layout constants and the loom widget surface |
+| [UI Widget Reference](ui-widgets.md) | Chrome layout constants and the lens widget surface |
 | [Glossary](glossary.md) | Canonical terms used across the docs and code |

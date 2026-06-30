@@ -146,6 +146,7 @@ pub enum Mark {
     Bold,
     Italic,
     Code,
+    Strikethrough,
     /// Hyperlink to an absolute or relative URL.
     Link {
         target: String,
@@ -176,6 +177,18 @@ pub enum EdgeKind {
     RefersTo,
 }
 
+// ---- Table (alignment) ---------------------------------------------------
+
+/// Horizontal alignment of a table column, inferred from the delimiter row
+/// (`:---` left, `:---:` center, `---:` right, `---` default).
+#[derive(Eq, PartialEq, Debug, Clone, Copy)]
+pub enum Align {
+    None,
+    Left,
+    Center,
+    Right,
+}
+
 // ---- Object layer --------------------------------------------------------
 
 /// The open set of object types. Adding a new content kind (e.g. `Score`,
@@ -199,6 +212,10 @@ pub enum ObjKind {
     /// A GFM task-list item (`- [ ] text` / `- [x] text`). Text-bearing,
     /// like Bullet, plus a `checked` flag.
     TaskItem,
+    /// A GFM pipe table (`| a | b |` / `|---|---|` / `| c | d |`). Not
+    /// text-bearing at the block level — inline editing lives in cells, a
+    /// richer model than the flat-text objects.
+    Table,
     /// A thematic break (`---` / `***` / `___`). Contentless — a horizontal
     /// rule, no spans.
     ThematicBreak,
@@ -206,15 +223,17 @@ pub enum ObjKind {
 }
 
 impl ObjKind {
-    /// Whether objects of this kind carry inline text (`Heading`,
-    /// `Paragraph`, `Bullet`, `Blockquote`, `TaskItem`). Editing positions ([`edit::ObjPos`]) live
-    /// inside these objects; non-text kinds have no character offset.
+    /// Whether objects of this kind carry editable text (`Heading`,
+    /// `Paragraph`, `Bullet`, `Blockquote`, `TaskItem`, `Code`). Editing
+    /// positions ([`edit::ObjPos`]) live inside these objects; non-text
+    /// kinds have no character offset.
     pub fn is_text_bearing(self) -> bool {
         matches!(
             self,
             ObjKind::Heading
                 | ObjKind::Paragraph
                 | ObjKind::Bullet
+                | ObjKind::Code
                 | ObjKind::Blockquote
                 | ObjKind::TaskItem
         )
@@ -227,17 +246,45 @@ impl ObjKind {
 /// written by a newer client) lands alongside the first non-text kind.
 #[derive(Eq, PartialEq, Debug, Clone)]
 pub enum ObjData {
-    Page { title: Option<String> },
-    Heading { level: u8, spans: Vec<Span> },
-    Paragraph { spans: Vec<Span> },
-    Bullet { spans: Vec<Span> },
-    Code { lang: Option<String>, body: String },
-    Image { alt: String, src: String },
+    Page {
+        title: Option<String>,
+    },
+    Heading {
+        level: u8,
+        spans: Vec<Span>,
+    },
+    Paragraph {
+        spans: Vec<Span>,
+    },
+    Bullet {
+        spans: Vec<Span>,
+    },
+    Code {
+        lang: Option<String>,
+        body: String,
+    },
+    Image {
+        alt: String,
+        src: String,
+    },
     /// A blockquote line. `spans` is the content after the `>` marker.
-    Blockquote { spans: Vec<Span> },
+    Blockquote {
+        spans: Vec<Span>,
+    },
     /// A GFM task-list item. `spans` is the item text; `checked` is the
     /// checkbox state (`[x]` vs `[ ]`).
-    TaskItem { spans: Vec<Span>, checked: bool },
+    TaskItem {
+        spans: Vec<Span>,
+        checked: bool,
+    },
+    /// A GFM pipe table. `aligns` is the per-column alignment (length =
+    /// column count, from the delimiter row); `header` and each row in
+    /// `rows` carry one [`Vec<Span>`] cell per column.
+    Table {
+        aligns: Vec<Align>,
+        header: Vec<Vec<Span>>,
+        rows: Vec<Vec<Vec<Span>>>,
+    },
     /// A thematic break (`---`). No content.
     ThematicBreak,
 }
@@ -256,6 +303,7 @@ impl ObjData {
             ObjData::Image { .. } => ObjKind::Image,
             ObjData::Blockquote { .. } => ObjKind::Blockquote,
             ObjData::TaskItem { .. } => ObjKind::TaskItem,
+            ObjData::Table { .. } => ObjKind::Table,
             ObjData::ThematicBreak => ObjKind::ThematicBreak,
         }
     }
@@ -403,6 +451,24 @@ impl Obj {
             source_range: None,
         }
     }
+
+    /// A GFM pipe table. `aligns` gives per-column alignment; `header` and
+    /// each row in `rows` carry one cell per column.
+    pub fn table(aligns: Vec<Align>, header: Vec<Vec<Span>>, rows: Vec<Vec<Vec<Span>>>) -> Self {
+        Self {
+            id: ObjId::new(),
+            kind: ObjKind::Table,
+            parent: ObjId::DUMMY,
+            children: Vec::new(),
+            data: ObjData::Table {
+                aligns,
+                header,
+                rows,
+            },
+            edges: Vec::new(),
+            source_range: None,
+        }
+    }
 }
 
 impl ObjId {
@@ -415,8 +481,8 @@ impl ObjId {
 // ---- Text access (used by the editor and by future views) ---------------
 
 impl Obj {
-    /// The concatenated text of this object's spans. Empty for non-text
-    /// objects (`Page`, `Code`, `Image`).
+    /// The concatenated text of this object's editable content. Empty for
+    /// non-text objects (`Page`, `Image`, tables, rules).
     pub fn text(&self) -> String {
         let spans = match &self.data {
             ObjData::Heading { spans, .. }
@@ -424,6 +490,7 @@ impl Obj {
             | ObjData::Bullet { spans }
             | ObjData::Blockquote { spans }
             | ObjData::TaskItem { spans, .. } => spans,
+            ObjData::Code { body, .. } => return body.clone(),
             _ => return String::new(),
         };
         let mut s = String::new();
@@ -453,6 +520,11 @@ impl Obj {
             | ObjData::Bullet { spans }
             | ObjData::Blockquote { spans }
             | ObjData::TaskItem { spans, .. } => spans,
+            ObjData::Code { body, .. } => {
+                let byte = char_index_to_byte(body, offset);
+                body.insert_str(byte, text);
+                return;
+            }
             _ => return,
         };
         insert_into_spans(spans, offset, text);
@@ -471,6 +543,14 @@ impl Obj {
             | ObjData::Bullet { spans }
             | ObjData::Blockquote { spans }
             | ObjData::TaskItem { spans, .. } => spans,
+            ObjData::Code { body, .. } => {
+                let lo = char_index_to_byte(body, from);
+                let hi = char_index_to_byte(body, to);
+                if lo < hi && hi <= body.len() {
+                    body.replace_range(lo..hi, "");
+                }
+                return;
+            }
             _ => return,
         };
         delete_from_spans(spans, from, to);

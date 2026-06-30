@@ -8,7 +8,7 @@ design narrative, see [Architecture](../explanation/architecture.md).
 ```text
 wisp/
 ├── Cargo.toml              workspace + shared dependency versions
-├── .cargo/config.toml      FLUX_BUILD_DIR / LOOM_BUILD_DIR wiring
+├── .cargo/config.toml      FLUX/LENS/IRIS_BUILD_DIR wiring (shared ../optics/build)
 ├── crates/
 │   ├── wisp-md/            the Markdown stack: doc + edit + export (no GPU, no I/O)
 │   │   └── src/{lib,doc,edit,export}.rs
@@ -17,7 +17,7 @@ wisp/
 │   ├── wisp-render/        rendering layer over flux
 │   │   └── src/{lib,color,theme,text,image}.rs
 │   └── wisp-app/           the binary
-│       ├── build.rs        bakes the flux + loom rpath into the binary
+│       ├── build.rs        bakes the flux + lens + iris rpath into the binary
 │       └── src/{main,page,chrome,headless,window}.rs
 └── docs/                   documentation (this tree)
 ```
@@ -38,9 +38,9 @@ wisp/
 | `wisp-render::text` | `TextEngine`: `flux::text` shaping plus a per-frame arena |
 | `wisp-render::image` | `ImageCache`: decode and upload embedded images once |
 | `wisp-app::page` | The shared, caret-aware page painter |
-| `wisp-app::chrome` | The loom chrome: collapsible sidebar and settings page |
+| `wisp-app::chrome` | The lens chrome: collapsible sidebar and settings page |
 | `wisp-app::headless` | Offscreen render to a PNG |
-| `wisp-app::window` | Windowed app: weave device/swapchain, chrome, input, save shortcuts |
+| `wisp-app::window` | Windowed app: iris device/swapchain, chrome, input, save shortcuts |
 
 ## Design references
 
@@ -63,7 +63,7 @@ wisp/
   document model.
 - **The application** (windowing, input, frame loop, page layout) goes in
   `wisp-app`.
-- **flux / loom bindings** are not part of wisp; they live in those projects'
+- **flux / lens bindings** are not part of wisp; they live in those projects'
   own checkouts. See [How to Add a flux Binding](../how-to/add-a-flux-binding.md).
 - **Tests** live beside the code they cover; see [Testing](testing.md).
 - **Documentation** is routed by

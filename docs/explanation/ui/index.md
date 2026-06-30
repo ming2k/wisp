@@ -2,7 +2,7 @@
 
 How wisp's window is put together and why. The whole surface is the **chrome**
 — everything except the document the editor paints — built with
-[loom](../../reference/glossary.md) in immediate mode over the same flux
+[lens](../../reference/glossary.md) in immediate mode over the same flux
 canvas the page painter draws into. The split between chrome and the editor is
 the central design choice; the sibling pages expand each part of it.
 

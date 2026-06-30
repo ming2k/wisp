@@ -1,7 +1,7 @@
-//! Windowed app via weave.
+//! Windowed app via iris.
 //!
-//! weave owns the window, GPU device, event loop, IME protocol, system
-//! theme watching, and the AT-SPI a11y bridge. Each frame weave runs two
+//! iris owns the window, GPU device, event loop, IME protocol, system
+//! theme watching, and the AT-SPI a11y bridge. Each frame iris runs two
 //! closures:
 //!
 //! 1. **build** — inside an open `loom_begin/end` pair. wisp consumes the
@@ -11,7 +11,7 @@
 //!    `loom_render`. wisp draws the page with [`page::paint_note`] so it
 //!    lands under the chrome.
 //!
-//! This is the L3-owns-the-window shape the flux/loom/weave stack is
+//! This is the L3-owns-the-window shape the flux/lens/iris stack is
 //! designed for. The previous winit/ash implementation (3100+ lines) is
 //! preserved in git history; complex features (IME preedit display,
 //! scrollbar drag, find/replace bar, palette, context menu, settings page
@@ -24,7 +24,6 @@ use std::time::{Duration, Instant};
 
 use iris::{key, mods, Frame, Input, MouseButton, Rect, TextBuf};
 use wisp_core::{Aliases, Groups, Note, NoteId, Settings, StartupMode, Store};
-use wisp_md::Editor;
 use wisp_render::{flux, flux_text, ImageCache, TextEngine, Theme};
 
 use crate::chrome::{self, Action, NoteRow, PanelTab, SaveState, View};
@@ -41,22 +40,18 @@ const SCROLLBAR_THUMB_MIN_H: f32 = 28.0;
 const SCROLLBAR_MARGIN: f32 = 3.0;
 
 /// Everything the per-frame closures share. Held in `Rc<RefCell<App>>`
-/// because weave takes two separate closures (build + paint) that both
+/// because iris takes two separate closures (build + paint) that both
 /// need this state.
 pub struct App {
     store: Option<Store>,
     /// The note currently open in the editor: identity (id, timestamps) and
-    /// the body as last loaded / saved. The editor's live body lives in
-    /// `editor`; this `note.body` is updated only on save. Read the live
-    /// body via `editor.body()`, never via `note.body`.
+    /// the Markdown body as last loaded / saved. The editor's live truth
+    /// lives in `editor.doc()`; `note.body` is updated only on save.
     note: Note,
-    editor: Editor,
-    /// The note body parsed into the typed object graph IR (ADR-0009).
-    /// Kept in sync with the editor body: rebuilt on note load and on
-    /// save. The renderer still consumes the editor's body string today;
-    /// this field is the bridgehead for the M2 migration (the renderer
-    /// will eventually consume `page_view(&doc)` instead of re-parsing
-    /// the body line-by-line).
+    editor: wisp_doc::edit::Editor,
+    /// The note body as a typed object graph IR (ADR-0009), mirrored from
+    /// `editor.doc()` after edits so the paint closure can borrow it
+    /// without also borrowing the editor.
     doc: wisp_doc::Doc,
     /// The note body has unsaved edits.
     dirty: bool,
@@ -145,19 +140,15 @@ pub struct App {
     /// When the editor body last changed; drives the autosave debounce.
     last_edit_at: Option<Instant>,
     autosave_done_since_last_edit: bool,
-    /// The body string the Doc was last parsed from. When the editor body
-    /// changes, the Doc is rebuilt — so this tracks whether the cached Doc
-    /// is current.
-    parsed_for_body: String,
-    /// wisp's own theme follows the user preference (weave already tracks
+    /// wisp's own theme follows the user preference (iris already tracks
     /// the system colour scheme; if the user pinned a mode in settings,
     /// that overrides).
     dark: bool,
     /// Window size reported by the last build closure, logical pixels.
     display_size: (f32, f32),
-    /// Device-pixel ratio from the last frame. weave reports logical units;
+    /// Device-pixel ratio from the last frame. iris reports logical units;
     /// the canvas/content scale is what makes text crisp on HiDPI. TODO:
-    /// plumb from weave's surface info once exposed.
+    /// plumb from iris's surface info once exposed.
     #[allow(dead_code)]
     scale: f32,
     /// Long-lived text shaping context. Owns the per-frame arena and the
@@ -176,6 +167,9 @@ pub struct App {
     /// Active scrollbar drag: `(grab_offset_y)` — the y delta between the
     /// mouse and the thumb's top edge at drag start.
     scroll_drag: Option<f32>,
+    /// Active block-handle drag. Starts only from the quiet gutter, so body
+    /// drags continue to mean text selection.
+    block_drag: Option<BlockDrag>,
     /// Last mouse press (time + position + click count) for double/triple
     /// click detection.
     last_click: Option<(Instant, (f32, f32), u32)>,
@@ -184,7 +178,7 @@ pub struct App {
     /// `page::paint_note`. Cleared each frame before the snapshot is read.
     ime_preedit: Option<(String, Option<(usize, usize)>)>,
     /// Timestamp of the previous frame; used to compute dt for animations.
-    /// TODO: wire into caret blink / animation timing once weave exposes dt.
+    /// TODO: wire into caret blink / animation timing once iris exposes dt.
     #[allow(dead_code)]
     last_frame: Instant,
     /// Lazily-opened system clipboard. Re-opening per keystroke was slow
@@ -207,6 +201,11 @@ pub struct App {
     /// `true` on the first build frame so chrome can seed collapsing
     /// section defaults; chrome sets it `false` after seeding.
     first_frame: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BlockDrag {
+    obj: wisp_doc::ObjId,
 }
 
 impl App {
@@ -240,13 +239,13 @@ impl App {
                                     dirty = true;
                                 }
                             }
-                            let editor = Editor::new(note.body.clone());
+                            let editor = wisp_doc::edit::Editor::new(wisp_md::parse_md(&note.body));
                             (note, editor, dirty, false)
                         } else {
                             // Session id is stale (trashed / deleted); fall
                             // back to a fresh blank buffer.
                             let note = Note::new();
-                            let editor = Editor::new(&note.body);
+                            let editor = wisp_doc::edit::Editor::new(wisp_md::parse_md(&note.body));
                             (note, editor, false, true)
                         }
                     } else if matches!(settings.startup, StartupMode::LastNote) {
@@ -260,16 +259,16 @@ impl App {
                                     dirty = true;
                                 }
                             }
-                            let editor = Editor::new(note.body.clone());
+                            let editor = wisp_doc::edit::Editor::new(wisp_md::parse_md(&note.body));
                             (note, editor, dirty, false)
                         } else {
                             let note = Note::new();
-                            let editor = Editor::new(&note.body);
+                            let editor = wisp_doc::edit::Editor::new(wisp_md::parse_md(&note.body));
                             (note, editor, false, true)
                         }
                     } else {
                         let note = Note::new();
-                        let editor = Editor::new(&note.body);
+                        let editor = wisp_doc::edit::Editor::new(wisp_md::parse_md(&note.body));
                         (note, editor, false, true)
                     };
                     (
@@ -293,7 +292,7 @@ impl App {
                     let msg = format!("could not lock note store ({e}); notes won't be saved");
                     log::warn!("{msg}");
                     let note = Note::new();
-                    let editor = Editor::new(&note.body);
+                    let editor = wisp_doc::edit::Editor::new(wisp_md::parse_md(&note.body));
                     (
                         Some(store),
                         note,
@@ -309,7 +308,7 @@ impl App {
                 let msg = format!("could not open note store ({e}); editing in memory only");
                 log::warn!("{msg}");
                 let note = Note::new();
-                let editor = Editor::new(&note.body);
+                let editor = wisp_doc::edit::Editor::new(wisp_md::parse_md(&note.body));
                 (
                     None,
                     note,
@@ -351,7 +350,7 @@ impl App {
             .unwrap_or_default();
 
         let mut note_bodies = std::collections::HashMap::new();
-        note_bodies.insert(note.id, editor.body().to_string());
+        note_bodies.insert(note.id, editor.body().as_str().to_string());
 
         let dark = settings.is_dark(None);
 
@@ -397,7 +396,6 @@ impl App {
             caret_blink_next: Instant::now() + CARET_BLINK_PERIOD,
             last_edit_at: None,
             autosave_done_since_last_edit: false,
-            parsed_for_body: String::new(),
             dark,
             display_size: (960.0, 640.0),
             scale: 1.0,
@@ -407,6 +405,7 @@ impl App {
             drag_selecting: false,
             scroll_thumb: None,
             scroll_drag: None,
+            block_drag: None,
             last_click: None,
             ime_preedit: None,
             last_frame: Instant::now(),
@@ -426,6 +425,10 @@ impl App {
         }
     }
 
+    fn editor_markdown(&self) -> String {
+        wisp_md::serialize_md(self.editor.doc())
+    }
+
     /// Replace the note open in the editor. Stores `note` (for identity and
     /// save metadata) and resets the editor over a clone of its body. The
     /// editor's undo history is wiped — a fresh `Editor::new` starts empty.
@@ -434,7 +437,7 @@ impl App {
         let body = note.body.clone();
         self.note = note;
         self.doc = wisp_md::parse_md(&body);
-        self.editor = Editor::new(body);
+        self.editor = wisp_doc::edit::Editor::new(self.doc.clone());
     }
 
     fn flux_family(&self) -> wisp_render::Family {
@@ -482,12 +485,8 @@ impl App {
         }
         let id = self.note.id;
         let mut note_snapshot = self.note.clone();
-        note_snapshot.body = self.editor.body().to_string();
-        // Rebuild the IR from the editor body so the Doc stays in sync
-        // with what was saved. Today the Doc is a bridgehead (nothing
-        // renders from it yet); once the renderer migrates to page_view
-        // this line becomes a no-op (the Doc will already be current).
-        self.doc = wisp_md::parse_md(&note_snapshot.body);
+        note_snapshot.body = self.editor_markdown();
+        self.doc = self.editor.doc().clone();
         match store.save(&mut note_snapshot) {
             Ok(()) => {
                 self.dirty = false;
@@ -509,7 +508,8 @@ impl App {
     fn note_edit(&mut self) {
         self.dirty = true;
         let id = self.note.id;
-        let body = self.editor.body().to_string();
+        let plain_body = self.editor.body();
+        self.doc = self.editor.doc().clone();
 
         if self.editor_note_unsaved {
             // First edit of a brand-new note: persist immediately so it
@@ -518,7 +518,7 @@ impl App {
             // explicit save on Ctrl+S).
             if let Some(store) = self.store.as_ref() {
                 let mut note_snapshot = self.note.clone();
-                note_snapshot.body = body.clone();
+                note_snapshot.body = self.editor_markdown();
                 match store.save(&mut note_snapshot) {
                     Ok(()) => {
                         self.editor_note_unsaved = false;
@@ -537,7 +537,7 @@ impl App {
 
         self.last_edit_at = Some(Instant::now());
         self.autosave_done_since_last_edit = false;
-        self.note_bodies.insert(id, body);
+        self.note_bodies.insert(id, plain_body);
         // Reset caret blink so the bar stays visible while typing.
         self.caret_visible = true;
         self.caret_blink_next = Instant::now() + CARET_BLINK_PERIOD;
@@ -547,7 +547,7 @@ impl App {
         if let Some(t) = self.last_edit_at {
             if !self.autosave_done_since_last_edit && t.elapsed() > AUTOSAVE_DELAY {
                 if let Some(store) = self.store.as_ref() {
-                    let _ = store.save_draft(self.note.id, self.editor.body());
+                    let _ = store.save_draft(self.note.id, &self.editor_markdown());
                 }
                 self.autosave_done_since_last_edit = true;
             }
@@ -564,7 +564,7 @@ impl App {
         // Stash the current note's body if it has unsaved edits.
         let cur_id = self.note.id;
         if self.dirty {
-            self.stash.insert(cur_id, self.editor.body().to_string());
+            self.stash.insert(cur_id, self.editor_markdown());
         } else {
             self.stash.remove(&cur_id);
         }
@@ -854,7 +854,7 @@ impl App {
         if self.note.id == id {
             if self.dirty {
                 let mut note_snapshot = self.note.clone();
-                note_snapshot.body = self.editor.body().to_string();
+                note_snapshot.body = self.editor_markdown();
                 if let Err(e) = store.save(&mut note_snapshot) {
                     log::error!("could not save note {id} before trashing: {e}");
                     return;
@@ -926,7 +926,7 @@ impl App {
         // the user can return to it without losing in-flight work.
         let cur_id = self.note.id;
         if self.dirty {
-            self.stash.insert(cur_id, self.editor.body().to_string());
+            self.stash.insert(cur_id, self.editor_markdown());
         } else {
             self.stash.remove(&cur_id);
         }
@@ -1004,7 +1004,19 @@ impl App {
     }
 
     fn copy_selection(&mut self) {
-        let Some((lo, hi)) = self.editor.selection() else {
+        if let Some(doc) = self.editor.selected_blocks_doc() {
+            let text = wisp_md::serialize_md(&doc);
+            if !text.is_empty() {
+                let _ = self.with_clipboard(|c| {
+                    if let Err(e) = c.set_text(text) {
+                        log::warn!("could not copy to clipboard: {e}");
+                    }
+                });
+            }
+            return;
+        }
+
+        let Some((lo, hi)) = self.editor.selection_bytes() else {
             return;
         };
         let body = self.editor.body();
@@ -1024,10 +1036,8 @@ impl App {
     fn cut_selection(&mut self) {
         let had_selection = self.editor.selection().is_some();
         self.copy_selection();
-        if had_selection {
-            if self.editor.backspace() {
-                self.note_edit();
-            }
+        if had_selection && self.editor.backspace() {
+            self.note_edit();
         }
     }
 
@@ -1036,12 +1046,30 @@ impl App {
             .with_clipboard(|c| c.get_text().ok().filter(|t| !t.is_empty()))
             .flatten();
         if let Some(text) = pasted_text {
+            let doc = wisp_md::parse_md(&text);
+            if Self::should_paste_as_blocks(&text, &doc) {
+                if self.editor.insert_doc_blocks(doc) {
+                    self.note_edit();
+                }
+                return;
+            }
             if self.editor.insert(&text) {
                 self.note_edit();
             }
         }
         // TODO: image paste (arboard::Clipboard::get_image → re-encode to
         // PNG → Store::add_media → insert Markdown reference). Deferred.
+    }
+
+    fn should_paste_as_blocks(text: &str, doc: &wisp_doc::Doc) -> bool {
+        let children = doc.children(doc.root());
+        if children.is_empty() {
+            return false;
+        }
+        if children.len() > 1 || text.contains("\n\n") {
+            return true;
+        }
+        doc.get(children[0]).kind != wisp_doc::ObjKind::Paragraph
     }
 
     // ---- note-switcher palette (Ctrl+P) -----------------------------
@@ -1101,7 +1129,7 @@ impl App {
             return;
         }
         self.find.open();
-        if let Some((lo, hi)) = self.editor.selection() {
+        if let Some((lo, hi)) = self.editor.selection_bytes() {
             let body = self.editor.body();
             let lo = lo.min(body.len());
             let hi = hi.min(body.len());
@@ -1113,7 +1141,7 @@ impl App {
             }
         }
         self.find_field = chrome::FindField::Query;
-        self.find.recompute(self.editor.body());
+        self.find.recompute(self.editor.body().as_str());
         self.snap_find_to_caret();
     }
 
@@ -1128,12 +1156,12 @@ impl App {
             self.find.next()
         };
         if let Some((lo, hi)) = m {
-            self.editor.select_range(lo, hi);
+            self.editor.select_range_bytes(lo, hi);
         }
     }
 
     fn snap_find_to_caret(&mut self) {
-        let caret = self.editor.caret();
+        let caret = self.editor.caret_bytes();
         let idx = self
             .find
             .matches
@@ -1151,13 +1179,13 @@ impl App {
         let Some(&(lo, hi)) = self.find.matches.get(idx) else {
             return;
         };
-        self.editor.select_range(lo, hi);
+        self.editor.select_range_bytes(lo, hi);
         let replacement = self.find.replace.clone();
         if self.editor.backspace() {
             self.editor.insert(&replacement);
             self.note_edit();
         }
-        self.find.recompute(self.editor.body());
+        self.find.recompute(self.editor.body().as_str());
         self.snap_find_to_caret();
     }
 
@@ -1168,19 +1196,19 @@ impl App {
         let replacement = self.find.replace.clone();
         let matches: Vec<(usize, usize)> = self.find.matches.clone();
         for (lo, hi) in matches.into_iter().rev() {
-            self.editor.select_range(lo, hi);
+            self.editor.select_range_bytes(lo, hi);
             if self.editor.backspace() {
                 self.editor.insert(&replacement);
             }
         }
         self.note_edit();
-        self.find.recompute(self.editor.body());
+        self.find.recompute(self.editor.body().as_str());
         self.snap_find_to_caret();
     }
 
     /// Consume a per-frame [`Input`] snapshot: route keyboard / scroll /
     /// mouse to the Editor and chrome state. This is the single point
-    /// where wisp reads weave's input.
+    /// where wisp reads iris's input.
     fn consume_input(&mut self, input: &Input) {
         let raw = input.as_raw();
         let m = raw.mods;
@@ -1278,13 +1306,14 @@ impl App {
             self.handle_editor_mouse(input, shift, now);
         } else {
             // Cursor left the editor (or read-only preview): cancel any
-            // in-flight drag-select.
+            // in-flight editor drags.
             self.drag_selecting = false;
+            self.block_drag = None;
         }
 
         // ---- Keyboard dispatch by focus -------------------------------
         // Order matters: palette > find > context-menu(alias edit) >
-        // sidebar search (loom textfield owns it) > editor.
+        // sidebar search (lens textfield owns it) > editor.
         if self.palette.open {
             for i in 0..raw.key_count as usize {
                 let ke = &raw.keys[i];
@@ -1313,13 +1342,13 @@ impl App {
             && self.sidebar_expanded
             && self.sidebar_search.is_focused()
         {
-            // loom's textfield consumes the keystrokes via the same input
-            // snapshot; nothing for the host to do beyond what loom did.
+            // lens's textfield consumes the keystrokes via the same input
+            // snapshot; nothing for the host to do beyond what lens did.
             // Just mirror the live buffer into the search state.
             self.sidebar_search.query = self.sidebar_search_buf.as_str().to_string();
         } else if self.group_edit_focused {
             // The favorites-panel "new group" textfield owns keystrokes
-            // (loom handles them via the input snapshot). The host commits
+            // (lens handles them via the input snapshot). The host commits
             // the name when the user clicks +.
         } else if self.view == View::Editor && !self.viewing_trash {
             self.handle_editor_keys(input, ctrl, shift);
@@ -1342,7 +1371,7 @@ impl App {
         }
 
         // Caret moved? Reset its blink so the bar stays visible.
-        let caret = self.editor.caret();
+        let caret = self.editor.caret_bytes();
         if caret != self.last_caret {
             self.last_caret = caret;
             self.caret_visible = true;
@@ -1400,7 +1429,35 @@ impl App {
 
                 let local_x = raw.cursor.x - sidebar_w - x_off;
                 let local_y = raw.cursor.y;
-                if let Some(byte) = self.editor_hit_test(local_x, local_y, page_w) {
+                if let Some(task) = self.editor_task_checkbox_hit(local_x, local_y, page_w) {
+                    if self.editor.toggle_task_checked(task) {
+                        self.drag_selecting = false;
+                        self.block_drag = None;
+                        self.caret_visible = true;
+                        self.caret_blink_next = now + CARET_BLINK_PERIOD;
+                        self.note_edit();
+                    }
+                } else if let Some(block) = self.editor_block_gutter_hit(local_x, local_y, page_w) {
+                    if shift {
+                        let anchor = self.editor.anchor().map(|pos| pos.obj).unwrap_or_else(|| {
+                            self.editor
+                                .selection()
+                                .map(|range| range.from.obj)
+                                .unwrap_or(self.editor.caret().obj)
+                        });
+                        if self.editor.select_blocks_between(anchor, block) {
+                            self.drag_selecting = false;
+                            self.block_drag = None;
+                            self.caret_visible = true;
+                            self.caret_blink_next = now + CARET_BLINK_PERIOD;
+                        }
+                    } else if self.editor.select_blocks_between(block, block) {
+                        self.drag_selecting = false;
+                        self.block_drag = Some(BlockDrag { obj: block });
+                        self.caret_visible = true;
+                        self.caret_blink_next = now + CARET_BLINK_PERIOD;
+                    }
+                } else if let Some(byte) = self.editor_hit_test(local_x, local_y, page_w) {
                     match count {
                         2 => {
                             // Double-click selects the whole word. Do NOT
@@ -1439,6 +1496,8 @@ impl App {
             }
         }
         if raw.mouse_released[MouseButton::Left as usize] {
+            let local_y = raw.cursor.y;
+            self.finish_block_drag(local_y, page_w);
             self.drag_selecting = false;
             self.scroll_drag = None;
         }
@@ -1450,6 +1509,21 @@ impl App {
             if let Some(byte) = self.editor_hit_test(local_x, local_y, page_w) {
                 self.editor.set_caret_extending(byte);
             }
+        }
+    }
+
+    fn finish_block_drag(&mut self, local_y: f32, page_w: f32) {
+        let Some(drag) = self.block_drag.take() else {
+            return;
+        };
+        let Some(drop) = self.editor_drop_indicator(local_y, page_w) else {
+            return;
+        };
+        if self
+            .editor
+            .move_block_to_drop_target(drag.obj, drop.target, drop.after)
+        {
+            self.note_edit();
         }
     }
 
@@ -1478,7 +1552,12 @@ impl App {
     /// Hit-test `(local_x, local_y)` (editor-local logical px) against the
     /// current page layout; returns the source byte offset of the glyph
     /// boundary nearest that point.
-    fn editor_hit_test(&self, local_x: f32, local_y: f32, page_w: f32) -> Option<usize> {
+    fn editor_hit_test(
+        &self,
+        local_x: f32,
+        local_y: f32,
+        page_w: f32,
+    ) -> Option<wisp_doc::edit::ObjPos> {
         let engine = self.engine.as_ref()?;
         let theme = self.theme();
         let layout = page::Layout {
@@ -1492,7 +1571,6 @@ impl App {
             engine,
             theme,
             &self.doc,
-            self.editor.body(),
             Some(self.editor.caret()),
             &self.images,
             local_x,
@@ -1501,6 +1579,86 @@ impl App {
             self.scroll_y,
             &layout,
         ))
+    }
+
+    /// Hit-test the quiet left gutter for block-level selection. This stays
+    /// separate from text hit-testing so regular page clicks keep acting like
+    /// a continuous editor.
+    fn editor_block_gutter_hit(
+        &self,
+        local_x: f32,
+        local_y: f32,
+        page_w: f32,
+    ) -> Option<wisp_doc::ObjId> {
+        let engine = self.engine.as_ref()?;
+        let theme = self.theme();
+        let layout = page::Layout {
+            body_px: self.settings.font_size,
+            line_mult: self.settings.line_height,
+            code_line_numbers: self.settings.code_line_numbers,
+            show_invisibles: self.settings.show_invisibles,
+            source_mode: self.settings.source_mode,
+        };
+        page::hit_test_block_gutter(
+            engine,
+            theme,
+            &self.doc,
+            &self.images,
+            local_x,
+            local_y,
+            page_w,
+            self.scroll_y,
+            &layout,
+        )
+    }
+
+    fn editor_task_checkbox_hit(
+        &self,
+        local_x: f32,
+        local_y: f32,
+        page_w: f32,
+    ) -> Option<wisp_doc::ObjId> {
+        let engine = self.engine.as_ref()?;
+        let theme = self.theme();
+        let layout = page::Layout {
+            body_px: self.settings.font_size,
+            line_mult: self.settings.line_height,
+            code_line_numbers: self.settings.code_line_numbers,
+            show_invisibles: self.settings.show_invisibles,
+            source_mode: self.settings.source_mode,
+        };
+        page::hit_test_task_checkbox(
+            engine,
+            theme,
+            &self.doc,
+            &self.images,
+            local_x,
+            local_y,
+            page_w,
+            self.scroll_y,
+            &layout,
+        )
+    }
+
+    fn editor_drop_indicator(&self, local_y: f32, page_w: f32) -> Option<page::DropIndicator> {
+        let engine = self.engine.as_ref()?;
+        let theme = self.theme();
+        let layout = page::Layout {
+            body_px: self.settings.font_size,
+            line_mult: self.settings.line_height,
+            code_line_numbers: self.settings.code_line_numbers,
+            show_invisibles: self.settings.show_invisibles,
+            source_mode: self.settings.source_mode,
+        };
+        page::drop_indicator_at_y(
+            engine,
+            theme,
+            self.editor.doc(),
+            &self.images,
+            local_y + self.scroll_y,
+            page_w,
+            &layout,
+        )
     }
 
     /// Move the caret one **visual** line up (`direction == -1`) or down
@@ -1593,7 +1751,7 @@ impl App {
                 self.goal_x = None;
             }
             match ke.key {
-                // Ctrl+letter shortcuts. weave's xkb path delivers the
+                // Ctrl+letter shortcuts. iris's xkb path delivers the
                 // keysym directly: Ctrl+S (no Shift) gives XKB_KEY_s =
                 // lowercase 115, NOT uppercase 'S' = 83. Match lowercase.
                 k if ctrl && k == 's' as i32 => self.save_current(),
@@ -1606,13 +1764,17 @@ impl App {
                 }
                 k if ctrl && k == 'z' as i32 => {
                     if shift {
-                        self.editor.redo();
-                    } else {
-                        self.editor.undo();
+                        if self.editor.redo() {
+                            self.note_edit();
+                        }
+                    } else if self.editor.undo() {
+                        self.note_edit();
                     }
                 }
                 k if ctrl && k == 'y' as i32 => {
-                    self.editor.redo();
+                    if self.editor.redo() {
+                        self.note_edit();
+                    }
                 }
                 k if ctrl && k == 'a' as i32 => self.editor.select_all(),
                 k if ctrl && k == 'c' as i32 => self.copy_selection(),
@@ -1653,6 +1815,10 @@ impl App {
                         if self.editor.exit_code_block() || self.editor.newline() {
                             self.note_edit();
                         }
+                    } else if shift {
+                        if self.editor.soft_break() {
+                            self.note_edit();
+                        }
                     } else if self.editor.newline() {
                         self.note_edit();
                     }
@@ -1688,10 +1854,22 @@ impl App {
                     }
                 }
                 k if k == key::UP => {
-                    self.move_visual_line(-1, shift);
+                    if ctrl && shift {
+                        if self.editor.move_current_block_up() {
+                            self.note_edit();
+                        }
+                    } else {
+                        self.move_visual_line(-1, shift);
+                    }
                 }
                 k if k == key::DOWN => {
-                    self.move_visual_line(1, shift);
+                    if ctrl && shift {
+                        if self.editor.move_current_block_down() {
+                            self.note_edit();
+                        }
+                    } else {
+                        self.move_visual_line(1, shift);
+                    }
                 }
                 k if k == key::HOME => {
                     if shift {
@@ -1771,7 +1949,7 @@ impl App {
                 };
                 buf.pop();
                 if matches!(self.find_field, chrome::FindField::Query) {
-                    self.find.recompute(self.editor.body());
+                    self.find.recompute(self.editor.body().as_str());
                     self.snap_find_to_caret();
                 }
             }
@@ -1784,7 +1962,7 @@ impl App {
                         };
                         buf.push_str(t);
                         if matches!(self.find_field, chrome::FindField::Query) {
-                            self.find.recompute(self.editor.body());
+                            self.find.recompute(self.editor.body().as_str());
                             self.snap_find_to_caret();
                         }
                     }
@@ -1851,7 +2029,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 SaveState::Saved
             };
-            let (words, chars) = count_words_and_chars(app.editor.body());
+            let (words, chars) = count_words_and_chars(app.editor.body().as_str());
             // The current note is highlighted in the list. A brand-new
             // unsaved buffer has no list entry yet, so don't highlight
             // anything in that case (it would never match a row).
@@ -1881,8 +2059,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 // settings page is open; otherwise the snapshot edits flow
                 // back into the live settings.
                 let mut settings_live = app_ref.settings;
-                let settings: &mut Settings = if app_ref.settings_draft.is_some() {
-                    app_ref.settings_draft.as_mut().unwrap()
+                let settings: &mut Settings = if let Some(draft) = &mut app_ref.settings_draft {
+                    draft
                 } else {
                     // No draft: borrow the live settings as the working copy.
                     // ChromeState borrows `&mut Settings`, so we give it a
@@ -1961,8 +2139,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
             // Pick the cursor the compositor should show next frame. wisp
             // wants an I-beam over the editor's text area (matching the
-            // editing affordance) and over loom's textfields; everything
-            // else is the default arrow. weave owns the actual cursor
+            // editing affordance) and over lens's textfields; everything
+            // else is the default arrow. iris owns the actual cursor
             // surface — wisp just tells it which themed cursor to load.
             let cursor = if app.view == View::Editor
                 && !app.palette.open
@@ -1974,7 +2152,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 // focus): I-beam.
                 iris::Cursor::Text
             } else if cursor_over_text {
-                // loom flagged a textfield under the cursor in this build.
+                // lens flagged a textfield under the cursor in this build.
                 iris::Cursor::Text
             } else {
                 iris::Cursor::Default
@@ -1988,7 +2166,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         move |host: iris::PaintHost| {
             let mut app = app.borrow_mut();
             // Only paint the page in the editor view; the chrome owns the
-            // surface in Settings (and weave clears to theme bg anyway).
+            // surface in Settings (and iris clears to theme bg anyway).
             if app.view != View::Editor {
                 return;
             }
@@ -1998,7 +2176,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             let full_w = (w - sidebar_w).max(1.0);
             let (page_w, x_off) = app.editor_column(full_w);
             let scroll_y = app.scroll_y;
-            let body = app.editor.body().to_string();
             let caret = if app.palette.open || app.find.open {
                 None
             } else {
@@ -2021,23 +2198,23 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Vec::new()
             };
             let viewport_h = (h - chrome::STATUS_BAR_H).max(1.0);
-            // The device-pixel ratio weave reports (Wayland buffer_scale).
+            // The device-pixel ratio iris reports (Wayland buffer_scale).
             // We apply it to both the canvas CTM (so logical→device maps
             // correctly for the page geometry) and the text engine (so
             // glyphs rasterise at the device resolution, not blurry-half).
-            // loom applies the same scale to its chrome internally; we
+            // lens applies the same scale to its chrome internally; we
             // must not also scale the chrome portion.
             let scale = host.scale().max(0.1);
 
-            // Lazily create the TextEngine once, borrowing weave's device.
+            // Lazily create the TextEngine once, borrowing iris's device.
             // wisp must NOT open its own flux::Device — two devices in one
-            // process is unsupported and crashes (the original weave port
+            // process is unsupported and crashes (the original iris port
             // hit this segfault; see ADR-0007).
             if app.engine.is_none() {
                 let device_ptr = host.device() as *mut flux::sys::flux_device;
                 let device = BorrowedDevice(device_ptr);
                 let borrowed_device = unsafe { device.as_flux_device() };
-                match TextEngine::new(&*borrowed_device) {
+                match TextEngine::new(&borrowed_device) {
                     Ok(e) => app.engine = Some(e),
                     Err(e) => {
                         log::error!("TextEngine init failed: {e}");
@@ -2046,19 +2223,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
 
-            // Pre-load any newly-referenced images before drawing. The
-            // block parse is memoized on the body so a redraw without body
-            // changes (mouse moves, hover) doesn't re-parse. Without this
-            // step, page::paint_note's `images` lookups all miss and image
-            // blocks draw as alt-text only.
-            //
-            // Done before borrowing `engine` (which would otherwise lock
-            // `app` immutably for the rest of the closure).
-            let body_changed = app.parsed_for_body != body;
-            if body_changed {
-                app.parsed_for_body = body.clone();
-                app.doc = wisp_md::parse_md(&app.parsed_for_body);
-            }
+            // Pre-load any newly-referenced images before drawing. The Doc
+            // is the editor truth; edits mirror it into `app.doc` in
+            // `note_edit`, so paint must not reparse the plain text view.
             if app.store.is_some() {
                 let device_ptr = host.device() as *mut flux::sys::flux_device;
                 let device = BorrowedDevice(device_ptr);
@@ -2082,7 +2249,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let bytes_opt: Option<Vec<u8>> =
                         app.store.as_ref().and_then(|s| s.read_media(src).ok());
                     if let Some(bytes) = bytes_opt {
-                        let _ = app.images.load(&*borrowed_device, src, &bytes);
+                        let _ = app.images.load(&borrowed_device, src, &bytes);
                     }
                 }
             }
@@ -2129,12 +2296,30 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         caret: *caret_range,
                     });
                 let canvas_handle = canvas.as_flux_canvas();
+                let hovered_block = {
+                    let local_x = app.cursor.0 - sidebar_w - x_off;
+                    let local_y = app.cursor.1;
+                    page::hit_test_block_gutter(
+                        engine, theme, &app.doc, images, local_x, local_y, page_w, scroll_y,
+                        &layout,
+                    )
+                };
+                let drop_indicator = app.block_drag.and_then(|_| {
+                    page::drop_indicator_at_y(
+                        engine,
+                        theme,
+                        &app.doc,
+                        images,
+                        app.cursor.1 + scroll_y,
+                        page_w,
+                        &layout,
+                    )
+                });
                 let metrics = page::paint_note(
-                    &*canvas_handle,
+                    &canvas_handle,
                     engine,
                     theme,
                     &app.doc,
-                    &body,
                     caret,
                     selection,
                     preedit,
@@ -2143,6 +2328,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     page_w,
                     scroll_y,
                     &layout,
+                    hovered_block,
+                    drop_indicator,
                     app.caret_visible,
                 );
 
@@ -2170,7 +2357,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let max_scroll = (metrics.content_height + page::MARGIN - viewport_h).max(0.0);
                 app.scroll_y = app.scroll_y.clamp(0.0, max_scroll);
                 app.scroll_thumb = paint_scrollbar(
-                    &*canvas_handle,
+                    &canvas_handle,
                     theme,
                     full_w,
                     viewport_h,
@@ -2187,16 +2374,16 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Helpers /////////////////////////////////////////////////////////////
+// Helpers /////////////////////////////////////////////////////////////
 
-/// A borrowed `flux_canvas*` that weave hands to the paint closure. wisp
-/// does not own this canvas (weave does), so this is a private newtype
+/// A borrowed `flux_canvas*` that iris hands to the paint closure. wisp
+/// does not own this canvas (iris does), so this is a private newtype
 /// with a small adapter rather than a re-export of `flux::Canvas`.
 struct BorrowedCanvas(*mut flux::sys::flux_canvas);
 
 impl BorrowedCanvas {
     /// Fabricate a temporary `flux::Canvas` from the borrowed pointer,
-    /// wrapped in `ManuallyDrop` so the temporary never destroys weave's
+    /// wrapped in `ManuallyDrop` so the temporary never destroys iris's
     /// canvas (the RAII Drop would call `flux_canvas_destroy`). The
     /// caller dereferences the ManuallyDrop to get `&flux::Canvas` for
     /// `page::paint_note` etc.
@@ -2223,8 +2410,8 @@ impl BorrowedCanvas {
     }
 }
 
-/// A borrowed `flux_device*` that weave hands to the paint closure.
-/// Sound as long as the `BorrowedDevice` is alive — weave keeps the
+/// A borrowed `flux_device*` that iris hands to the paint closure.
+/// Sound as long as the `BorrowedDevice` is alive — iris keeps the
 /// device alive for the whole `Application::run`.
 struct BorrowedDevice(*mut flux::sys::flux_device);
 
@@ -2233,7 +2420,7 @@ impl BorrowedDevice {
     /// pointer. `flux::Device` is an RAII handle whose Drop impl calls
     /// `flux_device_release` — to keep the borrow sound, we wrap it in
     /// `ManuallyDrop` so the temporary never releases the underlying
-    /// refcount (weave owns it).
+    /// refcount (iris owns it).
     ///
     /// SAFETY: the caller must guarantee `self.0` is a live
     /// `flux_device*` that outlives the returned reference.

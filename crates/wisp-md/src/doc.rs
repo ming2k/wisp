@@ -306,6 +306,12 @@ fn to_doc_spans(text: &str) -> Vec<wisp_doc::Span> {
             if s.bold {
                 marks.push(wisp_doc::Mark::Bold);
             }
+            if s.italic {
+                marks.push(wisp_doc::Mark::Italic);
+            }
+            if s.strike {
+                marks.push(wisp_doc::Mark::Strikethrough);
+            }
             if s.code {
                 marks.push(wisp_doc::Mark::Code);
             }
@@ -377,6 +383,7 @@ fn project_to_blocks(doc: &wisp_doc::Doc) -> Vec<Block> {
                 text: spans_to_markup(spans),
             }),
             wisp_doc::ObjData::ThematicBreak => out.push(Block::ThematicBreak),
+            wisp_doc::ObjData::Table { .. } => {}
             // The root Page container is never a child of itself in
             // practice; skip defensively if it ever is.
             wisp_doc::ObjData::Page { .. } => {}
@@ -433,6 +440,11 @@ fn emit_span_markup(out: &mut String, span: &wisp_doc::Span) {
             out.push_str("](");
             out.push_str(target);
             out.push(')');
+        }
+        Some(wisp_doc::Mark::Strikethrough) => {
+            out.push_str("~~");
+            out.push_str(&span.text);
+            out.push_str("~~");
         }
         None => out.push_str(&span.text),
     }
@@ -517,6 +529,39 @@ fn serialize_obj(out: &mut String, obj: &wisp_doc::Obj) {
             out.push_str(&spans_to_markup(spans));
         }
         ObjData::ThematicBreak => out.push_str("---"),
+        ObjData::Table {
+            aligns,
+            header,
+            rows,
+        } => {
+            if aligns.is_empty() {
+                return;
+            }
+            let write_row = |out: &mut String, row: &[Vec<wisp_doc::Span>]| {
+                out.push('|');
+                for cell in row {
+                    out.push(' ');
+                    out.push_str(&spans_to_markup(cell));
+                    out.push_str(" |");
+                }
+                out.push('\n');
+            };
+            write_row(out, header);
+            out.push('|');
+            for align in aligns {
+                match align {
+                    wisp_doc::Align::None => out.push_str("---|"),
+                    wisp_doc::Align::Left => out.push_str(":---|"),
+                    wisp_doc::Align::Center => out.push_str(":---:|"),
+                    wisp_doc::Align::Right => out.push_str("---:|"),
+                }
+            }
+            out.push('\n');
+            for row in rows {
+                write_row(out, row);
+            }
+            out.pop(); // remove trailing newline
+        }
     }
 }
 
@@ -548,6 +593,8 @@ fn longest_backtick_run(s: &str) -> usize {
 pub struct Span {
     pub text: String,
     pub bold: bool,
+    pub italic: bool,
+    pub strike: bool,
     pub code: bool,
     /// When set, this span is a wikilink (`[[target]]`) and the renderer
     /// should draw it as a link (accent colour + underline). `text` is the
@@ -562,6 +609,8 @@ impl Span {
         Span {
             text: text.into(),
             bold: false,
+            italic: false,
+            strike: false,
             code: false,
             link: None,
         }
@@ -577,14 +626,23 @@ pub fn inline_spans(line: &str) -> Vec<Span> {
     let mut spans: Vec<Span> = Vec::new();
     let mut buf = String::new();
     let mut bold = false;
+    let mut italic = false;
+    let mut strike = false;
     let mut code = false;
     let mut i = 0;
 
-    let push = |spans: &mut Vec<Span>, buf: &mut String, bold: bool, code: bool| {
+    let push = |spans: &mut Vec<Span>,
+                buf: &mut String,
+                bold: bool,
+                italic: bool,
+                strike: bool,
+                code: bool| {
         if !buf.is_empty() {
             spans.push(Span {
                 text: std::mem::take(buf),
                 bold,
+                italic,
+                strike,
                 code,
                 link: None,
             });
@@ -593,16 +651,16 @@ pub fn inline_spans(line: &str) -> Vec<Span> {
 
     while i < bytes.len() {
         // Code spans take precedence and contain no other markup.
-        if bytes[i] == b'`' && !bold {
+        if bytes[i] == b'`' && !bold && !italic && !strike {
             if code {
-                push(&mut spans, &mut buf, bold, true);
+                push(&mut spans, &mut buf, bold, italic, strike, true);
                 code = false;
                 i += 1;
                 continue;
             } else if let Some(close) = find_byte(bytes, i + 1, b'`') {
-                push(&mut spans, &mut buf, bold, code);
+                push(&mut spans, &mut buf, bold, italic, strike, code);
                 buf.push_str(&line[i + 1..close]);
-                push(&mut spans, &mut buf, false, true);
+                push(&mut spans, &mut buf, false, false, false, true);
                 i = close + 1;
                 continue;
             }
@@ -616,10 +674,12 @@ pub fn inline_spans(line: &str) -> Vec<Span> {
                 // Reject empty targets and targets with newlines (wikilinks
                 // are single-line by construction).
                 if !target.is_empty() && !target.contains('\n') {
-                    push(&mut spans, &mut buf, bold, code);
+                    push(&mut spans, &mut buf, bold, italic, strike, code);
                     spans.push(Span {
                         text: target.to_string(),
                         bold,
+                        italic,
+                        strike,
                         code: false,
                         link: Some(target.to_string()),
                     });
@@ -628,16 +688,42 @@ pub fn inline_spans(line: &str) -> Vec<Span> {
                 }
             }
         }
+        if !code && i + 1 < bytes.len() && bytes[i] == b'~' && bytes[i + 1] == b'~' {
+            if strike {
+                push(&mut spans, &mut buf, bold, italic, true, code);
+                strike = false;
+                i += 2;
+                continue;
+            } else if has_closing_double_tilde(bytes, i + 2) {
+                push(&mut spans, &mut buf, bold, italic, strike, code);
+                strike = true;
+                i += 2;
+                continue;
+            }
+        }
         if !code && i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'*' {
             if bold {
-                push(&mut spans, &mut buf, true, code);
+                push(&mut spans, &mut buf, true, italic, strike, code);
                 bold = false;
                 i += 2;
                 continue;
             } else if has_closing_double_star(bytes, i + 2) {
-                push(&mut spans, &mut buf, bold, code);
+                push(&mut spans, &mut buf, bold, italic, strike, code);
                 bold = true;
                 i += 2;
+                continue;
+            }
+        }
+        if !code && bytes[i] == b'*' && (i == 0 || bytes[i - 1] != b'*') {
+            if italic {
+                push(&mut spans, &mut buf, bold, true, strike, code);
+                italic = false;
+                i += 1;
+                continue;
+            } else if has_closing_single_star(bytes, i + 1) {
+                push(&mut spans, &mut buf, bold, italic, strike, code);
+                italic = true;
+                i += 1;
                 continue;
             }
         }
@@ -646,7 +732,7 @@ pub fn inline_spans(line: &str) -> Vec<Span> {
         buf.push_str(&line[i..i + ch_len]);
         i += ch_len;
     }
-    push(&mut spans, &mut buf, bold, code);
+    push(&mut spans, &mut buf, bold, italic, strike, code);
     spans
 }
 
@@ -719,6 +805,31 @@ fn has_closing_double_star(bytes: &[u8], from: usize) -> bool {
     let mut j = from;
     while j + 1 < bytes.len() {
         if bytes[j] == b'*' && bytes[j + 1] == b'*' {
+            return true;
+        }
+        j += 1;
+    }
+    false
+}
+
+fn has_closing_double_tilde(bytes: &[u8], from: usize) -> bool {
+    let mut j = from;
+    while j + 1 < bytes.len() {
+        if bytes[j] == b'~' && bytes[j + 1] == b'~' {
+            return true;
+        }
+        j += 1;
+    }
+    false
+}
+
+fn has_closing_single_star(bytes: &[u8], from: usize) -> bool {
+    let mut j = from;
+    while j < bytes.len() {
+        if bytes[j] == b'*'
+            && (j == 0 || bytes[j - 1] != b'*')
+            && (j + 1 == bytes.len() || bytes[j + 1] != b'*')
+        {
             return true;
         }
         j += 1;
@@ -819,7 +930,10 @@ fn task_item(line: &str) -> Option<(String, bool)> {
     }
     let rest = chars.as_str();
     let rest = rest.strip_prefix(' ')?;
-    if let Some(after) = rest.strip_prefix("[ ] ").or_else(|| rest.strip_prefix("[ ]\t")) {
+    if let Some(after) = rest
+        .strip_prefix("[ ] ")
+        .or_else(|| rest.strip_prefix("[ ]\t"))
+    {
         return Some((after.trim_start().to_string(), false));
     }
     for prefix in ["[x] ", "[X] ", "[x]\t", "[X]\t"] {
@@ -1016,7 +1130,10 @@ mod tests {
         assert_eq!(obj.kind, wisp_doc::ObjKind::TaskItem);
         // A plain bullet still parses as a Bullet.
         let doc2 = parse_md("- plain bullet");
-        assert_eq!(doc2.get(doc2.children(doc2.root())[0]).kind, wisp_doc::ObjKind::Bullet);
+        assert_eq!(
+            doc2.get(doc2.children(doc2.root())[0]).kind,
+            wisp_doc::ObjKind::Bullet
+        );
     }
 
     #[test]
@@ -1032,6 +1149,18 @@ mod tests {
                 other => panic!("expected TaskItem for {src:?}, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn serialize_md_preserves_selected_block_doc_structure() {
+        let doc = parse_md("# Title\n\n- [x] done\n\n```rust\nfn main() {}\n```");
+        let kids = doc.children(doc.root()).to_vec();
+        let mut editor = wisp_doc::edit::Editor::new(doc);
+
+        assert!(editor.select_blocks_between(kids[0], kids[1]));
+
+        let selected = editor.selected_blocks_doc().expect("full block selection");
+        assert_eq!(serialize_md(&selected), "# Title\n\n- [x] done");
     }
 
     #[test]
@@ -1099,7 +1228,10 @@ mod tests {
         // And the serialize output uses the canonical markers.
         let out = serialize_md(&parse_md("> q\n\n---"));
         assert!(out.contains("> q"), "blockquote marker: {out:?}");
-        assert!(out.contains("\n---\n") || out.ends_with("---"), "hr marker: {out:?}");
+        assert!(
+            out.contains("\n---\n") || out.ends_with("---"),
+            "hr marker: {out:?}"
+        );
     }
 
     #[test]
@@ -1398,6 +1530,7 @@ mod tests {
                             wisp_doc::Mark::Wikilink { target } => format!("wiki:{target}"),
                             wisp_doc::Mark::Italic => "italic".into(),
                             wisp_doc::Mark::Link { target } => format!("link:{target}"),
+                            wisp_doc::Mark::Strikethrough => "strike".into(),
                         })
                         .collect();
                     out.push((span.text.clone(), mark_names));
@@ -1411,6 +1544,8 @@ mod tests {
         Span {
             text: text.into(),
             bold,
+            italic: false,
+            strike: false,
             code,
             link: None,
         }
@@ -1419,6 +1554,8 @@ mod tests {
         Span {
             text: target.into(),
             bold: false,
+            italic: false,
+            strike: false,
             code: false,
             link: Some(target.into()),
         }

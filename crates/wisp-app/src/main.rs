@@ -9,13 +9,13 @@ mod cli;
 mod export;
 mod headless;
 mod page;
+#[allow(dead_code)]
 mod syntax;
 mod window;
 
 use std::path::Path;
 
 use wisp_core::{Note, Store};
-use wisp_md::Editor;
 use wisp_render::flux;
 
 /// Install a panic hook that writes a crash log into the wisp config dir and
@@ -81,7 +81,8 @@ fn main() {
             }
         }
         cli::Command::PngSample(out) => {
-            let editor = Editor::new(page::SAMPLE);
+            let doc = wisp_md::parse_md(page::SAMPLE);
+            let editor = wisp_doc::edit::Editor::new(doc);
             if let Err(e) = headless::render_to_png(&editor, &[], &out) {
                 log::error!("render failed: {e}");
                 std::process::exit(1);
@@ -166,7 +167,8 @@ fn render_media_demo(out: &std::path::Path) -> Result<(), Box<dyn std::error::Er
          Notes are **managed for you**; the image lives in the store next to \
          this note, content-addressed so duplicates dedupe."
     );
-    let editor = Editor::new(body);
+    let doc = wisp_md::parse_md(&body);
+    let editor = wisp_doc::edit::Editor::new(doc);
     let media = vec![(reference.clone(), store.read_media(&reference)?)];
     headless::render_to_png(&editor, &media, out)
 }
@@ -211,20 +213,25 @@ fn render_sel_png(
     engine.frame_reset();
     canvas.begin(&frame, Some(theme.background.to_flux()))?;
     let doc = wisp_md::parse_md(body);
+    let mut editor = wisp_doc::edit::Editor::new(doc);
+    if let Some((lo, hi)) = selection {
+        editor.select_range_bytes(lo, hi);
+    }
     page::paint_note(
         &canvas,
         &engine,
         theme,
-        &doc,
-        body,
+        editor.doc(),
         None,
-        selection,
+        editor.selection(),
         None,
         &[],
         &images,
         1000.0,
         0.0,
         &page::Layout::DEFAULT,
+        None,
+        None,
         true,
     );
     canvas.end();

@@ -19,42 +19,33 @@ stack (a sibling checkout at `../optics`), so it needs both toolchains.
 | FreeType, HarfBuzz, Fontconfig, FriBidi | any recent | flux text shaping |
 | Wayland client + protocols, xkbcommon | any recent | The editor window (Linux) |
 
-The `optics` checkout is required next to wisp (`../optics`). It contains
-three C libraries with their Rust bindings:
+The `optics` checkout is required next to wisp (`../optics`). It is a single
+meson project whose top-level `meson.build` builds all three C libraries via
+`subdir()` into one shared `build/` directory, and ships their Rust bindings
+under `bindings/`:
 
 | Directory | C library | Rust crate | Role |
 |-----------|-----------|------------|------|
-| `optics/flux/` | libflux | `flux-rs/crates/flux` | Rendering + text |
-| `optics/lens/` | liblens | `lens-rs/crates/lens` | Immediate-mode UI (formerly loom) |
-| `optics/iris/` | libiris | `iris-rs/crates/iris` | App toolkit: window, events (formerly weave) |
+| `optics/libs/flux/` | libflux (+ libflux_text) | `flux-rs/crates/flux` | Rendering + text |
+| `optics/libs/lens/` | liblens | `lens-rs/crates/lens` | Immediate-mode UI |
+| `optics/libs/iris/` | libiris | `iris-rs/crates/iris` | App toolkit: window, events |
 
 ## Configure
 
-Build the three C libraries in dependency order: flux first (it is a
-single library: device, canvas, and text together), then lens against it,
-then iris against both.
+All three C libraries are part of one meson project, so configure it once at
+the repository root (not once per library). `-Dtext=true` pulls in
+FreeType/HarfBuzz/Fontconfig/FriBidi for text shaping.
 
 ```bash
-# 1. Build flux — Vulkan + canvas + text (-Dtext=true pulls in
-#    FreeType/HarfBuzz/Fontconfig/FriBidi for text shaping).
-cd ../optics/flux
+cd ../optics
 meson setup build -Dtext=true
-meson compile -C build
-
-# 2. Build lens — discovers flux via the standard pkg-config database.
-cd ../optics/lens
-meson setup build
-meson compile -C build
-
-# 3. Build iris — discovers lens + flux the same way.
-cd ../optics/iris
-meson setup build
 meson compile -C build
 ```
 
-Each library's meson build finds its dependency because the dependency's
-`meson-uninstalled/<lib>-uninstalled.pc` is published into the standard
-pkg-config search path at configure time.
+This produces `libflux.so`, `libflux_text.so`, `liblens.so`, and `libiris.so`
+under `build/libs/`, plus their uninstalled pkg-config files under
+`build/meson-uninstalled/`. lens and iris each discover their dependency
+through those pkg-config files in the same shared build dir.
 
 ## Build
 
@@ -65,12 +56,12 @@ cargo build
 ```
 
 `.cargo/config.toml` sets `FLUX_BUILD_DIR`, `LENS_BUILD_DIR`, and
-`IRIS_BUILD_DIR` to the C library `build/` directories under `../optics`
-(as relative, force-resolved paths), so each `-sys` build script finds its
-C library without any manual environment variables. `wisp-app`'s build
-script bakes an rpath to the flux and iris build directories, so the
-binary loads the freshly built `.so` files rather than any copy installed
-under `/usr/lib`.
+`IRIS_BUILD_DIR` to the single shared optics build directory
+(`../optics/build`), so each `-sys` build script finds its C library without
+any manual environment variables. `wisp-app`'s build script bakes an rpath to
+the `build/libs/{flux,flux/text,lens,iris}/` subdirectories, so the binary
+loads the freshly built `.so` files rather than any copy installed under
+`/usr/lib`.
 
 ## Development Options
 
@@ -84,24 +75,25 @@ See the [CLI Reference](../reference/cli.md) for all arguments.
 
 ## Local Dependencies
 
-The optics Rust crate path dependencies are declared in the workspace
-`Cargo.toml` and point at `../optics/<lib>-rs/crates/<lib>`. If you
-relocate a checkout, update those paths, the `*_BUILD_DIR` values in
-`.cargo/config.toml`, and the hardcoded rpath dirs in
+The optics Rust bindings are path dependencies declared in the workspace
+`Cargo.toml` and point at `../optics/bindings/{flux-rs,lens-rs,iris-rs}/
+crates/<lib>`. If you relocate a checkout, update those paths, the
+`*_BUILD_DIR` values in `.cargo/config.toml`, and the hardcoded rpath dirs in
 `crates/wisp-app/build.rs`.
 
-After changing any optics C headers or meson options, recompile the
-relevant `build/` directory; the `-sys` crates regenerate automatically on
-the next `cargo build` because their build scripts watch the headers.
+After changing any optics C headers or meson options, recompile the shared
+`build/` directory (`meson compile -C ../optics/build`); the `-sys` crates
+regenerate automatically on the next `cargo build` because their build
+scripts watch the headers.
 
 ## Troubleshooting
 
 | Symptom | First check |
 |---------|-------------|
-| `missing .../flux-uninstalled.pc` | flux's `build/` was not compiled; rerun the Configure steps |
-| `missing .../lens-uninstalled.pc` | lens's `build/` was not compiled |
-| `missing .../iris-uninstalled.pc` | iris's `build/` was not compiled |
-| `'flux/scene.h' file not found` during bindgen | The flux `build/` is stale; delete and re-run `meson setup` |
+| `missing .../flux-uninstalled.pc` | optics' `build/` was not compiled; run `meson compile -C ../optics/build` |
+| `missing .../lens-uninstalled.pc` | optics' `build/` was not compiled (lens .pc lives in the same shared build dir) |
+| `missing .../iris-uninstalled.pc` | optics' `build/` was not compiled (iris .pc lives in the same shared build dir) |
+| `'flux/scene.h' file not found` during bindgen | The optics `build/` is stale; delete it and re-run `meson setup build -Dtext=true` |
 | `Package 'flux' has version '0.0.8', required version is '>= 0.1.0'` | A stale system flux is shadowing the freshly-built one; `pkg-config --modversion flux` should show `0.1.0` |
 | Window exits immediately with a GPU error | No Vulkan 1.3 device; use `--png` to verify rendering headlessly |
 | Text renders as boxes or not at all | flux built without text; rebuild with `-Dtext=true` |

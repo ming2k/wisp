@@ -24,7 +24,7 @@ wrapper to flux's safe crate this way.
 ## Add a binding for a flux library that has none
 
 If a flux companion library has no Rust binding at all (the model the separate
-[`loom`](../explanation/flux-stack.md) project follows), create one mirroring
+[`lens`](../explanation/flux-stack.md) project follows), create one mirroring
 flux's layout: a `<lib>-sys` crate (bindgen over the public header) and a
 safe crate.
 
@@ -32,7 +32,7 @@ safe crate.
    pkg-config is available (see [Setup](../dev/setup.md)).
 2. Create the `-sys` crate: a `build.rs` that probes the library via
    pkg-config (prepending its `meson-uninstalled` dir to `PKG_CONFIG_PATH`
-   from a `<LIB>_BUILD_DIR` env var, mirroring flux-sys / loom-sys), bakes an
+   from a `<LIB>_BUILD_DIR` env var, mirroring flux-sys / lens-sys), bakes an
    rpath, and runs bindgen over a `wrapper.h` that includes the public
    header. Allowlist the library's symbols plus the flux types its signatures
    touch.
@@ -42,7 +42,7 @@ safe crate.
 4. Wire a `<LIB>_BUILD_DIR` environment variable in wisp's
    `.cargo/config.toml` and add the safe crate to the workspace dependencies.
 
-loom's binding (`loom/crates/loom-sys`, `loom/crates/loom`) is the worked
+lens's binding (`lens/crates/lens-sys`, `lens/crates/lens`) is the worked
 example.
 
 ## Make wisp's binary find the library at runtime

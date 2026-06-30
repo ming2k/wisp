@@ -1,16 +1,7 @@
-# wisp builds against the optics graphics stack (../optics), a consolidation
-# of the former split repos: flux (rendering), lens (immediate-mode UI,
-# formerly loom), iris (app toolkit, formerly weave).
-#
-# Each `-sys` crate probes its library's meson *uninstalled* pkg-config file
-# in the build dir, so we link the freshly-built C libraries directly with no
-# `meson install` step. iris-sys also reads LENS_BUILD_DIR and FLUX_BUILD_DIR
-# so its `Requires: lens >= 0.1.0` (and lens's `Requires: flux >= 0.1.0`)
-# resolve to the matching freshly-built libraries, not any stale system copy.
-#
-# If you relocate a checkout, update these paths together with the hardcoded
-# rpath dirs in `crates/wisp-app/build.rs`.
 [env]
-FLUX_BUILD_DIR = { value = "../optics/flux/build", relative = true, force = true }
-LENS_BUILD_DIR = { value = "../optics/lens/build", relative = true, force = true }
-IRIS_BUILD_DIR = { value = "../optics/iris/build", relative = true, force = true }
+FLUX_BUILD_DIR = "/home/ming/projects/optics/build"
+FLUX_SOURCE_DIR = "/home/ming/projects/optics/libs/flux"
+LENS_BUILD_DIR = "/home/ming/projects/optics/build"
+LENS_SOURCE_DIR = "/home/ming/projects/optics"
+IRIS_BUILD_DIR = "/home/ming/projects/optics/build"
+IRIS_SOURCE_DIR = "/home/ming/projects/optics"

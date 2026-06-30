@@ -13,7 +13,7 @@ paint mechanics, see [Rendering Pipeline](rendering-pipeline.md).
 ## Why the editor carries its own render path
 
 The flux stack wisp builds on (see [The flux Stack](flux-stack.md)) is a
-rendering engine + UI engine: flux draws pixels and shapes text, loom draws
+rendering engine + UI engine: flux draws pixels and shapes text, lens draws
 widgets. Neither renders Markdown. A Typora-style editing surface needs five
 things a plain draw API cannot provide on its own:
 
@@ -77,7 +77,7 @@ Fenced code blocks show the split between rendering and editing clearly:
 Earlier revisions of the flux stack shipped a separate `flux-md` library — a
 read-only Markdown renderer. It was removed for v0.1: Markdown rendering is a
 format concern, not a rendering-engine concern, and consumers (wisp included)
-parse their own format and draw through flux + loom. The historical comparison
+parse their own format and draw through flux + lens. The historical comparison
 between the editor's per-line painter and `flux-md`'s block-level one is
 preserved in [ADR-0001](../adr/0001-flux-graphics-stack.md). Should a future
 dedicated Markdown renderer land (in wisp or as a separate crate), the editor

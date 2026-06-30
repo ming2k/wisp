@@ -1,11 +1,12 @@
 # Architecture
 
 wisp is a what-you-see-is-what-you-get note-taking application written in
-Rust. It renders through the [flux](../flux) / [loom](../loom) graphics stack
-and keeps notes in a built-in, auto-managed store so the user never thinks
-about files. This page is the system overview; the sibling pages cover the
+Rust. It renders through the [optics](../optics) graphics stack
+(flux / lens / iris) and keeps notes in a built-in, auto-managed store so the
+user never thinks about files. This page is the system overview; the sibling
+pages cover the
 [rendering pipeline](rendering-pipeline.md), the
-[storage model](storage-model.md), and [the flux stack](flux-stack.md) in
+[storage model](storage-model.md), and [the optics stack](flux-stack.md) in
 depth.
 
 ## Product principles
@@ -28,16 +29,16 @@ depth.
 
 wisp is a Cargo workspace of four crates with a strict dependency direction:
 `wisp-app` depends on `wisp-core`, `wisp-md`, and `wisp-render`; `wisp-render`
-depends on flux; `wisp-app` additionally depends on loom for the chrome;
-neither `wisp-core` nor `wisp-md` depends on anything graphical or on each
-other.
+depends on flux; `wisp-app` additionally depends on lens for the chrome and
+iris for the window/event loop; neither `wisp-core` nor `wisp-md` depends on
+anything graphical or on each other.
 
 | Crate | Responsibility | Depends on |
 |-------|----------------|------------|
 | `wisp-md` | The Markdown stack: block parsing, inline spans, the caret-driven editor over a Markdown source buffer, and Markdown → HTML export. No identity, no I/O. | std only |
 | `wisp-core` | Note identity (`NoteId`, `Note`), the auto-managed note store, and user data (aliases, groups, settings). | std only |
 | `wisp-render` | Drawing over flux: colour, theme, text shaping, image upload. | `flux` (incl. `flux::text`) |
-| `wisp-app` | The binary: the weave `Application::run` entry point, the per-frame input routing, the page painter invocation, the chrome build, and the open-note + Editor state. | `wisp-core`, `wisp-md`, `wisp-render`, `loom`, `weave` |
+| `wisp-app` | The binary: the iris `Application::run` entry point, the per-frame input routing, the page painter invocation, the chrome build, and the open-note + Editor state. | `wisp-core`, `wisp-md`, `wisp-render`, `lens`, `iris` |
 
 Because `wisp-md` and `wisp-core` have no graphics dependency, the parser,
 editor, store, and settings are fully unit-testable without a GPU and

@@ -101,12 +101,28 @@ fn inline_to_html(text: &str) -> String {
             out.push_str("<code>");
             out.push_str(&escape_html(&span.text));
             out.push_str("</code>");
-        } else if span.bold {
-            out.push_str("<strong>");
-            out.push_str(&escape_html(&span.text));
-            out.push_str("</strong>");
         } else {
+            let mut prefix = String::new();
+            let mut suffix = String::new();
+            if span.bold {
+                prefix.push_str("<strong>");
+                suffix.insert_str(0, "</strong>");
+            }
+            if span.italic {
+                prefix.push_str("<em>");
+                suffix.insert_str(0, "</em>");
+            }
+            if span.strike {
+                prefix.push_str("<del>");
+                suffix.insert_str(0, "</del>");
+            }
+            if let Some(target) = &span.link {
+                prefix.push_str(&format!("<a href=\"{}\">", escape_html(target)));
+                suffix.insert_str(0, "</a>");
+            }
+            out.push_str(&prefix);
             out.push_str(&escape_html(&span.text));
+            out.push_str(&suffix);
         }
     }
     // After spans, run a final pass for inline links (the inline_spans parser

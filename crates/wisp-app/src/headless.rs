@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use wisp_md::Editor;
+use wisp_doc::edit::Editor;
 use wisp_render::{flux, ImageCache, TextEngine, Theme};
 
 use crate::page;
@@ -37,13 +37,11 @@ pub fn render_to_png(
     let frame = surface.begin_frame()?;
     engine.frame_reset();
     canvas.begin(&frame, Some(theme.background.to_flux()))?;
-    let doc = wisp_md::parse_md(editor.body());
     page::paint_note(
         &canvas,
         &engine,
         theme,
-        &doc,
-        editor.body(),
+        editor.doc(),
         Some(editor.caret()),
         None,
         None,
@@ -52,6 +50,8 @@ pub fn render_to_png(
         WIDTH as f32,
         0.0,
         &page::Layout::DEFAULT,
+        None,
+        None,
         true,
     );
     canvas.end();
@@ -65,7 +65,7 @@ pub fn render_to_png(
 }
 
 /// Render the app chrome (activity strip + note-list panel) to a PNG via
-/// loom, so the sidebar styling can be eyeballed without a window/display
+/// lens, so the sidebar styling can be eyeballed without a window/display
 /// server. Builds one quiescent frame (no input) over a sample note list.
 pub fn render_chrome_to_png(out: &Path) -> Result<(), Box<dyn std::error::Error>> {
     use iris::{Input, Rect, TextBuf, Ui};

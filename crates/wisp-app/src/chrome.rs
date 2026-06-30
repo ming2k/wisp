@@ -1,12 +1,12 @@
 //! The app chrome — a VS Code-style collapsible sidebar and a settings page —
-//! built with loom (immediate mode) on top of the same flux canvas the
+//! built with lens (immediate mode) on top of the same flux canvas the
 //! editor paints into.
 //!
-//! loom owns the sidebar (an always-visible activity strip plus a note-list
+//! lens owns the sidebar (an always-visible activity strip plus a note-list
 //! panel toggled from the notes icon) and the settings page; wisp's own page
 //! painter draws the document into the region to the right (see
 //! [`crate::page`]). The split is by fixed widths so the app knows the editor's
-//! origin without querying loom's layout: [`sidebar_width`].
+//! origin without querying lens's layout: [`sidebar_width`].
 
 use iris::{Align, Color, Frame, Icon, LayoutOpts, OverlayOpts, Rect, TextBuf, Theme};
 
@@ -24,7 +24,7 @@ pub const PANEL_W: f32 = 256.0;
 /// Height of the bottom status bar in the editor view. The editor's
 /// viewport is shortened by this so the bar never overlaps the page.
 ///
-/// loom labels currently paint with the theme's built-in 8px text inset,
+/// lens labels currently paint with the theme's built-in 8px text inset,
 /// so this must be tall enough for 11px status text plus that inset.
 pub const STATUS_BAR_H: f32 = 30.0;
 const PANEL_PAD: f32 = 12.0;
@@ -34,7 +34,7 @@ const PANEL_TITLE_H: f32 = 44.0;
 const SEARCH_FIELD_W: f32 = 192.0;
 const NOTE_ROW_INDENT: f32 = 14.0;
 /// Sidebar scrollbar width, logical px. Mirrors the `scrollbar_width`
-/// token configured in [`chrome_theme`]: loom reserves this much
+/// token configured in [`chrome_theme`]: lens reserves this much
 /// cross-axis space inside a scrolling panel, so [`NOTE_ROW_W`] subtracts
 /// it too and rows never paint under the thumb (and don't reflow when the
 /// bar appears/disappears). Keep the two values in sync.
@@ -243,7 +243,7 @@ pub struct GroupRow {
 }
 
 /// Note-search palette state. Lives on `ChromeState` so the build closure can
-/// paint it as a loom overlay without poking the store itself.
+/// paint it as a lens overlay without poking the store itself.
 pub struct PaletteState {
     pub open: bool,
     pub query: String,
@@ -421,7 +421,7 @@ pub struct ContextMenuState {
     /// scope that opens/renders the overlay) so the hashed overlay id matches.
     pub close_overlay: bool,
     /// Set when a sidebar row right-click has requested a fresh overlay open.
-    /// This distinguishes a deliberate open from loom's click-outside
+    /// This distinguishes a deliberate open from lens's click-outside
     /// dismissal, which otherwise leaves `target` set until chrome resyncs.
     pub open_overlay: bool,
     /// `true` when a row's right-click opened the context menu THIS frame.
@@ -788,7 +788,7 @@ pub struct ChromeState<'a> {
     pub char_count: usize,
     pub palette: &'a mut PaletteState,
     pub sidebar_search: &'a mut SidebarSearch,
-    /// Persistent edit buffer for the sidebar search field. loom's
+    /// Persistent edit buffer for the sidebar search field. lens's
     /// textfield owns the cursor/selection and edits this in place across
     /// frames; the host feeds keystrokes/IME via the per-frame `Input`.
     pub sidebar_search_buf: &'a mut TextBuf,
@@ -826,7 +826,7 @@ pub struct ChromeState<'a> {
     /// before each build; chrome only ever ORs into it.
     pub cursor_over_text_input: &'a mut bool,
     /// Host sets this `true` on the very first build frame so chrome can
-    /// seed loom's retained widget state (e.g. `collapsing_set_open` for
+    /// seed lens's retained widget state (e.g. `collapsing_set_open` for
     /// the sidebar section defaults). Chrome sets it `false` after seeding.
     pub first_frame: bool,
 }
@@ -943,7 +943,7 @@ pub fn build(f: &mut Frame, st: &mut ChromeState<'_>) {
 
         // --- context menu overlay (drawn last so it sits on top) -----------
         // `build_context_menu` gates itself on `overlay_is_open`, so calling
-        // it unconditionally lets it resync chrome state when loom
+        // it unconditionally lets it resync chrome state when lens
         // auto-dismissed the overlay (click-outside).
         build_context_menu(f, st);
 
@@ -1031,7 +1031,7 @@ fn build_notes_panel(f: &mut Frame, st: &mut ChromeState<'_>) {
                 // the node is freshly created (no prev_rect), so user
                 // toggles are never overridden. This handles the panel-
                 // switch case: when the user leaves the Notes strip and
-                // comes back, loom recreates the nodes (has_prev=false),
+                // comes back, lens recreates the nodes (has_prev=false),
                 // and the defaults are re-applied.
                 f.collapsing_set_open("NOTES", true);
                 f.collapsing_set_open("TRASH", false);
@@ -1082,7 +1082,7 @@ fn build_notes_panel(f: &mut Frame, st: &mut ChromeState<'_>) {
 /// alias, or body matches the query. The list is the same mtime-sorted
 /// `notes` slice the notes panel shows; the filter just narrows it.
 ///
-/// loom's textfield owns the editing (cursor, selection, IME preedit); the
+/// lens's textfield owns the editing (cursor, selection, IME preedit); the
 /// host forwards keystrokes/IME to it each frame via the `Input`. Chrome reads
 /// the buffer back to filter the list.
 fn build_search_panel(f: &mut Frame, st: &mut ChromeState<'_>) {
@@ -1203,7 +1203,7 @@ fn build_favorites_panel(f: &mut Frame, st: &mut ChromeState<'_>) {
             ..Default::default()
         },
         |f| {
-            // Inline "new group" field. loom's textfield owns the editing
+            // Inline "new group" field. lens's textfield owns the editing
             // (cursor, selection, IME); the host forwards keystrokes to it
             // each frame via the per-frame `Input`. The Create button
             // commits the buffer; an empty name is a no-op (the host
@@ -1305,7 +1305,7 @@ fn build_favorites_panel(f: &mut Frame, st: &mut ChromeState<'_>) {
 }
 
 /// The note-switcher panel. Drawn inline at the top of the main region (a
-/// modal-like floating layer would require loom overlay plumbing; an
+/// modal-like floating layer would require lens overlay plumbing; an
 /// inline panel keeps the input model in wisp's hands and still reads as a
 /// command palette).
 fn build_palette(f: &mut Frame, st: &mut ChromeState<'_>) {
@@ -1342,7 +1342,7 @@ fn build_palette(f: &mut Frame, st: &mut ChromeState<'_>) {
 /// region column so the chrome's layout naturally reserves space for it;
 /// the page painter's viewport is shortened by [`STATUS_BAR_H`] to match.
 ///
-/// The text is intentionally short: a single row in loom overflows
+/// The text is intentionally short: a single row in lens overflows
 /// instead of truncating when its content exceeds the column width, so we
 /// keep the left and right labels each well under half a typical window
 /// and let the flex spacer absorb the slack.
@@ -1479,7 +1479,7 @@ fn build_find_bar(f: &mut Frame, st: &mut ChromeState<'_>) {
 /// Render one borderless selectable row. Returns `true` on left-click (so the
 /// caller can open the note). Right-click opens the context menu overlay in
 /// place: chrome owns the overlay lifecycle (open via [`Frame::overlay_open`],
-/// dismissed by loom's click-outside / the host's Escape handler).
+/// dismissed by lens's click-outside / the host's Escape handler).
 ///
 /// `in_trash` flips the context menu between Alias / Trash (active notes) and
 /// Restore / Delete permanently (trashed notes). `in_group` is `Some(name)`
@@ -1515,13 +1515,13 @@ fn sidebar_note_row(
         f.size_next(NOTE_ROW_W, 0.0);
         clicked = f.selectable(label, selected);
         // `f.response()` carries the *just-built* selectable's interaction
-        // flags, including `right_clicked`. loom fires it on the release
+        // flags, including `right_clicked`. lens fires it on the release
         // edge inside the row's prev-frame rect.
         let r = f.response();
         if r.right_clicked {
             // Record the target and anchor; the actual overlay_open happens
             // in `build_context_menu` so the overlay id is hashed in the same
-            // scope where the overlay is rendered (loom ids are scoped).
+            // scope where the overlay is rendered (lens ids are scoped).
             st.context_menu.open(id, in_trash, in_group, r.rect);
         }
     });
@@ -1586,7 +1586,7 @@ pub const PANEL_MENU_ID: &str = "panel-context-menu";
 /// Panel empty-space context menu. Shown when the user right-clicks the
 /// sidebar background (not a row). Host sets `panel_menu_open` +
 /// `panel_menu_anchor`; this opens the overlay, renders "New Note", and
-/// pushes [`Action::NewNote`] on click. loom dismisses on click-outside.
+/// pushes [`Action::NewNote`] on click. lens dismisses on click-outside.
 fn build_panel_menu(f: &mut Frame, st: &mut ChromeState<'_>) {
     // Mutual exclusion: if a row's right-click opened the context menu
     // this frame, suppress the empty-space menu. A single right-click
@@ -1604,22 +1604,22 @@ fn build_panel_menu(f: &mut Frame, st: &mut ChromeState<'_>) {
     });
 }
 
-/// Render the right-click context menu as a loom overlay. The overlay is
+/// Render the right-click context menu as a lens overlay. The overlay is
 /// anchored at `context_menu.anchor` (the row's rect) and shows Alias / Trash
 /// for active notes, or Restore / Delete permanently for trashed notes.
 ///
 /// Open/close is owned by chrome via [`Frame::overlay_open`] /
-/// [`Frame::overlay_close`]; loom dismisses the overlay automatically on
+/// [`Frame::overlay_close`]; lens dismisses the overlay automatically on
 /// click-outside, which we detect here to resync `context_menu`. The host
 /// handles `Escape` (closing the overlay) and the editing keystrokes (since
-/// wisp routes keyboard input itself, not through loom's textfield).
+/// wisp routes keyboard input itself, not through lens's textfield).
 fn build_context_menu(f: &mut Frame, st: &mut ChromeState<'_>) {
-    // Open only for an explicit sidebar-row right-click. If loom closed
+    // Open only for an explicit sidebar-row right-click. If lens closed
     // the overlay via click-outside, `target` may still be set at the start
     // of the next frame; blindly reopening here would undo that dismissal.
     if st.context_menu.open_overlay {
         if st.context_menu.is_open() && !f.overlay_is_open(CTX_MENU_ID) {
-            // Open the overlay from the same scope that renders it. loom's
+            // Open the overlay from the same scope that renders it. lens's
             // overlay id is `hash(id_stack.top, CTX_MENU_ID)`, so
             // `overlay_open` and `overlay` must be called under the same
             // scope to address the same slot.
@@ -1637,7 +1637,7 @@ fn build_context_menu(f: &mut Frame, st: &mut ChromeState<'_>) {
         return;
     }
 
-    // If loom dismissed the overlay (click-outside) but our state still
+    // If lens dismissed the overlay (click-outside) but our state still
     // thinks it's open, resync so the next right-click starts clean.
     if !overlay_open {
         if st.context_menu.is_open() {
@@ -1645,7 +1645,7 @@ fn build_context_menu(f: &mut Frame, st: &mut ChromeState<'_>) {
         }
         return;
     }
-    // Overlay is open in loom — make sure our state matches. (Can happen
+    // Overlay is open in lens — make sure our state matches. (Can happen
     // if `context_menu.close()` ran on this frame but the overlay was still
     // open from a prior frame.)
     if !st.context_menu.is_open() {
