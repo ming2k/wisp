@@ -7,9 +7,11 @@ A what-you-see-is-what-you-get note-taking app built in Rust on the
 
 Open wisp and just write. Capturing a thought should feel instant — no file
 dialogs, no folder hierarchies, no "where do I save this?". Notes are managed
-for you. Formatting is live and inline, like [Typora](https://typora.io):
-type `# Title` and see a heading, type `**bold**` and see bold — the Markdown
-is the document, rendered as you go. Images embed inline.
+for you. Formatting is live and inline: select text to style it from a compact
+floating toolbar, use familiar shortcuts like `Ctrl+B`, and keep writing in
+plain text without treating Markdown syntax as the main interface. Markdown
+remains the portable serialization and export path; the editor works over a
+typed document model. Images embed inline.
 
 It is for people who take notes constantly and do not want to manage files
 while they think.

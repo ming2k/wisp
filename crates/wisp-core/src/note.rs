@@ -3,7 +3,7 @@
 //! M0 seed: a note is its Markdown source plus identity and timestamps. The
 //! parsed block tree, rope-backed editing, and incremental tokenisation arrive
 //! in M4; the source string is the source of truth and stays so (notes persist
-//! as plain Markdown).
+//! as Markdown text in the store database).
 
 use crate::id::NoteId;
 

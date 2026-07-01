@@ -84,10 +84,51 @@ fn body_to_html(body: &str) -> String {
                 out.push_str(&inline_to_html(&text));
                 out.push_str("</blockquote>\n");
             }
+            Block::Table {
+                aligns,
+                header,
+                rows,
+            } => {
+                out.push_str("<table>\n<thead><tr>");
+                for (i, cell) in header.iter().enumerate() {
+                    out.push_str("<th");
+                    push_align_attr(&mut out, aligns.get(i).copied());
+                    out.push('>');
+                    out.push_str(&inline_to_html(cell));
+                    out.push_str("</th>");
+                }
+                out.push_str("</tr></thead>\n<tbody>\n");
+                for row in rows {
+                    out.push_str("<tr>");
+                    for (i, cell) in row.iter().enumerate() {
+                        out.push_str("<td");
+                        push_align_attr(&mut out, aligns.get(i).copied());
+                        out.push('>');
+                        out.push_str(&inline_to_html(&cell));
+                        out.push_str("</td>");
+                    }
+                    out.push_str("</tr>\n");
+                }
+                out.push_str("</tbody>\n</table>\n");
+            }
             Block::ThematicBreak => out.push_str("<hr>\n"),
         }
     }
     out
+}
+
+fn push_align_attr(out: &mut String, align: Option<wisp_doc::Align>) {
+    let Some(value) = (match align {
+        Some(wisp_doc::Align::Left) => Some("left"),
+        Some(wisp_doc::Align::Center) => Some("center"),
+        Some(wisp_doc::Align::Right) => Some("right"),
+        Some(wisp_doc::Align::None) | None => None,
+    }) else {
+        return;
+    };
+    out.push_str(" style=\"text-align:");
+    out.push_str(value);
+    out.push('"');
 }
 
 /// Inline markup: `**bold**`, `` `code` ``, `[text](url)`. Implemented by
@@ -322,6 +363,15 @@ mod tests {
         assert!(html.contains("<ul>"));
         assert!(html.contains("<li>one</li>"));
         assert!(html.contains("<li>two</li>"));
+    }
+
+    #[test]
+    fn pipe_table() {
+        let html = to_html("| Name | Status |\n|:---|---:|\n| wisp | **ok** |");
+
+        assert!(html.contains("<table>"));
+        assert!(html.contains("<th style=\"text-align:left\">Name</th>"));
+        assert!(html.contains("<td style=\"text-align:right\"><strong>ok</strong></td>"));
     }
 
     #[test]

@@ -19,9 +19,8 @@ Both actions live behind a right-click context menu on the sidebar.
 
 The new title replaces the derived title everywhere wisp shows it: the
 sidebar, the `Ctrl+P` palette, and search results. The note's body is never
-modified — aliases live in a sidecar `aliases` file at the store root, so the
-`.md` file stays plain Markdown. See
-[ADR-0005](../adr/0005-aliases-sidecar.md) for why.
+modified — aliases live in the store database, separate from the Markdown
+body.
 
 To **clear** an alias and fall back to the derived title: open the alias
 editor as above, delete all the text, and save.
@@ -31,11 +30,10 @@ editor as above, delete all the text, and save.
 1. Right-click the note row in the sidebar.
 2. Pick **Trash**.
 
-The note moves from `notes/<id>.md` to `trash/<id>.md` and appears under the
-sidebar's **TRASH** group. Its alias stays associated with the same id, so the
-trash row keeps the same display title. If you trash the note currently open in
-the editor, wisp switches to the most-recent remaining note or a fresh blank
-one.
+The note moves out of the active list and appears under the sidebar's
+**TRASH** group. Its alias stays associated with the same id, so the trash row
+keeps the same display title. If you trash the note currently open in the
+editor, wisp switches to the most-recent remaining note or a fresh blank one.
 
 ## Preview, restore, or permanently delete a trashed note
 
@@ -46,14 +44,14 @@ Trashed notes aren't gone yet — you can review them before deciding.
   "Trash preview · read-only"; keystrokes and edits are ignored until you
   open an active note.
 - **Restore.** Right-click the trashed row and pick **Restore**. The note
-  moves back to `notes/<id>.md` and reappears in the **NOTES** list. If you
-  were previewing it, wisp reopens it as a normal editable note.
+  returns to the **NOTES** list. If you were previewing it, wisp reopens it as
+  a normal editable note.
 - **Delete permanently.** Right-click the trashed row and pick
-  **Delete permanently**. This removes `trash/<id>.md` from disk and cannot
-  be undone.
+  **Delete permanently**. This removes the note from the store and cannot be
+  undone.
 
 ## See Also
 
 - [Storage Model](../explanation/storage-model.md)
-- [ADR-0005: Aliases are a sidecar file at the store root](../adr/0005-aliases-sidecar.md)
+- [ADR-0010: SQLite is the store persistence center](../adr/0010-sqlite-store.md)
 - [API Reference](../reference/api.md)

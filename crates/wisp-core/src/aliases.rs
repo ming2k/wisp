@@ -1,4 +1,4 @@
-//! User-defined note titles ("aliases"), persisted alongside the store.
+//! User-defined note titles ("aliases").
 //!
 //! The note body is plain Markdown whose first non-empty line derives the
 //! display title (see [`crate::note::Note::title`]). An alias is an optional
@@ -7,18 +7,15 @@
 //! title. The body itself is never touched, so notes stay portable and the
 //! derived title remains the fallback if the alias is cleared.
 //!
-//! ## On-disk format
+//! ## Persistence
 //!
-//! A single `aliases` file at the store root, next to `settings`. One entry
-//! per line as `<id>=<alias>`; the alias is the text after the first `=`,
-//! whitespace-trimmed, with embedded newlines stripped at save time. Missing
-//! or unreadable files yield an empty map; unknown lines are skipped. This
-//! mirrors [`crate::settings`] philosophy: plain text, greppable, recoverable,
-//! and forward/backward-compatible (unknown ids are simply ignored by
-//! callers).
+//! `Store` persists aliases in SQLite. This type is the in-memory map threaded
+//! through listing, search, and chrome state. The plain-file [`load`](Self::load)
+//! and [`save`](Self::save) helpers remain for legacy sidecar import and focused
+//! unit tests. Their format is one entry per line as `<id>=<alias>`; malformed
+//! lines are skipped and embedded newlines are stripped on save.
 //!
-//! See `docs/adr/` for the design tradeoffs (sidecar file vs. frontmatter vs.
-//! per-note sidecars).
+//! See `docs/adr/0010-sqlite-store.md` for the current persistence decision.
 
 use std::collections::BTreeMap;
 use std::fs;

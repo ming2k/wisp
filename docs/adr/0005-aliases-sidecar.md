@@ -1,6 +1,6 @@
 # ADR-0005: Aliases are a sidecar file at the store root
 
-- Status: Accepted
+- Status: Superseded by ADR-0010
 - Date: 2026-06-19
 
 ## Context

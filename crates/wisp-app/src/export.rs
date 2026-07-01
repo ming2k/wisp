@@ -101,6 +101,7 @@ fn render_note_png(note: Option<&Note>) -> Result<Vec<u8>, Box<dyn std::error::E
         &page::Layout::DEFAULT,
         None,
         None,
+        None,
         false,
     );
     canvas.end();

@@ -16,7 +16,7 @@ use std::path::PathBuf;
 /// The complete CLI usage text. Used for `--help`, `-h`, and error messages
 /// so they can never drift apart.
 pub const USAGE: &str = "\
-wisp — a WYSIWYG Markdown note-taking app.
+wisp — a WYSIWYG note-taking app.
 
 USAGE:
     wisp                             Open the editor window.

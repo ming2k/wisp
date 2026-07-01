@@ -38,6 +38,9 @@ const CARET_BLINK_PERIOD: Duration = Duration::from_millis(500);
 const SCROLLBAR_W: f32 = 10.0;
 const SCROLLBAR_THUMB_MIN_H: f32 = 28.0;
 const SCROLLBAR_MARGIN: f32 = 3.0;
+const SELECTION_TOOLBAR_W: f32 = 236.0;
+const SELECTION_TOOLBAR_H: f32 = 38.0;
+const SELECTION_TOOLBAR_GAP: f32 = 8.0;
 
 /// Everything the per-frame closures share. Held in `Rc<RefCell<App>>`
 /// because iris takes two separate closures (build + paint) that both
@@ -110,7 +113,7 @@ pub struct App {
     /// Mirrored into ChromeState per frame; the strip-icon handlers and
     /// the panel dispatch both read/write through this.
     panel_tab: PanelTab,
-    /// User-defined note groups (favorites), persisted at the data root.
+    /// User-defined note groups (favorites), persisted through the store.
     /// Refreshed from `Store::load_groups` whenever a group action mutates
     /// the set.
     groups: Groups,
@@ -137,6 +140,10 @@ pub struct App {
     /// Caret blink state.
     caret_visible: bool,
     caret_blink_next: Instant,
+    /// True after a block-handle press/drag hides the caret. The old caret
+    /// should stay hidden until the user explicitly clicks the editor body
+    /// to place it again.
+    caret_suspended: bool,
     /// When the editor body last changed; drives the autosave debounce.
     last_edit_at: Option<Instant>,
     autosave_done_since_last_edit: bool,
@@ -206,6 +213,38 @@ pub struct App {
 #[derive(Debug, Clone, Copy)]
 struct BlockDrag {
     obj: wisp_doc::ObjId,
+    origin: (f32, f32),
+    active: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectionToolbarAction {
+    Bold,
+    Italic,
+    Strikethrough,
+    Code,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SelectionToolbarButton {
+    rect: Rect,
+    action: SelectionToolbarAction,
+    label: &'static str,
+}
+
+fn encode_clipboard_image_png(
+    image: &arboard::ImageData<'_>,
+) -> Result<Vec<u8>, image::ImageError> {
+    let mut png = Vec::new();
+    let encoder = image::codecs::png::PngEncoder::new(&mut png);
+    image::ImageEncoder::write_image(
+        encoder,
+        image.bytes.as_ref(),
+        image.width as u32,
+        image.height as u32,
+        image::ColorType::Rgba8.into(),
+    )?;
+    Ok(png)
 }
 
 impl App {
@@ -282,19 +321,15 @@ impl App {
                     )
                 }
                 Err(e) => {
-                    // The advisory lock failed (another wisp owns it).
-                    // Keep the store handle — settings, session, and
-                    // aliases live in config_root (not the locked
-                    // data_root), so we can still load and persist them.
-                    // We just can't safely save NOTES (which would race
-                    // with the other instance); save_current checks
-                    // store_warning to gate that.
-                    let msg = format!("could not lock note store ({e}); notes won't be saved");
+                    // The advisory lock failed (another wisp owns the data
+                    // root). Drop the store handle so no note, alias, group,
+                    // draft, or session write can race the owning instance.
+                    let msg = format!("could not lock note store ({e}); editing in memory only");
                     log::warn!("{msg}");
                     let note = Note::new();
                     let editor = wisp_doc::edit::Editor::new(wisp_md::parse_md(&note.body));
                     (
-                        Some(store),
+                        None,
                         note,
                         editor,
                         false,
@@ -394,6 +429,7 @@ impl App {
             aliases,
             caret_visible: true,
             caret_blink_next: Instant::now() + CARET_BLINK_PERIOD,
+            caret_suspended: false,
             last_edit_at: None,
             autosave_done_since_last_edit: false,
             dark,
@@ -476,9 +512,8 @@ impl App {
         let Some(store) = self.store.as_ref() else {
             return;
         };
-        // When the store is locked by another wisp instance, we can still
-        // edit in memory but must NOT write notes to disk (would race).
-        // Settings and session are in config_root and are unaffected.
+        // When the store is locked by another wisp instance, startup drops
+        // the store handle. Keep this guard for any future partial-open path.
         if self.store_warning.is_some() {
             log::warn!("note not saved: store is locked by another instance");
             return;
@@ -499,6 +534,65 @@ impl App {
             }
             Err(e) => self.save_error = Some(format!("save failed: {e}")),
         }
+    }
+
+    fn clear_autosave_error(&mut self) {
+        if self
+            .save_error
+            .as_deref()
+            .is_some_and(|msg| msg.starts_with("autosave failed:"))
+        {
+            self.save_error = None;
+        }
+    }
+
+    fn save_draft_body(&mut self, id: NoteId, body: &str) -> bool {
+        let Some(store) = self.store.as_ref() else {
+            return false;
+        };
+        match store.save_draft(id, body) {
+            Ok(()) => {
+                self.clear_autosave_error();
+                true
+            }
+            Err(e) => {
+                let msg = format!("autosave failed: {e}");
+                log::warn!("{msg}");
+                self.save_error = Some(msg);
+                false
+            }
+        }
+    }
+
+    fn save_current_draft(&mut self) -> bool {
+        if !self.dirty || self.viewing_trash {
+            return true;
+        }
+        let id = self.note.id;
+        let body = self.editor_markdown();
+        self.save_draft_body(id, &body)
+    }
+
+    fn save_all_dirty_drafts(&mut self) {
+        let _ = self.save_current_draft();
+        let stashed: Vec<(NoteId, String)> = self
+            .stash
+            .iter()
+            .map(|(id, body)| (*id, body.clone()))
+            .collect();
+        for (id, body) in stashed {
+            let _ = self.save_draft_body(id, &body);
+        }
+    }
+
+    fn stash_current_dirty_note(&mut self) {
+        if !self.dirty || self.viewing_trash {
+            return;
+        }
+        let id = self.note.id;
+        let body = self.editor_markdown();
+        self.stash.insert(id, body.clone());
+        let _ = self.save_draft_body(id, &body);
     }
 
     /// Mark the body as just-edited; reset the autosave debounce. If the
@@ -546,10 +640,11 @@ impl App {
     fn tick_autosave(&mut self) {
         if let Some(t) = self.last_edit_at {
             if !self.autosave_done_since_last_edit && t.elapsed() > AUTOSAVE_DELAY {
-                if let Some(store) = self.store.as_ref() {
-                    let _ = store.save_draft(self.note.id, &self.editor_markdown());
+                if self.save_current_draft() {
+                    self.autosave_done_since_last_edit = true;
+                } else {
+                    self.last_edit_at = Some(Instant::now());
                 }
-                self.autosave_done_since_last_edit = true;
             }
         }
     }
@@ -561,10 +656,11 @@ impl App {
         if id == self.note.id && !self.viewing_trash {
             return;
         }
-        // Stash the current note's body if it has unsaved edits.
+        // Stash the current note's body if it has unsaved edits, and write
+        // the same body to the crash-recovery draft table before switching.
         let cur_id = self.note.id;
         if self.dirty {
-            self.stash.insert(cur_id, self.editor_markdown());
+            self.stash_current_dirty_note();
         } else {
             self.stash.remove(&cur_id);
         }
@@ -654,7 +750,7 @@ impl App {
                 }
             }
             Action::NewNote => {
-                self.new_note();
+                self.start_new_note();
             }
             Action::CreateGroup(name) => self.create_group(&name),
             Action::RenameGroup(old, new) => self.rename_group(&old, &new),
@@ -724,6 +820,11 @@ impl App {
     /// Create and activate a fresh blank note. The blank buffer is not
     /// persisted until the user types something (see `note_edit`), so it
     /// does not appear in the sidebar list as an empty row.
+    fn start_new_note(&mut self) {
+        self.stash_current_dirty_note();
+        self.new_note();
+    }
+
     fn new_note(&mut self) {
         self.set_editor_note(Note::new());
         self.dirty = false;
@@ -915,21 +1016,22 @@ impl App {
     /// The preview never registers as the session's current note, so the
     /// next launch won't try to load a trashed id as if it were active.
     fn open_trash_note(&mut self, id: NoteId) {
-        let Some(store) = self.store.as_ref() else {
-            return;
-        };
         // If we're already previewing this same trashed note, do nothing.
         if self.viewing_trash && self.note.id == id {
             return;
         }
         // Stash the current active note's body if it has unsaved edits so
-        // the user can return to it without losing in-flight work.
+        // the user can return to it without losing in-flight work; also write
+        // it as a crash-recovery draft before previewing trash.
         let cur_id = self.note.id;
         if self.dirty {
-            self.stash.insert(cur_id, self.editor_markdown());
+            self.stash_current_dirty_note();
         } else {
             self.stash.remove(&cur_id);
         }
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
         let Ok(note) = store.load_trash(id) else {
             return;
         };
@@ -1042,6 +1144,13 @@ impl App {
     }
 
     fn paste_clipboard(&mut self) {
+        let pasted_image: Option<arboard::ImageData<'static>> =
+            self.with_clipboard(|c| c.get_image().ok()).flatten();
+        if let Some(image) = pasted_image {
+            self.paste_clipboard_image(image);
+            return;
+        }
+
         let pasted_text: Option<String> = self
             .with_clipboard(|c| c.get_text().ok().filter(|t| !t.is_empty()))
             .flatten();
@@ -1057,8 +1166,37 @@ impl App {
                 self.note_edit();
             }
         }
-        // TODO: image paste (arboard::Clipboard::get_image → re-encode to
-        // PNG → Store::add_media → insert Markdown reference). Deferred.
+    }
+
+    fn paste_clipboard_image(&mut self, image: arboard::ImageData<'static>) {
+        let Some(store) = self.store.as_ref() else {
+            self.save_error = Some("paste image failed: store unavailable".into());
+            return;
+        };
+
+        let png = match encode_clipboard_image_png(&image) {
+            Ok(png) => png,
+            Err(e) => {
+                self.save_error = Some(format!("paste image failed: {e}"));
+                return;
+            }
+        };
+        let src = match store.add_media(&png, "png") {
+            Ok(src) => src,
+            Err(e) => {
+                self.save_error = Some(format!("paste image failed: {e}"));
+                return;
+            }
+        };
+
+        let mut fragment = wisp_doc::Doc::new();
+        fragment.push_child(
+            fragment.root(),
+            wisp_doc::Obj::image("pasted image".into(), src),
+        );
+        if self.editor.insert_doc_blocks(fragment) {
+            self.note_edit();
+        }
     }
 
     fn should_paste_as_blocks(text: &str, doc: &wisp_doc::Doc) -> bool {
@@ -1405,6 +1543,18 @@ impl App {
                     self.scroll_drag = Some(grab - th * 0.5);
                 }
             } else {
+                let local_x = raw.cursor.x - sidebar_w - x_off;
+                let local_y = raw.cursor.y;
+                if let Some(hit) = self.selection_toolbar_hit(local_x, local_y, page_w) {
+                    if let Some(action) = hit {
+                        self.apply_selection_toolbar_action(action);
+                    }
+                    self.drag_selecting = false;
+                    self.block_drag = None;
+                    self.caret_visible = true;
+                    self.caret_blink_next = now + CARET_BLINK_PERIOD;
+                    return;
+                }
                 // Click in the page content. Compute the click count FIRST
                 // — independently of whether the hit-test below succeeds —
                 // so a click that lands before the text engine is ready
@@ -1427,8 +1577,6 @@ impl App {
                     .unwrap_or(1);
                 self.last_click = Some((now, (raw.cursor.x, raw.cursor.y), count));
 
-                let local_x = raw.cursor.x - sidebar_w - x_off;
-                let local_y = raw.cursor.y;
                 if let Some(task) = self.editor_task_checkbox_hit(local_x, local_y, page_w) {
                     if self.editor.toggle_task_checked(task) {
                         self.drag_selecting = false;
@@ -1451,39 +1599,63 @@ impl App {
                             self.caret_visible = true;
                             self.caret_blink_next = now + CARET_BLINK_PERIOD;
                         }
-                    } else if self.editor.select_blocks_between(block, block) {
+                    } else {
+                        self.editor.clear_selection();
                         self.drag_selecting = false;
-                        self.block_drag = Some(BlockDrag { obj: block });
-                        self.caret_visible = true;
+                        self.block_drag = Some(BlockDrag {
+                            obj: block,
+                            origin: (raw.cursor.x, raw.cursor.y),
+                            active: false,
+                        });
+                        self.caret_suspended = true;
+                        self.caret_visible = false;
                         self.caret_blink_next = now + CARET_BLINK_PERIOD;
                     }
-                } else if let Some(byte) = self.editor_hit_test(local_x, local_y, page_w) {
-                    match count {
-                        2 => {
-                            // Double-click selects the whole word. Do NOT
-                            // enter drag-select mode: any tiny mouse motion
-                            // between the second click and the release
-                            // (sub-pixel hand jitter is unavoidable) would
-                            // otherwise extend-from-anchor and shrink the
-                            // selection back to just one side of the word.
-                            self.editor.select_word_at(byte);
-                            self.drag_selecting = false;
+                } else if let Some(pos) = self.editor_hit_test(local_x, local_y, page_w) {
+                    if !self.editor.doc().get(pos.obj).kind.is_text_bearing() {
+                        if shift {
+                            let anchor =
+                                self.editor.anchor().map(|pos| pos.obj).unwrap_or_else(|| {
+                                    self.editor
+                                        .selection()
+                                        .map(|range| range.from.obj)
+                                        .unwrap_or(self.editor.caret().obj)
+                                });
+                            self.editor.select_blocks_between(anchor, pos.obj);
+                        } else {
+                            self.editor.select_blocks_between(pos.obj, pos.obj);
                         }
-                        3 => {
-                            // Triple-click selects the whole line, same
-                            // rationale: don't let jitter shrink it.
-                            self.editor.select_line_at(byte);
-                            self.drag_selecting = false;
-                        }
-                        _ => {
-                            // Single click: position the caret and enter
-                            // drag-select mode so subsequent motion extends
-                            // the selection from here.
-                            self.drag_selecting = true;
-                            if shift {
-                                self.editor.set_caret_extending(byte);
-                            } else {
-                                self.editor.set_caret(byte);
+                        self.drag_selecting = false;
+                        self.block_drag = None;
+                    } else {
+                        self.caret_suspended = false;
+                        match count {
+                            2 => {
+                                // Double-click selects the whole word. Do NOT
+                                // enter drag-select mode: any tiny mouse motion
+                                // between the second click and the release
+                                // (sub-pixel hand jitter is unavoidable) would
+                                // otherwise extend-from-anchor and shrink the
+                                // selection back to just one side of the word.
+                                self.editor.select_word_at(pos);
+                                self.drag_selecting = false;
+                            }
+                            3 => {
+                                // Triple-click selects the whole line, same
+                                // rationale: don't let jitter shrink it.
+                                self.editor.select_line_at(pos);
+                                self.drag_selecting = false;
+                            }
+                            _ => {
+                                // Single click: position the caret and enter
+                                // drag-select mode so subsequent motion extends
+                                // the selection from here.
+                                self.drag_selecting = true;
+                                if shift {
+                                    self.editor.set_caret_extending(pos);
+                                } else {
+                                    self.editor.set_caret(pos);
+                                }
                             }
                         }
                     }
@@ -1495,6 +1667,14 @@ impl App {
                 // the next click in the same spot can build on it.
             }
         }
+        if let Some(drag) = &mut self.block_drag {
+            let dx = raw.cursor.x - drag.origin.0;
+            let dy = raw.cursor.y - drag.origin.1;
+            if raw.mouse_down[MouseButton::Left as usize] && dx * dx + dy * dy >= 9.0 {
+                drag.active = true;
+            }
+        }
+
         if raw.mouse_released[MouseButton::Left as usize] {
             let local_y = raw.cursor.y;
             self.finish_block_drag(local_y, page_w);
@@ -1516,6 +1696,9 @@ impl App {
         let Some(drag) = self.block_drag.take() else {
             return;
         };
+        if !drag.active {
+            return;
+        }
         let Some(drop) = self.editor_drop_indicator(local_y, page_w) else {
             return;
         };
@@ -1570,7 +1753,7 @@ impl App {
         Some(page::hit_test_note(
             engine,
             theme,
-            &self.doc,
+            self.editor.doc(),
             Some(self.editor.caret()),
             &self.images,
             local_x,
@@ -1602,7 +1785,7 @@ impl App {
         page::hit_test_block_gutter(
             engine,
             theme,
-            &self.doc,
+            self.editor.doc(),
             &self.images,
             local_x,
             local_y,
@@ -1630,7 +1813,7 @@ impl App {
         page::hit_test_task_checkbox(
             engine,
             theme,
-            &self.doc,
+            self.editor.doc(),
             &self.images,
             local_x,
             local_y,
@@ -1659,6 +1842,107 @@ impl App {
             page_w,
             &layout,
         )
+    }
+
+    fn selection_toolbar_rect(&self, page_w: f32) -> Option<Rect> {
+        if self.palette.open || self.find.open || self.drag_selecting || self.viewing_trash {
+            return None;
+        }
+        let selection = self.editor.selection()?;
+        let engine = self.engine.as_ref()?;
+        let theme = self.theme();
+        let layout = page::Layout {
+            body_px: self.settings.font_size,
+            line_mult: self.settings.line_height,
+            code_line_numbers: self.settings.code_line_numbers,
+            show_invisibles: self.settings.show_invisibles,
+            source_mode: self.settings.source_mode,
+        };
+        let rect = page::selection_rect_note(
+            engine,
+            theme,
+            self.editor.doc(),
+            Some(selection),
+            &self.images,
+            page_w,
+            self.scroll_y,
+            &layout,
+        )?;
+        let panel_w = SELECTION_TOOLBAR_W.min((page_w - 16.0).max(188.0));
+        let panel_h = SELECTION_TOOLBAR_H;
+        let x =
+            (rect.x + rect.w * 0.5 - panel_w * 0.5).clamp(8.0, (page_w - panel_w - 8.0).max(8.0));
+        let above_y = rect.y - panel_h - SELECTION_TOOLBAR_GAP;
+        let below_y = rect.y + rect.h + SELECTION_TOOLBAR_GAP;
+        let viewport_h = (self.display_size.1 - chrome::STATUS_BAR_H).max(panel_h + 16.0);
+        let y = if above_y >= 8.0 { above_y } else { below_y }
+            .clamp(8.0, (viewport_h - panel_h - 8.0).max(8.0));
+        Some(Rect {
+            x,
+            y,
+            w: panel_w,
+            h: panel_h,
+        })
+    }
+
+    fn selection_toolbar_buttons(&self, panel: Rect) -> [SelectionToolbarButton; 4] {
+        let button = 30.0;
+        let gap = 6.0;
+        let mut x = panel.x + 82.0;
+        let y = panel.y + 4.0;
+        let mut next = |action, label| {
+            let rect = Rect {
+                x,
+                y,
+                w: button,
+                h: button,
+            };
+            x += button + gap;
+            SelectionToolbarButton {
+                rect,
+                action,
+                label,
+            }
+        };
+        [
+            next(SelectionToolbarAction::Bold, "B"),
+            next(SelectionToolbarAction::Italic, "I"),
+            next(SelectionToolbarAction::Strikethrough, "S"),
+            next(SelectionToolbarAction::Code, "</>"),
+        ]
+    }
+
+    fn selection_toolbar_hit(
+        &self,
+        local_x: f32,
+        local_y: f32,
+        page_w: f32,
+    ) -> Option<Option<SelectionToolbarAction>> {
+        let panel = self.selection_toolbar_rect(page_w)?;
+        if !point_in_rect(local_x, local_y, panel) {
+            return None;
+        }
+        for button in self.selection_toolbar_buttons(panel) {
+            if point_in_rect(local_x, local_y, button.rect) {
+                return Some(Some(button.action));
+            }
+        }
+        Some(None)
+    }
+
+    fn apply_selection_toolbar_action(&mut self, action: SelectionToolbarAction) {
+        let Some(range) = self.editor.selection() else {
+            return;
+        };
+        let mark = match action {
+            SelectionToolbarAction::Bold => wisp_doc::Mark::Bold,
+            SelectionToolbarAction::Italic => wisp_doc::Mark::Italic,
+            SelectionToolbarAction::Strikethrough => wisp_doc::Mark::Strikethrough,
+            SelectionToolbarAction::Code => wisp_doc::Mark::Code,
+        };
+        if self.editor.toggle_mark(range, mark) {
+            self.note_edit();
+        }
     }
 
     /// Move the caret one **visual** line up (`direction == -1`) or down
@@ -1755,7 +2039,7 @@ impl App {
                 // keysym directly: Ctrl+S (no Shift) gives XKB_KEY_s =
                 // lowercase 115, NOT uppercase 'S' = 83. Match lowercase.
                 k if ctrl && k == 's' as i32 => self.save_current(),
-                k if ctrl && k == 'n' as i32 => self.new_note(),
+                k if ctrl && k == 'n' as i32 => self.start_new_note(),
                 k if ctrl && k == 'p' as i32 => self.open_palette(),
                 k if ctrl && k == 'f' as i32 => self.open_find(),
                 k if ctrl && k == 'h' as i32 => {
@@ -1777,6 +2061,20 @@ impl App {
                     }
                 }
                 k if ctrl && k == 'a' as i32 => self.editor.select_all(),
+                k if ctrl && (k == 'b' as i32 || k == 'B' as i32) => {
+                    if let Some(range) = self.editor.selection() {
+                        if self.editor.toggle_mark(range, wisp_doc::Mark::Bold) {
+                            self.note_edit();
+                        }
+                    }
+                }
+                k if ctrl && (k == 'i' as i32 || k == 'I' as i32) => {
+                    if let Some(range) = self.editor.selection() {
+                        if self.editor.toggle_mark(range, wisp_doc::Mark::Italic) {
+                            self.note_edit();
+                        }
+                    }
+                }
                 k if ctrl && k == 'c' as i32 => self.copy_selection(),
                 k if ctrl && k == 'x' as i32 => self.cut_selection(),
                 k if ctrl && k == 'v' as i32 => self.paste_clipboard(),
@@ -2083,11 +2381,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let mut st = chrome::ChromeState {
                     view,
                     expanded: app_ref.sidebar_expanded,
+                    viewport_h: app_ref.display_size.1,
                     settings,
                     notes: &note_rows,
                     trash_notes: &trash_rows,
                     note_bodies,
                     current,
+                    show_new_note_placeholder: app_ref.editor_note_unsaved,
                     viewing_trash: app_ref.viewing_trash,
                     data_dir: &data_dir,
                     save_state,
@@ -2111,6 +2411,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         w: 1.0,
                         h: 1.0,
                     },
+                    cursor: app_ref.cursor,
                     cursor_over_text_input: &mut cursor_over_text,
                     first_frame: app_ref.first_frame,
                 };
@@ -2137,23 +2438,53 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             // frame if the user clicks "New Note" in the menu.
             app.pending_panel_right_click = false;
 
-            // Pick the cursor the compositor should show next frame. wisp
-            // wants an I-beam over the editor's text area (matching the
-            // editing affordance) and over lens's textfields; everything
-            // else is the default arrow. iris owns the actual cursor
-            // surface — wisp just tells it which themed cursor to load.
-            let cursor = if app.view == View::Editor
-                && !app.palette.open
-                && !app.find.open
-                && !cursor_over_text
-                && app.cursor.0 >= chrome::sidebar_width(app.sidebar_expanded)
-            {
-                // Over the editor page (and no chrome textfield owns
-                // focus): I-beam.
-                iris::Cursor::Text
-            } else if cursor_over_text {
+            // Pick the cursor the compositor should show next frame. The
+            // editor canvas is mixed-mode: text is editable, but the gutter,
+            // task checkboxes, atomic blocks, and scrollbar are clickable
+            // controls. Reflect that split instead of showing an I-beam over
+            // every pixel right of the sidebar.
+            let cursor = if cursor_over_text {
                 // lens flagged a textfield under the cursor in this build.
                 iris::Cursor::Text
+            } else if app.view == View::Editor && !app.palette.open && !app.find.open {
+                let sidebar_w = chrome::sidebar_width(app.sidebar_expanded);
+                let viewport_h = (app.display_size.1 - chrome::STATUS_BAR_H).max(1.0);
+                let in_editor = app.cursor.0 >= sidebar_w && app.cursor.1 < viewport_h;
+                if !in_editor {
+                    iris::Cursor::Default
+                } else {
+                    let full_w = (app.display_size.0 - sidebar_w).max(1.0);
+                    let (page_w, x_off) = app.editor_column(full_w);
+                    let editor_x = app.cursor.0 - sidebar_w;
+                    let local_x = editor_x - x_off;
+                    let local_y = app.cursor.1;
+                    let on_scrollbar = app
+                        .scroll_thumb
+                        .map(|(tx, ty, tw, th)| {
+                            editor_x >= tx
+                                && editor_x <= tx + tw
+                                && local_y >= ty
+                                && local_y <= ty + th
+                        })
+                        .unwrap_or(false);
+                    let empty_new_note =
+                        app.editor_note_unsaved && app.editor.body().trim().is_empty();
+                    let on_task = app
+                        .editor_task_checkbox_hit(local_x, local_y, page_w)
+                        .is_some();
+                    let on_gutter = app
+                        .editor_block_gutter_hit(local_x, local_y, page_w)
+                        .is_some();
+                    let on_atomic = app
+                        .editor_hit_test(local_x, local_y, page_w)
+                        .map(|pos| !app.editor.doc().get(pos.obj).kind.is_text_bearing())
+                        .unwrap_or(false);
+                    if on_scrollbar || on_task || on_gutter || (on_atomic && !empty_new_note) {
+                        iris::Cursor::Pointer
+                    } else {
+                        iris::Cursor::Text
+                    }
+                }
             } else {
                 iris::Cursor::Default
             };
@@ -2176,7 +2507,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             let full_w = (w - sidebar_w).max(1.0);
             let (page_w, x_off) = app.editor_column(full_w);
             let scroll_y = app.scroll_y;
-            let caret = if app.palette.open || app.find.open {
+            let caret = if app.palette.open
+                || app.find.open
+                || app.block_drag.is_some()
+                || app.caret_suspended
+            {
                 None
             } else {
                 Some(app.editor.caret())
@@ -2223,25 +2558,25 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
 
-            // Pre-load any newly-referenced images before drawing. The Doc
-            // is the editor truth; edits mirror it into `app.doc` in
-            // `note_edit`, so paint must not reparse the plain text view.
+            // Pre-load any newly-referenced images before drawing from the
+            // editor's authoritative Doc. `app.doc` is only a mirror kept for
+            // compatibility with older window code paths.
             if app.store.is_some() {
                 let device_ptr = host.device() as *mut flux::sys::flux_device;
                 let device = BorrowedDevice(device_ptr);
                 let borrowed_device = unsafe { device.as_flux_device() };
-                // Snapshot the image refs so we don't hold an immutable
-                // borrow of `app.parsed_blocks` across the `&mut app.images`
-                // upload call.
-                let image_refs: Vec<String> = app
-                    .doc
-                    .children(app.doc.root())
-                    .iter()
-                    .filter_map(|&id| match &app.doc.get(id).data {
-                        wisp_doc::ObjData::Image { src, .. } => Some(src.clone()),
-                        _ => None,
-                    })
-                    .collect();
+                // Snapshot the image refs so we don't hold a Doc borrow
+                // across the `&mut app.images` upload call.
+                let image_refs: Vec<String> = {
+                    let doc = app.editor.doc();
+                    doc.children(doc.root())
+                        .iter()
+                        .filter_map(|&id| match &doc.get(id).data {
+                            wisp_doc::ObjData::Image { src, .. } => Some(src.clone()),
+                            _ => None,
+                        })
+                        .collect()
+                };
                 for src in &image_refs {
                     if app.images.contains(src) {
                         continue;
@@ -2300,7 +2635,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let local_x = app.cursor.0 - sidebar_w - x_off;
                     let local_y = app.cursor.1;
                     page::hit_test_block_gutter(
-                        engine, theme, &app.doc, images, local_x, local_y, page_w, scroll_y,
+                        engine,
+                        theme,
+                        app.editor.doc(),
+                        images,
+                        local_x,
+                        local_y,
+                        page_w,
+                        scroll_y,
                         &layout,
                     )
                 };
@@ -2308,18 +2650,19 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     page::drop_indicator_at_y(
                         engine,
                         theme,
-                        &app.doc,
+                        app.editor.doc(),
                         images,
                         app.cursor.1 + scroll_y,
                         page_w,
                         &layout,
                     )
                 });
+                let drag_preview = app.block_drag.map(|drag| (drag.obj, app.cursor.1));
                 let metrics = page::paint_note(
                     &canvas_handle,
                     engine,
                     theme,
-                    &app.doc,
+                    app.editor.doc(),
                     caret,
                     selection,
                     preedit,
@@ -2330,8 +2673,40 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     &layout,
                     hovered_block,
                     drop_indicator,
-                    app.caret_visible,
+                    drag_preview,
+                    app.caret_visible && app.block_drag.is_none() && !app.caret_suspended,
                 );
+                if let Some(panel) = app.selection_toolbar_rect(page_w) {
+                    let cursor = (app.cursor.0 - sidebar_w - x_off, app.cursor.1);
+                    paint_selection_toolbar(
+                        &canvas_handle,
+                        engine,
+                        panel,
+                        app.selection_toolbar_buttons(panel),
+                        cursor,
+                    );
+                }
+                if hovered_block.is_some() && app.block_drag.is_none() {
+                    let cursor = (app.cursor.0 - sidebar_w - x_off, app.cursor.1);
+                    paint_block_handle_hint(&canvas_handle, engine, cursor, page_w);
+                }
+                let show_empty_hint = app.editor_note_unsaved
+                    && app.editor.body().trim().is_empty()
+                    && app
+                        .ime_preedit
+                        .as_ref()
+                        .map(|(text, _)| text.is_empty())
+                        .unwrap_or(true);
+                if show_empty_hint {
+                    paint_empty_note_placeholder(
+                        &canvas_handle,
+                        engine,
+                        theme,
+                        &layout,
+                        scroll_y,
+                        app.caret_visible && !app.caret_suspended,
+                    );
+                }
 
                 canvas.restore(); // drop page-centring; keep scale + sidebar
 
@@ -2370,7 +2745,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    iris::Application::run(config, build, Some(paint))?;
+    let run_result = iris::Application::run(config, build, Some(paint));
+    app.borrow_mut().save_all_dirty_drafts();
+    run_result?;
     Ok(())
 }
 
@@ -2439,6 +2816,179 @@ fn count_words_and_chars(body: &str) -> (usize, usize) {
     (words, chars)
 }
 
+fn point_in_rect(x: f32, y: f32, rect: Rect) -> bool {
+    x >= rect.x && x <= rect.x + rect.w && y >= rect.y && y <= rect.y + rect.h
+}
+
+fn draw_centered_label(
+    canvas: &flux::Canvas,
+    engine: &TextEngine,
+    rect: Rect,
+    label: &str,
+    st: &wisp_render::Style,
+) {
+    let m = engine.measure(label, st);
+    let x = rect.x + ((rect.w - m.width) * 0.5).max(0.0);
+    let y = rect.y + ((rect.h - m.height) * 0.5).max(0.0) - 1.0;
+    engine.draw(canvas, x, y, label, st);
+}
+
+fn paint_empty_note_placeholder(
+    canvas: &flux::Canvas,
+    engine: &TextEngine,
+    theme: Theme,
+    layout: &page::Layout,
+    scroll_y: f32,
+    caret_visible: bool,
+) {
+    let y = page::MARGIN - scroll_y;
+    let st = wisp_render::style(layout.body_px, theme.muted);
+    let h = layout.text_h(engine, &st).max(12.0);
+    if caret_visible {
+        canvas.fill_rect(
+            page::MARGIN,
+            y,
+            2.0,
+            h,
+            wisp_render::Rgba::hex(0x3B82F6).to_flux(),
+        );
+    }
+    engine.draw(canvas, page::MARGIN + 10.0, y, "Start typing...", &st);
+}
+
+fn paint_selection_toolbar(
+    canvas: &flux::Canvas,
+    engine: &TextEngine,
+    panel: Rect,
+    buttons: [SelectionToolbarButton; 4],
+    cursor: (f32, f32),
+) {
+    let shadow = wisp_render::Rgba::new(0, 0, 0, 86).to_flux();
+    let bg = wisp_render::Rgba::hex(0x262626).to_flux();
+    let border = wisp_render::Rgba::hex(0x3A3A3A).to_flux();
+    let text = wisp_render::Rgba::hex(0xF2F2F2);
+    let muted = wisp_render::Rgba::hex(0xB8B8B8);
+    let hover = wisp_render::Rgba::new(255, 255, 255, 24).to_flux();
+
+    wisp_render::fill_round_rect(
+        canvas,
+        panel.x,
+        panel.y + 3.0,
+        panel.w,
+        panel.h,
+        10.0,
+        shadow,
+    );
+    wisp_render::fill_round_rect(canvas, panel.x, panel.y, panel.w, panel.h, 10.0, bg);
+    wisp_render::stroke_round_rect(
+        canvas, panel.x, panel.y, panel.w, panel.h, 10.0, border, 1.0,
+    );
+
+    let label_rect = Rect {
+        x: panel.x + 10.0,
+        y: panel.y + 4.0,
+        w: 62.0,
+        h: panel.h - 8.0,
+    };
+    let label_st = wisp_render::style(13.0, text).with_weight(500.0);
+    draw_centered_label(canvas, engine, label_rect, "Text", &label_st);
+    let chevron_st = wisp_render::style(13.0, muted);
+    engine.draw(
+        canvas,
+        label_rect.x + label_rect.w - 5.0,
+        label_rect.y + 7.0,
+        ">",
+        &chevron_st,
+    );
+
+    canvas.fill_rect(panel.x + 78.0, panel.y + 8.0, 1.0, panel.h - 16.0, border);
+
+    for button in buttons {
+        let hovered = point_in_rect(cursor.0, cursor.1, button.rect);
+        if hovered {
+            wisp_render::fill_round_rect(
+                canvas,
+                button.rect.x,
+                button.rect.y,
+                button.rect.w,
+                button.rect.h,
+                6.0,
+                hover,
+            );
+        }
+        let mut st = wisp_render::style(14.0, text);
+        match button.action {
+            SelectionToolbarAction::Bold => st = st.with_weight(700.0),
+            SelectionToolbarAction::Italic => st = st.with_italic(true),
+            SelectionToolbarAction::Code => {
+                st = st
+                    .with_family(wisp_render::Family::FLUX_TEXT_FAMILY_MONO)
+                    .with_weight(600.0);
+            }
+            SelectionToolbarAction::Strikethrough => {}
+        }
+        draw_centered_label(canvas, engine, button.rect, button.label, &st);
+        if button.action == SelectionToolbarAction::Strikethrough {
+            canvas.fill_rect(
+                button.rect.x + 8.0,
+                button.rect.y + button.rect.h * 0.56,
+                button.rect.w - 16.0,
+                1.25,
+                text.to_flux(),
+            );
+        }
+    }
+}
+
+fn paint_block_handle_hint(
+    canvas: &flux::Canvas,
+    engine: &TextEngine,
+    cursor: (f32, f32),
+    page_w: f32,
+) {
+    let primary = "Drag to move";
+    let secondary = "Click or Ctrl+/ to open menu";
+    let primary_st = wisp_render::style(11.0, wisp_render::Rgba::hex(0xEAEAEA)).with_weight(500.0);
+    let secondary_st = wisp_render::style(10.5, wisp_render::Rgba::hex(0xCFCFCF));
+    let primary_m = engine.measure(primary, &primary_st);
+    let secondary_m = engine.measure(secondary, &secondary_st);
+    let w = primary_m.width.max(secondary_m.width) + 16.0;
+    let h = 34.0;
+    let x = (cursor.0 + 14.0).min(page_w - w - 6.0).max(6.0);
+    let y = cursor.1 + 14.0;
+
+    wisp_render::fill_round_rect(
+        canvas,
+        x,
+        y + 2.0,
+        w,
+        h,
+        5.0,
+        wisp_render::Rgba::new(0, 0, 0, 70).to_flux(),
+    );
+    wisp_render::fill_round_rect(
+        canvas,
+        x,
+        y,
+        w,
+        h,
+        5.0,
+        wisp_render::Rgba::hex(0x242424).to_flux(),
+    );
+    wisp_render::stroke_round_rect(
+        canvas,
+        x,
+        y,
+        w,
+        h,
+        5.0,
+        wisp_render::Rgba::hex(0x3A3A3A).to_flux(),
+        1.0,
+    );
+    engine.draw(canvas, x + 8.0, y + 5.0, primary, &primary_st);
+    engine.draw(canvas, x + 8.0, y + 18.0, secondary, &secondary_st);
+}
+
 /// Paint the scrollbar on the right edge of the editor region. Returns the
 /// thumb rect `(x, y, w, h)` if drawn, or `None` when the content fits.
 ///
@@ -2502,4 +3052,181 @@ fn paint_scrollbar(
         theme.muted.with_alpha(140).to_flux(),
     );
     Some((thumb_x, thumb_y, SCROLLBAR_W, thumb_h))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    struct TempApp {
+        root: PathBuf,
+        app: App,
+    }
+
+    impl TempApp {
+        fn with_notes(current_body: &str, other_body: &str) -> Self {
+            let root =
+                std::env::temp_dir().join(format!("wisp-app-test-{}", wisp_core::NoteId::new()));
+            let mut store = Store::open(&root).unwrap();
+            store.acquire_lock().unwrap();
+
+            let mut current = store.create();
+            current.body = current_body.to_string();
+            store.save(&mut current).unwrap();
+            let current_id = current.id;
+
+            let mut other = store.create();
+            other.body = other_body.to_string();
+            store.save(&mut other).unwrap();
+            let other_id = other.id;
+
+            let settings = Settings::default();
+            let aliases = Aliases::new();
+            let groups = Groups::new();
+            let editor = wisp_doc::edit::Editor::new(wisp_md::parse_md(&current.body));
+            let doc = editor.doc().clone();
+            let mut note_bodies = std::collections::HashMap::new();
+            note_bodies.insert(current.id, current.body.clone());
+
+            let app = App {
+                store: Some(store),
+                note: current,
+                editor,
+                doc,
+                dirty: false,
+                store_warning: None,
+                save_error: None,
+                stash: std::collections::HashMap::new(),
+                editor_note_unsaved: false,
+                settings,
+                view: View::Editor,
+                sidebar_expanded: settings.sidebar_expanded,
+                notes: vec![
+                    (other_id, other.title().to_string()),
+                    (current_id, current_body.to_string()),
+                ],
+                trash_notes: Vec::new(),
+                viewing_trash: false,
+                data_dir: root.display().to_string(),
+                scroll_y: 0.0,
+                content_height: 0.0,
+                viewport_height: 0.0,
+                last_caret: 0,
+                last_caret_rect: None,
+                goal_x: None,
+                sidebar_search: chrome::SidebarSearch::new(),
+                sidebar_search_buf: TextBuf::new(256, ""),
+                panel_tab: PanelTab::default(),
+                groups,
+                group_edit_buf: TextBuf::new(128, ""),
+                group_edit_focused: false,
+                palette: chrome::PaletteState::new(),
+                find: chrome::FindState::new(),
+                find_field: chrome::FindField::Query,
+                context_menu: chrome::ContextMenuState::new(),
+                settings_draft: None,
+                note_bodies,
+                aliases,
+                caret_visible: true,
+                caret_blink_next: Instant::now() + CARET_BLINK_PERIOD,
+                caret_suspended: false,
+                last_edit_at: None,
+                autosave_done_since_last_edit: false,
+                dark: false,
+                display_size: (960.0, 640.0),
+                scale: 1.0,
+                engine: None,
+                images: ImageCache::new(),
+                cursor: (0.0, 0.0),
+                drag_selecting: false,
+                scroll_thumb: None,
+                scroll_drag: None,
+                block_drag: None,
+                last_click: None,
+                ime_preedit: None,
+                last_frame: Instant::now(),
+                clipboard: None,
+                pending_actions: Vec::new(),
+                pending_panel_right_click: false,
+                panel_menu_pos: (0.0, 0.0),
+                first_frame: true,
+            };
+
+            TempApp { root, app }
+        }
+    }
+
+    impl Drop for TempApp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn encode_clipboard_image_png_writes_decodable_rgba_png() {
+        let image = arboard::ImageData {
+            width: 2,
+            height: 1,
+            bytes: std::borrow::Cow::Borrowed(&[
+                255, 0, 0, 255, // red
+                0, 0, 255, 255, // blue
+            ]),
+        };
+
+        let png = encode_clipboard_image_png(&image).expect("encode PNG");
+        let decoded = image::load_from_memory(&png)
+            .expect("decode PNG")
+            .to_rgba8();
+
+        assert_eq!(decoded.width(), 2);
+        assert_eq!(decoded.height(), 1);
+        assert_eq!(decoded.as_raw(), image.bytes.as_ref());
+    }
+
+    #[test]
+    fn opening_another_note_persists_current_dirty_body_as_draft() {
+        let mut t = TempApp::with_notes("# Current", "# Other");
+        let current_id = t.app.note.id;
+        let other_id = t.app.notes[0].0;
+
+        let dirty_doc = wisp_md::parse_md("# Current\nunsaved");
+        t.app.editor = wisp_doc::edit::Editor::new(dirty_doc.clone());
+        t.app.doc = dirty_doc;
+        t.app.dirty = true;
+        t.app.open_note(other_id);
+
+        let store = t.app.store.as_ref().unwrap();
+        assert_eq!(
+            store.load_draft(current_id),
+            Some("# Current\n\nunsaved".to_string())
+        );
+        assert_eq!(
+            t.app.stash.get(&current_id),
+            Some(&"# Current\n\nunsaved".to_string())
+        );
+    }
+
+    #[test]
+    fn starting_new_note_persists_current_dirty_body_as_draft() {
+        let mut t = TempApp::with_notes("# Current", "# Other");
+        let current_id = t.app.note.id;
+
+        let dirty_doc = wisp_md::parse_md("# Current\nunsaved");
+        t.app.editor = wisp_doc::edit::Editor::new(dirty_doc.clone());
+        t.app.doc = dirty_doc;
+        t.app.dirty = true;
+        t.app.start_new_note();
+
+        let store = t.app.store.as_ref().unwrap();
+        assert_eq!(
+            store.load_draft(current_id),
+            Some("# Current\n\nunsaved".to_string())
+        );
+        assert_eq!(
+            t.app.stash.get(&current_id),
+            Some(&"# Current\n\nunsaved".to_string())
+        );
+        assert!(t.app.editor_note_unsaved);
+    }
 }

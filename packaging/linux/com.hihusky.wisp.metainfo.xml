@@ -7,13 +7,14 @@
     <name>hihusky</name>
   </developer>
   <name>wisp</name>
-  <summary>A WYSIWYG Markdown notebook</summary>
-  <summary xml:lang="zh-CN">所见即所得的 Markdown 笔记本</summary>
+  <summary>A WYSIWYG notebook</summary>
+  <summary xml:lang="zh-CN">所见即所得的笔记本</summary>
   <description>
     <p>
-      wisp is a note-taking editor for writing Markdown directly in a live
-      rendered document. Notes are stored and managed by the app so writing can
-      start without choosing files or folders.
+      wisp is a note-taking editor for writing in a live rendered document.
+      Notes are stored and managed by the app so writing can start without
+      choosing files or folders. Markdown remains available as a portable
+      serialization and export format.
     </p>
   </description>
   <categories>

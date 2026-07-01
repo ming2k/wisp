@@ -32,7 +32,9 @@ groups inside one `scroll` keyed `"note-list"`:
 
 - **NOTES** — every active note, most-recently-modified first. The host
   supplies them as `NoteRow`s; dirty rows carry `NoteRow::dirty` and render
-  with `*`.
+  with `*`. When the editor holds a brand-new unsaved buffer, this group
+  starts with a selected `New note` placeholder that is not part of the
+  persisted note list.
 - **TRASH** — trashed notes, as `(NoteId, String)` title pairs.
 
 Each note renders as a fixed-width `selectable` row via `sidebar_note_row`, so
@@ -40,6 +42,10 @@ hover fills align with the panel instead of shrinking to the title text. The
 row matching `current` (the note open in the editor) is highlighted. A left
 click pushes `Action::OpenNote(id)`; a right click opens the
 [context menu](#context-menu) overlay anchored at that row's rect.
+
+The `New note` placeholder renders as a selected row for orientation only. It
+has no `NoteId`, so it does not open the note context menu and is replaced by
+a real row after the first edit persists the note.
 
 Trash rows render the same way and pass `in_trash = true` to
 `sidebar_note_row`. Left click opens the trashed note as a read-only preview
@@ -149,9 +155,10 @@ which set of entries the menu shows. It is a small state machine:
 title; the row shows a caret, IME pre-edit text, and an Enter/Esc hint. Enter
 commits through the host (empty text clears the alias). `Trash` pushes
 `Action::TrashNote(id)`. `Restore` pushes `Action::RestoreNote(id)` (moves
-the note back to `notes/`); `Delete permanently` pushes
-`Action::DeletePermanently(id)` (removes `trash/<id>.md`, irreversible). The
+the note back to the active list); `Delete permanently` pushes
+`Action::DeletePermanently(id)` (removes the note from the store,
+irreversible). The
 overlay's open/close lifecycle is owned by chrome via `Frame::overlay_open` /
 `overlay_close` keyed `CTX_MENU_ID`; lens auto-dismisses it on click-outside,
 which chrome detects and resyncs from. Aliases themselves are documented in
-[ADR-0005](../../adr/0005-aliases-sidecar.md).
+[ADR-0010](../../adr/0010-sqlite-store.md).

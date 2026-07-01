@@ -26,9 +26,28 @@ pre-1.0, minor versions may include breaking changes.
   crate is named after the **format/domain** it processes, not the editor
   — the editor is one replaceable consumer of the parsed view, alongside
   the page painter, the search indexer, and the exporter.
+- **Store state consolidated in SQLite.** Notes, trash state, aliases,
+  user-defined groups, and crash-recovery drafts now live in `wisp.db`.
+  Media remain content-addressed files under `media/`, and settings/session
+  remain in the config root. Existing `aliases`, `groups`, and
+  `drafts/*.md` sidecars import automatically on first open and are then
+  removed best-effort so stale files cannot overwrite later DB edits.
 
 ### Editor
 
+- **New-note placeholder in Recents.** Starting a blank note now shows a
+  selected `New note` placeholder at the top of Recents until the first edit
+  persists the note as a real row. The empty editor also keeps an I-beam
+  cursor and shows a muted `Start typing...` hint.
+- **Stronger crash recovery for unsaved notes.** Dirty notes are now written
+  to the crash-recovery draft table before they leave the active editor
+  (switch note, start a new note, preview trash) and once more on normal
+  window close. Autosave failures are surfaced in the status bar and retried
+  instead of being silently marked complete.
+- **Selection formatting toolbar.** Selecting text now shows a compact,
+  rounded floating toolbar near the selection with rich-text actions for
+  bold, italic, strikethrough, and inline code. These actions apply typed
+  document marks directly instead of asking users to type Markdown syntax.
 - **Exit code blocks with `Ctrl+Enter`.** Typing inside a fenced code
   block no longer boxes you in: `Ctrl+Enter` either appends a closing
   fence (matching the opener's backtick count) at the end of the block
@@ -115,15 +134,11 @@ pre-1.0, minor versions may include breaking changes.
   for an **Add to \<group\>** entry per existing group; right-click a note
   inside a group for **Remove from \<group\>**; right-click a group header
   to delete it. Groups are pure presentation over the existing note store —
-  joining or leaving one never moves a note on disk — so the feature layers
-  on top of the durable plain-Markdown format without changing it. A note
-  may belong to any number of groups (or none), and trashed notes are
-  filtered out of the panel automatically.
-- **Plain-text `groups` sidecar.** Membership lives in a single
-  `groups` file at the data root, mirroring `aliases`: one line per group
-  as `name=id,id,…`. Missing files and unparseable lines are skipped, so a
-  hand-edited file can't brick the store. Empty groups survive the
-  round-trip; groups that lose their last member auto-evict.
+  joining or leaving one never moves a note — so the feature layers on top
+  of the durable store without changing note bodies. A note may belong to
+  any number of groups (or none), and trashed notes are filtered out of the
+  panel automatically. Membership is stored in `wisp.db`; groups that lose
+  their last member auto-evict.
 - **Renamed notes panel title.** The Notes tab's panel header is now
   **ALL NOTES** instead of the redundant **NOTES** (the activity strip's
   FileText icon already carries the "notes" meaning; the panel title now
@@ -253,10 +268,10 @@ versions.
   `Ctrl+G` / `Ctrl+Shift+G` jump to the next/previous match even when the
   bar is closed. Selecting text before `Ctrl+F` seeds the query.
 - **Crash recovery via autosaved drafts.** While a note has unsaved edits,
-  wisp writes a shadow copy to `drafts/<id>.md` every ~2.5 s. If wisp or
-  the system exits before you save, the next launch silently loads the
-  draft body and marks the note dirty (shown in the window title and status
-  bar) so you can review before saving. An explicit save deletes its draft.
+  wisp writes a shadow copy into `wisp.db` every ~2.5 s. If wisp or the
+  system exits before you save, the next launch silently loads the draft
+  body and marks the note dirty (shown in the window title and status bar)
+  so you can review before saving. An explicit save deletes its draft.
 - **Window title reflects the current note**: `<title> — wisp`, prefixed
   with `•` while there are unsaved edits. Updates live as you type, save,
   rename, or switch notes.
@@ -270,10 +285,9 @@ versions.
 - Right-click a note row in the sidebar (Working or History) for a context
   menu with **Alias** (set a custom display title that overrides the
   derived first-line title) and **Trash** (moves the note into the sidebar's
-  Trash group). Aliases are persisted in a sidecar `aliases` file at the store
-  root and show up in the sidebar, the `Ctrl+P` palette (which also matches
-  against them), and search. Type inline in the row, `Enter` to save, `Esc` to
-  cancel.
+  Trash group). Aliases are persisted in `wisp.db` and show up in the sidebar,
+  the `Ctrl+P` palette (which also matches against them), and search. Type
+  inline in the row, `Enter` to save, `Esc` to cancel.
 
 ### Changed
 
@@ -395,10 +409,9 @@ versions.
 - Live, Typora-style Markdown rendering: headings, paragraphs, bullets, and
   fenced code blocks render styled, with `**bold**` and `` `code` `` inline.
   The line being edited shows its raw Markdown markers.
-- Auto-managed note store: notes are plain Markdown under the platform data
-  dir, listed most-recently-modified first, with case-insensitive title and
-  body search. The store derives titles and timestamps; empty notes are
-  pruned.
+- Auto-managed note store: notes are Markdown text in `wisp.db`, listed
+  most-recently-modified first, with case-insensitive title and body search.
+  The store derives titles; empty notes are pruned.
 - Inline images: `![alt](src)` renders an embedded picture; images are stored
   content-addressed and deduplicated.
 - Headless rendering: `wisp --png` and `wisp --png-media` render a note to a

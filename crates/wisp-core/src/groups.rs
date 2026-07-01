@@ -1,26 +1,22 @@
-//! User-defined note groups ("favorites"), persisted alongside the store.
+//! User-defined note groups ("favorites").
 //!
 //! A group is a named, ordered set of note ids. The sidebar's Favorites tab
 //! renders one collapsible section per group; clicking a row opens the note.
 //! Groups are pure presentation — they never move or copy notes, so a note
 //! can live in any number of groups (or none) without affecting its on-disk
 //! location. This mirrors [`crate::aliases`]: lightweight user metadata
-//! layered over the plain-Markdown store, lost-on-edit nothing.
+//! layered over the note store, lost-on-edit nothing.
 //!
-//! ## On-disk format
+//! ## Persistence
 //!
-//! A single `groups` file at the store root, next to `aliases` and
-//! `settings`. One entry per line as `<group name>=<id>,<id>,…`; the name is
-//! the text before the first `=` (whitespace-trimmed), the ids after it are
-//! comma-separated Crockford-base32 ids. Empty groups keep the `=` with an
-//! empty RHS so an explicitly-created-but-empty group survives a round-trip.
-//! Missing or unreadable files yield an empty map; unknown lines and
-//! unparseable ids are skipped. As with [`crate::aliases`], embedded newlines
-//! in group names are stripped at save time so one entry can't spawn a
-//! phantom second line on reload.
+//! `Store` persists groups in SQLite. This type is the in-memory map used by
+//! the sidebar. The plain-file [`load`](Self::load) and [`save`](Self::save)
+//! helpers remain for legacy sidecar import and focused unit tests. Their
+//! format is one entry per line as `<group name>=<id>,<id>,...`; empty groups
+//! keep the `=` with an empty RHS so an explicitly-created-but-empty group
+//! survives a round-trip. Malformed lines and unparseable ids are skipped.
 //!
-//! See `docs/adr/` for the design tradeoffs (sidecar file vs. frontmatter vs.
-//! per-note sidecars).
+//! See `docs/adr/0010-sqlite-store.md` for the current persistence decision.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;

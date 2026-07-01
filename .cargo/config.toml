@@ -5,3 +5,5 @@ LENS_BUILD_DIR = "/home/ming/projects/optics/build"
 LENS_SOURCE_DIR = "/home/ming/projects/optics"
 IRIS_BUILD_DIR = "/home/ming/projects/optics/build"
 IRIS_SOURCE_DIR = "/home/ming/projects/optics"
+[unstable]
+codegen-backend = true

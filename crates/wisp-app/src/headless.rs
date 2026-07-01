@@ -52,6 +52,7 @@ pub fn render_to_png(
         &page::Layout::DEFAULT,
         None,
         None,
+        None,
         true,
     );
     canvas.end();
@@ -133,11 +134,13 @@ pub fn render_chrome_to_png(out: &Path) -> Result<(), Box<dyn std::error::Error>
             let mut st = chrome::ChromeState {
                 view: &mut view,
                 expanded: true,
+                viewport_h: H as f32,
                 settings: &mut settings,
                 notes: &notes,
                 trash_notes: &trash_notes,
                 note_bodies: &note_bodies,
                 current: Some(current),
+                show_new_note_placeholder: false,
                 viewing_trash: false,
                 data_dir: "/tmp/wisp",
                 save_state: chrome::SaveState::Saved,
@@ -162,6 +165,7 @@ pub fn render_chrome_to_png(out: &Path) -> Result<(), Box<dyn std::error::Error>
                     w: 0.0,
                     h: 0.0,
                 },
+                cursor: (0.0, 0.0),
                 first_frame: true,
             };
             chrome::build(f, &mut st);

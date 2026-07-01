@@ -29,6 +29,12 @@ pub enum Block {
     Image { alt: String, src: String },
     /// A blockquote line (`> text`). One `Block` per source `>` line.
     Blockquote { text: String },
+    /// A GFM pipe table.
+    Table {
+        aligns: Vec<wisp_doc::Align>,
+        header: Vec<String>,
+        rows: Vec<Vec<String>>,
+    },
     /// A thematic break (`---` / `***` / `___`).
     ThematicBreak,
 }
@@ -171,16 +177,12 @@ pub fn parse_md(body: &str) -> wisp_doc::Doc {
     let mut in_code = false;
     let mut open_backticks: usize = 0;
 
-    // Walk lines with byte-position tracking so each block gets a
-    // source_range — the byte range it occupies in `body`. The renderer
-    // uses these to map the old byte-offset caret onto an IR block
-    // without re-scanning the body.
-    let mut pos = 0usize;
-    for raw_line in body.split_inclusive('\n') {
-        let line = raw_line.strip_suffix('\n').unwrap_or(raw_line);
-        let line_start = pos;
-        let line_end_text = pos + line.len(); // after text, before '\n'
-        pos += raw_line.len();
+    let lines = source_lines_with_ranges(body);
+    let mut i = 0usize;
+    while i < lines.len() {
+        let line = lines[i].text;
+        let line_start = lines[i].start;
+        let line_end_text = lines[i].end_text;
 
         if !in_code {
             if let Some(ticks) = opening_fence(line) {
@@ -189,6 +191,7 @@ pub fn parse_md(body: &str) -> wisp_doc::Doc {
                 open_backticks = ticks;
                 code_start = line_start;
                 code_lang = fence_lang(line);
+                i += 1;
                 continue;
             }
         } else if is_closing_fence(line, open_backticks) {
@@ -198,16 +201,27 @@ pub fn parse_md(body: &str) -> wisp_doc::Doc {
             doc.push_child(root, obj);
             in_code = false;
             open_backticks = 0;
+            i += 1;
             continue;
         }
         if in_code {
             code.push(line.to_string());
+            i += 1;
             continue;
         }
 
         let t = line.trim_end();
         if t.trim().is_empty() {
             flush_para(&mut doc, root, &mut para, &mut para_start, para_end);
+            i += 1;
+            continue;
+        }
+
+        if let Some((mut table, next_i)) = table_at(&lines, i) {
+            flush_para(&mut doc, root, &mut para, &mut para_start, para_end);
+            table.source_range = Some((line_start, lines[next_i - 1].end_text));
+            doc.push_child(root, table);
+            i = next_i;
             continue;
         }
 
@@ -216,6 +230,7 @@ pub fn parse_md(body: &str) -> wisp_doc::Doc {
             let mut obj = wisp_doc::Obj::image(alt, src);
             obj.source_range = Some((line_start, line_end_text));
             doc.push_child(root, obj);
+            i += 1;
             continue;
         }
         if thematic_break(t) {
@@ -223,6 +238,7 @@ pub fn parse_md(body: &str) -> wisp_doc::Doc {
             let mut obj = wisp_doc::Obj::thematic_break();
             obj.source_range = Some((line_start, line_end_text));
             doc.push_child(root, obj);
+            i += 1;
             continue;
         }
         if let Some(quote) = blockquote(t) {
@@ -230,6 +246,7 @@ pub fn parse_md(body: &str) -> wisp_doc::Doc {
             let mut obj = wisp_doc::Obj::blockquote(to_doc_spans(&quote));
             obj.source_range = Some((line_start, line_end_text));
             doc.push_child(root, obj);
+            i += 1;
             continue;
         }
         if let Some(Block::Heading { level, text }) = heading(t) {
@@ -237,6 +254,7 @@ pub fn parse_md(body: &str) -> wisp_doc::Doc {
             let mut obj = wisp_doc::Obj::heading(level, to_doc_spans(&text));
             obj.source_range = Some((line_start, line_end_text));
             doc.push_child(root, obj);
+            i += 1;
             continue;
         }
         if let Some((item, checked)) = task_item(t) {
@@ -244,6 +262,7 @@ pub fn parse_md(body: &str) -> wisp_doc::Doc {
             let mut obj = wisp_doc::Obj::task_item(to_doc_spans(&item), checked);
             obj.source_range = Some((line_start, line_end_text));
             doc.push_child(root, obj);
+            i += 1;
             continue;
         }
         if let Some(item) = bullet(t) {
@@ -251,6 +270,7 @@ pub fn parse_md(body: &str) -> wisp_doc::Doc {
             let mut obj = wisp_doc::Obj::bullet(to_doc_spans(&item));
             obj.source_range = Some((line_start, line_end_text));
             doc.push_child(root, obj);
+            i += 1;
             continue;
         }
 
@@ -259,18 +279,105 @@ pub fn parse_md(body: &str) -> wisp_doc::Doc {
         }
         para_end = line_end_text;
         para.push(t.to_string());
+        i += 1;
     }
 
     // Unterminated fence: keep what we gathered as code rather than dropping it.
     if in_code && !code.is_empty() {
-        let body = code.join("\n");
-        let mut obj = wisp_doc::Obj::code(code_lang, body);
-        obj.source_range = Some((code_start, pos));
+        let code_body = code.join("\n");
+        let mut obj = wisp_doc::Obj::code(code_lang, code_body);
+        obj.source_range = Some((code_start, body.len()));
         doc.push_child(root, obj);
     } else {
         flush_para(&mut doc, root, &mut para, &mut para_start, para_end);
     }
     doc
+}
+
+#[derive(Clone, Copy)]
+struct SourceLine<'a> {
+    text: &'a str,
+    start: usize,
+    end_text: usize,
+}
+
+fn source_lines_with_ranges(body: &str) -> Vec<SourceLine<'_>> {
+    let mut lines = Vec::new();
+    let mut pos = 0usize;
+    for raw_line in body.split_inclusive('\n') {
+        let line = raw_line.strip_suffix('\n').unwrap_or(raw_line);
+        let start = pos;
+        let end_text = pos + line.len();
+        pos += raw_line.len();
+        lines.push(SourceLine {
+            text: line,
+            start,
+            end_text,
+        });
+    }
+    lines
+}
+
+fn table_at(lines: &[SourceLine<'_>], start: usize) -> Option<(wisp_doc::Obj, usize)> {
+    let header = pipe_row_cells(lines.get(start)?.text.trim_end())?;
+    let aligns = table_separator_aligns(lines.get(start + 1)?.text.trim_end())?;
+    if header.len() != aligns.len() {
+        return None;
+    }
+
+    let mut rows = Vec::new();
+    let mut i = start + 2;
+    while let Some(line) = lines.get(i) {
+        let Some(cells) = pipe_row_cells(line.text.trim_end()) else {
+            break;
+        };
+        if cells.len() != header.len() {
+            break;
+        }
+        rows.push(cells.into_iter().map(|cell| to_doc_spans(&cell)).collect());
+        i += 1;
+    }
+
+    let header = header.into_iter().map(|cell| to_doc_spans(&cell)).collect();
+    Some((wisp_doc::Obj::table(aligns, header, rows), i))
+}
+
+fn pipe_row_cells(line: &str) -> Option<Vec<String>> {
+    let t = line.trim();
+    if !t.starts_with('|') || !t.ends_with('|') || t.len() < 3 {
+        return None;
+    }
+    let inner = &t[1..t.len() - 1];
+    let cells: Vec<String> = inner
+        .split('|')
+        .map(|cell| cell.trim().to_string())
+        .collect();
+    if cells.is_empty() {
+        None
+    } else {
+        Some(cells)
+    }
+}
+
+fn table_separator_aligns(line: &str) -> Option<Vec<wisp_doc::Align>> {
+    let cells = pipe_row_cells(line)?;
+    let mut aligns = Vec::with_capacity(cells.len());
+    for cell in cells {
+        let c = cell.trim();
+        let left = c.starts_with(':');
+        let right = c.ends_with(':');
+        let dashes = c.trim_matches(':');
+        if dashes.len() < 3 || !dashes.bytes().all(|b| b == b'-') {
+            return None;
+        }
+        aligns.push(match (left, right) {
+            (true, true) => wisp_doc::Align::Center,
+            (true, false) => wisp_doc::Align::Left,
+            (false, true) => wisp_doc::Align::Right,
+            (false, false) => wisp_doc::Align::None,
+        });
+    }
+    Some(aligns)
 }
 
 /// Pop any accumulated paragraph lines into a single `Paragraph` object
@@ -383,7 +490,18 @@ fn project_to_blocks(doc: &wisp_doc::Doc) -> Vec<Block> {
                 text: spans_to_markup(spans),
             }),
             wisp_doc::ObjData::ThematicBreak => out.push(Block::ThematicBreak),
-            wisp_doc::ObjData::Table { .. } => {}
+            wisp_doc::ObjData::Table {
+                aligns,
+                header,
+                rows,
+            } => out.push(Block::Table {
+                aligns: aligns.clone(),
+                header: header.iter().map(|cell| spans_to_markup(cell)).collect(),
+                rows: rows
+                    .iter()
+                    .map(|row| row.iter().map(|cell| spans_to_markup(cell)).collect())
+                    .collect(),
+            }),
             // The root Page container is never a child of itself in
             // practice; skip defensively if it ever is.
             wisp_doc::ObjData::Page { .. } => {}
@@ -1164,6 +1282,39 @@ mod tests {
     }
 
     #[test]
+    fn serialize_md_preserves_selected_non_text_blocks() {
+        let src = "![alt](media/a.png)\n\n---\n\n| Name | Status |\n|---|---:|\n| wisp | ok |";
+        let doc = parse_md(src);
+        let kids = doc.children(doc.root()).to_vec();
+        let mut editor = wisp_doc::edit::Editor::new(doc);
+
+        assert!(editor.select_blocks_between(kids[0], kids[2]));
+
+        let selected = editor
+            .selected_blocks_doc()
+            .expect("full non-text block selection");
+        let out = serialize_md(&selected);
+        let reparsed = parse_md(&out);
+        let kinds: Vec<_> = reparsed
+            .children(reparsed.root())
+            .iter()
+            .map(|&id| reparsed.get(id).kind)
+            .collect();
+
+        assert_eq!(
+            kinds,
+            vec![
+                wisp_doc::ObjKind::Image,
+                wisp_doc::ObjKind::ThematicBreak,
+                wisp_doc::ObjKind::Table,
+            ]
+        );
+        assert!(out.contains("![alt](media/a.png)"), "{out:?}");
+        assert!(out.contains("---"), "{out:?}");
+        assert!(out.contains("| Name | Status |"), "{out:?}");
+    }
+
+    #[test]
     fn parse_md_blockquote_is_a_child_blockquote_obj() {
         let doc = parse_md("> a quote");
         let obj = doc.get(doc.children(doc.root())[0]);
@@ -1204,6 +1355,40 @@ mod tests {
                 wisp_doc::ObjKind::Paragraph,
             ]
         );
+    }
+
+    #[test]
+    fn parse_md_pipe_table_becomes_table_obj() {
+        let doc = parse_md("| Name | Status |\n|:---|---:|\n| wisp | ok |");
+        let obj = doc.get(doc.children(doc.root())[0]);
+
+        assert_eq!(obj.kind, wisp_doc::ObjKind::Table);
+        match &obj.data {
+            wisp_doc::ObjData::Table {
+                aligns,
+                header,
+                rows,
+            } => {
+                assert_eq!(aligns, &[wisp_doc::Align::Left, wisp_doc::Align::Right]);
+                assert_eq!(header.len(), 2);
+                assert_eq!(header[0][0].text, "Name");
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0][1][0].text, "ok");
+            }
+            other => panic!("expected Table, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn serialize_md_round_trips_pipe_table() {
+        let src = "| Name | Status |\n|:---|---:|\n| wisp | ok |";
+        let reparsed = parse_md(&serialize_md(&parse_md(src)));
+        let obj = reparsed.get(reparsed.children(reparsed.root())[0]);
+
+        assert_eq!(obj.kind, wisp_doc::ObjKind::Table);
+        let out = serialize_md(&parse_md(src));
+        assert!(out.contains("| Name | Status |"), "table header: {out:?}");
+        assert!(out.contains("|:---|---:|"), "table separator: {out:?}");
     }
 
     #[test]

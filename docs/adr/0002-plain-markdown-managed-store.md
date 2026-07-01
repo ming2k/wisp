@@ -1,6 +1,6 @@
 # ADR-0002: Notes are plain Markdown in an auto-managed store
 
-- Status: Accepted (amended by 0009)
+- Status: Superseded by ADR-0010
 - Date: 2026-06-16
 
 ## Context

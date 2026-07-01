@@ -18,36 +18,38 @@ use wisp_core::{FontFamily, NoteId, Settings, StartupMode, ThemeMode};
 use crate::page::Highlight;
 
 /// Width of the always-visible activity strip, logical pixels.
-pub const STRIP_W: f32 = 48.0;
+pub const STRIP_W: f32 = 44.0;
 /// Width of the note-list panel shown when the sidebar is expanded.
-pub const PANEL_W: f32 = 256.0;
+pub const PANEL_W: f32 = 220.0;
 /// Height of the bottom status bar in the editor view. The editor's
 /// viewport is shortened by this so the bar never overlaps the page.
 ///
 /// lens labels currently paint with the theme's built-in 8px text inset,
 /// so this must be tall enough for 11px status text plus that inset.
 pub const STATUS_BAR_H: f32 = 30.0;
-const PANEL_PAD: f32 = 12.0;
-const PANEL_ROW_GAP: f32 = 6.0;
-const PANEL_GROUP_GAP: f32 = 10.0;
-const PANEL_TITLE_H: f32 = 44.0;
-const SEARCH_FIELD_W: f32 = 192.0;
-const NOTE_ROW_INDENT: f32 = 14.0;
+const PANEL_PAD: f32 = 18.0;
+const PANEL_ROW_GAP: f32 = 3.0;
+const PANEL_GROUP_GAP: f32 = 8.0;
+const PANEL_TITLE_H: f32 = 30.0;
+const SEARCH_FIELD_W: f32 = 164.0;
+const NOTE_ROW_H: f32 = 30.0;
 /// Sidebar scrollbar width, logical px. Mirrors the `scrollbar_width`
 /// token configured in [`chrome_theme`]: lens reserves this much
 /// cross-axis space inside a scrolling panel, so [`NOTE_ROW_W`] subtracts
 /// it too and rows never paint under the thumb (and don't reflow when the
 /// bar appears/disappears). Keep the two values in sync.
-const SIDEBAR_SCROLLBAR_W: f32 = 8.0;
-const NOTE_ROW_W: f32 = PANEL_W - PANEL_PAD * 2.0 - NOTE_ROW_INDENT - SIDEBAR_SCROLLBAR_W;
+const SIDEBAR_SCROLLBAR_W: f32 = 6.0;
+const NOTE_ROW_W: f32 = PANEL_W - PANEL_PAD * 2.0 - SIDEBAR_SCROLLBAR_W;
 
-/// Settings form layout, logical px.
-const SETTINGS_PAD: f32 = 20.0;
-const SETTINGS_GAP: f32 = 8.0;
-/// Extra breathing room between labelled sections (on top of `SETTINGS_GAP`).
+/// Settings panel layout, logical px.
+const SETTINGS_PANEL_W: f32 = 680.0;
+const SETTINGS_NAV_W: f32 = 180.0;
+const SETTINGS_BODY_W: f32 = SETTINGS_PANEL_W - SETTINGS_NAV_W;
+const SETTINGS_PAD: f32 = 18.0;
+const SETTINGS_ROW_H: f32 = 60.0;
 const SETTINGS_SECTION_GAP: f32 = 16.0;
-/// Size of the small caption label sitting just above each settings control.
-const SETTINGS_CAPTION_SIZE: f32 = 12.0;
+const SETTINGS_LABEL_W: f32 = 230.0;
+const SETTINGS_CONTROL_W: f32 = 180.0;
 /// Font sizes offered in the body-text dropdown, logical px. Kept within the
 /// [`MIN_FONT_SIZE`]..[`MAX_FONT_SIZE`] clamping range.
 const FONT_SIZES: [f32; 11] = [
@@ -126,9 +128,9 @@ pub fn chrome_theme(dark: bool) -> Theme {
     } else {
         (0x00, 0x00, 0x00)
     };
-    let track_a = if dark { 0x14 } else { 0x10 };
+    let track_a = if dark { 0x00 } else { 0x08 };
     theme
-        .with_corner_radius(4.0)
+        .with_corner_radius(6.0)
         .with_border_width(1.0)
         // Calm active state for the activity strip: drop the accent bar and
         // accent-tinted glyph, keep only the background tint. The strip
@@ -138,26 +140,19 @@ pub fn chrome_theme(dark: bool) -> Theme {
         .with_scrollbar_radius(SIDEBAR_SCROLLBAR_W * 0.5)
         .with_scrollbar_min_thumb_h(28.0)
         .with_scrollbar_track_color(Color::rgba(pr, pg, pb, track_a))
-        .with_scrollbar_thumb_color(Color::rgba(pr, pg, pb, 0x33))
-        .with_scrollbar_thumb_hover_color(Color::rgba(pr, pg, pb, 0x66))
-        .with_scrollbar_thumb_active_color(Color::rgba(pr, pg, pb, 0x99))
+        .with_scrollbar_thumb_color(Color::rgba(pr, pg, pb, if dark { 0x26 } else { 0x2a }))
+        .with_scrollbar_thumb_hover_color(Color::rgba(pr, pg, pb, if dark { 0x4a } else { 0x44 }))
+        .with_scrollbar_thumb_active_color(Color::rgba(pr, pg, pb, if dark { 0x72 } else { 0x66 }))
 }
 
 fn chrome_surfaces(theme: Theme) -> ChromeSurfaces {
-    // Keep the sidebar surfaces close enough that the strip and panel read as
-    // one piece of chrome, while the strip remains identifiable by the icon
-    // column. Stronger deltas create a visible gutter between the two columns.
-    let bg = theme.bg();
-    let (panel_delta, strip_delta) = if theme.is_dark() { (-4, -8) } else { (4, -3) };
-    let panel = shift_color(bg, panel_delta);
-    let strip = shift_color(bg, strip_delta);
+    let panel = if theme.is_dark() {
+        Color::rgba(0x1f, 0x1f, 0x1f, 0xff)
+    } else {
+        Color::rgba(0xf6, 0xf6, 0xf4, 0xff)
+    };
+    let strip = panel;
     ChromeSurfaces { strip, panel }
-}
-
-fn shift_color(color: Color, delta: i16) -> Color {
-    let (r, g, b, a) = color.components();
-    let shift = |v: u8| (v as i16 + delta).clamp(0, 255) as u8;
-    Color::rgba(shift(r), shift(g), shift(b), a)
 }
 
 /// A request from the chrome to be applied by the app after the frame (kept
@@ -403,8 +398,8 @@ pub struct ContextMenuState {
     /// the Notes / Search panels (or for trashed rows, where group
     /// operations don't apply).
     pub target_group: Option<String>,
-    /// Anchor rect (last-frame geometry of the right-clicked row), in UI
-    /// logical pixels. Used to position the overlay.
+    /// Anchor rect for the menu, in UI logical pixels. Right-click menus use
+    /// a 1px rect at the cursor so the popup tracks the actual click point.
     pub anchor: Rect,
     /// When `true`, the menu shows the alias text editor instead of the
     /// action list.
@@ -755,6 +750,10 @@ mod find_tests {
 pub struct ChromeState<'a> {
     pub view: &'a mut View,
     pub expanded: bool,
+    /// Current window/content height in logical pixels. The activity strip
+    /// uses this to keep bottom-pinned controls independent of main content
+    /// height.
+    pub viewport_h: f32,
     pub settings: &'a mut Settings,
     /// Every active note, most-recently-modified first. The host refreshes
     /// this from `Store::list` whenever the set or ordering changes (save,
@@ -767,6 +766,10 @@ pub struct ChromeState<'a> {
     pub note_bodies: &'a HashMap<NoteId, String>,
     /// Note currently open in the editor, highlighted in the list.
     pub current: Option<NoteId>,
+    /// True when the current editor note is a brand-new blank buffer with no
+    /// persisted row yet. The notes panel renders a temporary selected row
+    /// for orientation, but it is not part of `notes`.
+    pub show_new_note_placeholder: bool,
     /// True when the editor is previewing a trashed note read-only. The
     /// status bar reflects this so the user knows why their keystrokes
     /// don't land; restore / permanently delete are reachable via the
@@ -820,6 +823,9 @@ pub struct ChromeState<'a> {
     /// this after the build.
     pub panel_menu_open: bool,
     pub panel_menu_anchor: Rect,
+    /// Current cursor position in UI logical pixels. Used to anchor row
+    /// context menus to the actual right-click point.
+    pub cursor: (f32, f32),
     /// Output: set to `true` by the build when the cursor is over a
     /// text-input widget (the search field) so the host can show a text
     /// (I-beam) cursor instead of the default arrow. The host zeroes it
@@ -834,6 +840,8 @@ pub struct ChromeState<'a> {
 /// Build one frame of chrome: activity strip, optional note-list panel, and the
 /// main region (settings page, or empty so wisp paints the editor there).
 pub fn build(f: &mut Frame, st: &mut ChromeState<'_>) {
+    apply_chrome_theme_overrides(f);
+
     let surfaces = chrome_surfaces(f.theme());
 
     // The implicit root is a column, so grow the chrome row to the full window
@@ -854,68 +862,81 @@ pub fn build(f: &mut Frame, st: &mut ChromeState<'_>) {
         } else {
             PanelTab::Notes
         };
-        f.size_next(STRIP_W, 0.0);
-        f.column_ex(
+        let panel_visible = st.expanded && *st.view == View::Editor;
+        let sidebar_w = sidebar_width(panel_visible);
+        let chrome_h = st.viewport_h.max(1.0);
+        f.size_next(sidebar_w, chrome_h);
+        f.row_ex(
             &LayoutOpts {
-                bg: surfaces.strip,
+                width: sidebar_w,
+                height: chrome_h,
+                bg: surfaces.panel,
                 ..Default::default()
             },
             |f| {
-                f.size_next(STRIP_W, STRIP_W);
-                if f.icon_button_active(Icon::FileText, active_tab == PanelTab::Notes) {
-                    select_panel_tab(st, PanelTab::Notes);
-                }
-                f.size_next(STRIP_W, STRIP_W);
-                if f.icon_button_active(Icon::Search, active_tab == PanelTab::Search) {
-                    select_panel_tab(st, PanelTab::Search);
-                }
-                f.size_next(STRIP_W, STRIP_W);
-                if f.icon_button_active(Icon::Star, active_tab == PanelTab::Favorites) {
-                    select_panel_tab(st, PanelTab::Favorites);
-                }
-                f.spacer(6.0);
-                // Push the settings gear to the bottom of the strip.
-                f.flex(1.0);
-                f.spacer(0.0);
-                f.size_next(STRIP_W, STRIP_W);
-                if f.icon_button_active(Icon::Settings, *st.view == View::Settings) {
-                    // Settings replaces the main region; it has no sidebar
-                    // panel of its own. Collapse any open panel so the
-                    // notes/search/favorites list doesn't sit next to the
-                    // settings page. Leaving Settings via a panel tab
-                    // re-expands the panel (see `select_panel_tab`).
-                    if *st.view != View::Settings {
-                        *st.view = View::Settings;
-                        if st.expanded {
-                            st.actions.push(Action::ToggleSidebar);
+                f.column_ex(
+                    &LayoutOpts {
+                        width: STRIP_W,
+                        height: chrome_h,
+                        bg: surfaces.strip,
+                        ..Default::default()
+                    },
+                    |f| {
+                        f.size_next(STRIP_W, STRIP_W);
+                        if f.icon_button(Icon::FileText) {
+                            select_panel_tab(st, PanelTab::Notes);
                         }
-                    }
+                        f.size_next(STRIP_W, STRIP_W);
+                        if f.icon_button(Icon::Search) {
+                            select_panel_tab(st, PanelTab::Search);
+                        }
+                        f.size_next(STRIP_W, STRIP_W);
+                        if f.icon_button(Icon::Star) {
+                            select_panel_tab(st, PanelTab::Favorites);
+                        }
+                        f.spacer((chrome_h - STRIP_W * 4.0 - 6.0).max(6.0));
+                        f.size_next(STRIP_W, STRIP_W);
+                        if f.icon_button(Icon::Settings) {
+                            // Settings replaces the main region; it has no sidebar
+                            // panel of its own. Collapse any open panel so the
+                            // notes/search/favorites list doesn't sit next to the
+                            // settings page. Leaving Settings via a panel tab
+                            // re-expands the panel (see `select_panel_tab`).
+                            if *st.view != View::Settings {
+                                *st.view = View::Settings;
+                                if st.expanded {
+                                    st.actions.push(Action::ToggleSidebar);
+                                }
+                            }
+                        }
+                    },
+                );
+
+                // --- sidebar panel (collapsible) ----------------------------------
+                // Three mutually-exclusive views share the panel: the notes list
+                // (FileText tab), the quick-filter results (Search tab), and the
+                // user-defined groups (Star tab). The strip owns the switch; the
+                // panel just renders whichever view is active. When the panel is
+                // collapsed the host resets `panel_tab` to Notes (and closes the
+                // search field), so re-expanding always lands in the notes view
+                // unless the user clicks another strip icon.
+                if panel_visible {
+                    f.column_ex(
+                        &LayoutOpts {
+                            width: PANEL_W,
+                            height: chrome_h,
+                            bg: surfaces.panel,
+                            ..Default::default()
+                        },
+                        |f| match active_tab {
+                            PanelTab::Search => build_search_panel(f, st),
+                            PanelTab::Favorites => build_favorites_panel(f, st),
+                            PanelTab::Notes => build_notes_panel(f, st),
+                        },
+                    );
                 }
             },
         );
-
-        // --- sidebar panel (collapsible) ----------------------------------
-        // Three mutually-exclusive views share the panel: the notes list
-        // (FileText tab), the quick-filter results (Search tab), and the
-        // user-defined groups (Star tab). The strip owns the switch; the
-        // panel just renders whichever view is active. When the panel is
-        // collapsed the host resets `panel_tab` to Notes (and closes the
-        // search field), so re-expanding always lands in the notes view
-        // unless the user clicks another strip icon.
-        if st.expanded {
-            f.size_next(PANEL_W, 0.0);
-            f.column_ex(
-                &LayoutOpts {
-                    bg: surfaces.panel,
-                    ..Default::default()
-                },
-                |f| match active_tab {
-                    PanelTab::Search => build_search_panel(f, st),
-                    PanelTab::Favorites => build_favorites_panel(f, st),
-                    PanelTab::Notes => build_notes_panel(f, st),
-                },
-            );
-        }
 
         // --- main region ---------------------------------------------------
         f.flex(1.0);
@@ -954,6 +975,12 @@ pub fn build(f: &mut Frame, st: &mut ChromeState<'_>) {
         // clean. If no row was right-clicked, it's already false.
         st.context_menu.opened_this_frame = false;
     });
+}
+
+fn apply_chrome_theme_overrides(f: &mut Frame) {
+    // The windowed Iris path installs the default Lens theme before Wisp gets
+    // a frame. Apply Wisp's chrome tokens before any widgets are rendered.
+    f.set_theme(chrome_theme(f.theme().is_dark()));
 }
 
 /// Handle a strip-icon click for `tab`. Shared by FileText / Search / Star.
@@ -1014,7 +1041,6 @@ fn activate_panel_tab(st: &mut ChromeState<'_>, tab: PanelTab) {
 /// supplied by the host) followed by the trashed-note group. Dirty rows
 /// carry an `*`; the row matching `st.current` is highlighted.
 fn build_notes_panel(f: &mut Frame, st: &mut ChromeState<'_>) {
-    panel_title(f, "NOTES");
     f.column_ex(
         &LayoutOpts {
             flex: 1.0,
@@ -1033,10 +1059,13 @@ fn build_notes_panel(f: &mut Frame, st: &mut ChromeState<'_>) {
                 // switch case: when the user leaves the Notes strip and
                 // comes back, lens recreates the nodes (has_prev=false),
                 // and the defaults are re-applied.
-                f.collapsing_set_open("NOTES", true);
-                f.collapsing_set_open("TRASH", false);
-                f.collapsing("NOTES", |f| {
-                    if st.notes.is_empty() {
+                f.collapsing_set_open("Recents", true);
+                f.collapsing_set_open("Trash", false);
+                f.collapsing("Recents", |f| {
+                    if st.show_new_note_placeholder {
+                        sidebar_new_note_placeholder(f, st);
+                    }
+                    if st.notes.is_empty() && !st.show_new_note_placeholder {
                         sidebar_child_label(f, "No notes yet");
                     }
                     for note in st.notes {
@@ -1056,7 +1085,7 @@ fn build_notes_panel(f: &mut Frame, st: &mut ChromeState<'_>) {
                 });
 
                 f.spacer(PANEL_GROUP_GAP);
-                f.collapsing("TRASH", |f| {
+                f.collapsing("Trash", |f| {
                     if st.trash_notes.is_empty() {
                         sidebar_child_label(f, "Trash is empty");
                     }
@@ -1372,17 +1401,12 @@ fn build_status_bar(f: &mut Frame, st: &mut ChromeState<'_>) {
     // never exceeds a 480px-wide window (the smallest we expect wisp to
     // run in). Detailed shortcuts live in docs/how-to and the README.
     let right = if st.viewing_trash {
-        "Right-click for restore / delete"
+        "Read-only"
     } else {
         match *st.view {
-            View::Editor => {
-                if st.settings.source_mode {
-                    "Ctrl+/ preview · Ctrl+S save"
-                } else {
-                    "Ctrl+/ source mode · Ctrl+S save · Ctrl+F find"
-                }
-            }
-            View::Settings => "Esc back to editor",
+            View::Editor if st.settings.source_mode => "Source",
+            View::Editor => "Preview",
+            View::Settings => "Settings",
         }
     };
     f.size_next(0.0, STATUS_BAR_H);
@@ -1409,12 +1433,14 @@ fn build_status_bar(f: &mut Frame, st: &mut ChromeState<'_>) {
                     ..Default::default()
                 },
                 |f| {
-                    f.label_sized(&left, 11.0);
+                    f.spacer(8.0);
+                    f.label_compact_sized(&left, 11.0);
                     // Flex spacer absorbs any slack between the two labels so
                     // they sit at the window edges without overflowing.
                     f.flex(1.0);
                     f.spacer(0.0);
-                    f.label_sized(right, 11.0);
+                    f.label_compact_sized(right, 11.0);
+                    f.spacer(8.0);
                 },
             );
         },
@@ -1470,10 +1496,6 @@ fn build_find_bar(f: &mut Frame, st: &mut ChromeState<'_>) {
             }
         }
     });
-    f.label_sized(
-        "Enter=next · Shift+Enter=prev · Ctrl+Enter=replace · Esc=close · Ctrl+H=toggle replace",
-        11.0,
-    );
 }
 
 /// Render one borderless selectable row. Returns `true` on left-click (so the
@@ -1496,44 +1518,61 @@ fn sidebar_note_row(
 ) -> bool {
     if st.context_menu.is_editing() && st.context_menu.target == Some(id) {
         let label = alias_edit_label(st.context_menu);
-        f.row(|f| {
-            f.spacer(NOTE_ROW_INDENT);
-            f.size_next(NOTE_ROW_W, 0.0);
-            f.selectable(&label, true);
-        });
-        f.row(|f| {
-            f.spacer(NOTE_ROW_INDENT);
-            f.size_next(NOTE_ROW_W, 0.0);
-            f.label_sized("Enter save · Esc cancel", 11.0);
-        });
+        sidebar_note_row_body(f, &label, true);
+        sidebar_child_label(f, "Enter save · Esc cancel");
         return false;
     }
 
-    let mut clicked = false;
-    f.row(|f| {
-        f.spacer(NOTE_ROW_INDENT);
-        f.size_next(NOTE_ROW_W, 0.0);
-        clicked = f.selectable(label, selected);
-        // `f.response()` carries the *just-built* selectable's interaction
-        // flags, including `right_clicked`. lens fires it on the release
-        // edge inside the row's prev-frame rect.
-        let r = f.response();
-        if r.right_clicked {
-            // Record the target and anchor; the actual overlay_open happens
-            // in `build_context_menu` so the overlay id is hashed in the same
-            // scope where the overlay is rendered (lens ids are scoped).
-            st.context_menu.open(id, in_trash, in_group, r.rect);
-        }
-    });
+    let clicked = sidebar_note_row_body(f, label, selected);
+    // `f.response()` carries the just-built selectable's interaction flags,
+    // including `right_clicked`.
+    let r = f.response();
+    if r.right_clicked {
+        // Record the target and anchor; the actual overlay_open happens
+        // in `build_context_menu` so the overlay id is hashed in the same
+        // scope where the overlay is rendered (lens ids are scoped).
+        st.context_menu.open(
+            id,
+            in_trash,
+            in_group,
+            Rect {
+                x: st.cursor.0,
+                y: st.cursor.1,
+                w: 1.0,
+                h: 1.0,
+            },
+        );
+    }
     clicked
 }
 
+fn sidebar_new_note_placeholder(f: &mut Frame, st: &mut ChromeState<'_>) {
+    sidebar_note_row_body(f, "New note", true);
+    if f.response().right_clicked {
+        // This row has no NoteId, so suppress the background menu rather
+        // than exposing note actions for a non-persisted buffer.
+        st.panel_menu_open = false;
+    }
+}
+
 fn sidebar_child_label(f: &mut Frame, label: &str) {
-    f.row(|f| {
-        f.spacer(NOTE_ROW_INDENT);
-        f.size_next(NOTE_ROW_W, 0.0);
-        f.label_sized(label, 12.0);
-    });
+    f.size_next(NOTE_ROW_W, 24.0);
+    f.row_ex(
+        &LayoutOpts {
+            width: NOTE_ROW_W,
+            height: 24.0,
+            cross: Align::Center,
+            ..Default::default()
+        },
+        |f| {
+            f.label_sized(label, 12.0);
+        },
+    );
+}
+
+fn sidebar_note_row_body(f: &mut Frame, label: &str, selected: bool) -> bool {
+    f.size_next(NOTE_ROW_W, NOTE_ROW_H);
+    f.selectable(label, selected)
 }
 
 fn note_label(title: &str, dirty: bool) -> String {
@@ -1583,6 +1622,35 @@ pub const CTX_MENU_ID: &str = "note-context-menu";
 /// the sidebar background, not on a row).
 pub const PANEL_MENU_ID: &str = "panel-context-menu";
 
+const MENU_ROW_H: f32 = 40.0;
+const MENU_MIN_W: f32 = 220.0;
+
+fn context_menu_opts(theme: Theme) -> OverlayOpts {
+    OverlayOpts {
+        gap: 0.0,
+        pad: 4.0,
+        cross: Align::Stretch,
+        bg: if theme.is_dark() {
+            Color::rgba(0x20, 0x20, 0x20, 0xff)
+        } else {
+            Color::rgba(0xff, 0xff, 0xff, 0xff)
+        },
+        border: if theme.is_dark() {
+            Color::rgba(0x35, 0x35, 0x35, 0xff)
+        } else {
+            Color::rgba(0xd8, 0xd8, 0xd8, 0xff)
+        },
+        border_width: 1.0,
+        radius: 8.0,
+        min_width: MENU_MIN_W,
+    }
+}
+
+fn menu_item(f: &mut Frame, label: &str) -> bool {
+    f.size_next(0.0, MENU_ROW_H);
+    f.selectable(label, false)
+}
+
 /// Panel empty-space context menu. Shown when the user right-clicks the
 /// sidebar background (not a row). Host sets `panel_menu_open` +
 /// `panel_menu_anchor`; this opens the overlay, renders "New Note", and
@@ -1595,13 +1663,17 @@ fn build_panel_menu(f: &mut Frame, st: &mut ChromeState<'_>) {
         f.overlay_open(PANEL_MENU_ID);
     }
     st.panel_menu_open = false;
-    let opts = OverlayOpts::default();
+    let opts = context_menu_opts(f.theme());
+    let mut close = false;
     f.overlay(PANEL_MENU_ID, st.panel_menu_anchor, &opts, |f| {
-        if f.button("New Note") {
+        if menu_item(f, "New Note") {
             st.actions.push(Action::NewNote);
-            f.overlay_close(PANEL_MENU_ID);
+            close = true;
         }
     });
+    if close {
+        f.overlay_close(PANEL_MENU_ID);
+    }
 }
 
 /// Render the right-click context menu as a lens overlay. The overlay is
@@ -1653,43 +1725,33 @@ fn build_context_menu(f: &mut Frame, st: &mut ChromeState<'_>) {
         return;
     }
 
-    // Sensible min width for the menu regardless of anchor size.
-    let opts = OverlayOpts {
-        gap: 2.0,
-        pad: 4.0,
-        cross: Align::Stretch,
-        bg: f.theme().bg(),
-        border: f.theme().border(),
-        border_width: 1.0,
-        radius: 4.0,
-        min_width: 180.0,
-    };
+    let opts = context_menu_opts(f.theme());
     f.overlay(CTX_MENU_ID, st.context_menu.anchor, &opts, |f| {
         // Context-menu entries are flat rows, not filled buttons. Trash
         // targets get Restore / Delete permanently; active notes get the
         // usual Alias / Trash pair.
         if st.context_menu.target_in_trash {
-            if f.selectable("Restore", false) {
+            if menu_item(f, "Restore") {
                 let id = st.context_menu.target.expect("menu requires a target note");
                 st.actions.push(Action::RestoreNote(id));
                 st.context_menu.close();
                 st.context_menu.close_overlay = true;
             }
-            if f.selectable("Delete permanently", false) {
+            if menu_item(f, "Delete permanently") {
                 let id = st.context_menu.target.expect("menu requires a target note");
                 st.actions.push(Action::DeletePermanently(id));
                 st.context_menu.close();
                 st.context_menu.close_overlay = true;
             }
         } else {
-            if f.selectable("Alias", false) {
+            if menu_item(f, "Alias") {
                 // Pre-fill with the existing alias (or the row's derived
                 // title) so the user starts from something recognizable.
                 let id = st.context_menu.target.expect("menu requires a target note");
                 let initial = note_title_for(st, id).unwrap_or_default();
                 st.context_menu.begin_editing(&initial);
             }
-            if f.selectable("Trash", false) {
+            if menu_item(f, "Trash") {
                 let id = st.context_menu.target.expect("menu requires a target note");
                 st.actions.push(Action::TrashNote(id));
                 st.context_menu.close();
@@ -1702,7 +1764,7 @@ fn build_context_menu(f: &mut Frame, st: &mut ChromeState<'_>) {
             let id = st.context_menu.target.expect("menu requires a target note");
             if let Some(group) = st.context_menu.target_group.as_deref() {
                 let label = format!("Remove from {group}");
-                if f.selectable(&label, false) {
+                if menu_item(f, &label) {
                     st.actions
                         .push(Action::RemoveFromGroup(id, group.to_string()));
                     st.context_menu.close();
@@ -1716,7 +1778,7 @@ fn build_context_menu(f: &mut Frame, st: &mut ChromeState<'_>) {
                     } else {
                         format!("Add to {}", grp.name)
                     };
-                    if f.selectable(&label, false) {
+                    if menu_item(f, &label) {
                         st.actions.push(Action::AddToGroup(id, grp.name.clone()));
                         st.context_menu.close();
                         st.context_menu.close_overlay = true;
@@ -1758,163 +1820,302 @@ fn nearest_preset_index(presets: &[f32], value: f32) -> i32 {
         .unwrap_or(0)
 }
 
-fn settings_page(f: &mut Frame, st: &mut ChromeState<'_>) {
-    // The form scrolls inside a padded column so the many controls never clip
-    // on small windows and have breathing room on large ones.
-    f.scroll("settings", |f| {
-        f.column_ex(
-            &LayoutOpts {
-                pad: SETTINGS_PAD,
-                gap: SETTINGS_GAP,
-                cross: Align::Stretch,
-                ..Default::default()
-            },
-            |f| {
-                f.title("Settings");
-                f.separator();
+fn settings_surface(theme: Theme) -> Color {
+    if theme.is_dark() {
+        Color::rgba(0x20, 0x20, 0x20, 0xff)
+    } else {
+        Color::rgba(0xff, 0xff, 0xff, 0xff)
+    }
+}
 
-                // Each control gets a small caption emitted just above it as a
-                // direct sibling in this column (the column's gap spaces them).
-                // Short radio groups lay out in a row so a small set of choices
-                // reads as one control rather than a tall stack.
-                let radio_row = LayoutOpts {
-                    gap: 18.0,
-                    cross: Align::Center,
+fn settings_nav_surface(theme: Theme) -> Color {
+    if theme.is_dark() {
+        Color::rgba(0x1d, 0x1d, 0x1d, 0xff)
+    } else {
+        Color::rgba(0xf3, 0xf3, 0xf1, 0xff)
+    }
+}
+
+fn settings_row(f: &mut Frame, label: &str, body: impl FnOnce(&mut Frame)) {
+    f.size_next(SETTINGS_BODY_W - SETTINGS_PAD * 2.0, SETTINGS_ROW_H);
+    f.row_ex(
+        &LayoutOpts {
+            width: SETTINGS_BODY_W - SETTINGS_PAD * 2.0,
+            height: SETTINGS_ROW_H,
+            gap: 12.0,
+            cross: Align::Center,
+            ..Default::default()
+        },
+        |f| {
+            f.size_next(SETTINGS_LABEL_W, SETTINGS_ROW_H);
+            f.label_sized(label, 14.0);
+            f.size_next(SETTINGS_CONTROL_W, 0.0);
+            body(f);
+        },
+    );
+    f.separator();
+}
+
+fn settings_checkbox_row(
+    f: &mut Frame,
+    id: &str,
+    label: &str,
+    help: Option<&str>,
+    value: &mut bool,
+) {
+    let h = if help.is_some() { 68.0 } else { SETTINGS_ROW_H };
+    f.size_next(SETTINGS_BODY_W - SETTINGS_PAD * 2.0, h);
+    f.row_ex(
+        &LayoutOpts {
+            width: SETTINGS_BODY_W - SETTINGS_PAD * 2.0,
+            height: h,
+            gap: 12.0,
+            cross: Align::Center,
+            ..Default::default()
+        },
+        |f| {
+            f.size_next(SETTINGS_LABEL_W, h);
+            f.column_ex(
+                &LayoutOpts {
+                    gap: 4.0,
                     ..Default::default()
-                };
+                },
+                |f| {
+                    f.label_sized(label, 14.0);
+                    if let Some(help) = help {
+                        f.label_compact_sized(help, 11.0);
+                    }
+                },
+            );
+            f.size_next(24.0, 24.0);
+            f.checkbox(id, value);
+        },
+    );
+    f.separator();
+}
 
-                // ---- Appearance -------------------------------------------
-                f.label("Appearance");
-                let mut theme_sel = match st.settings.theme {
-                    ThemeMode::Light => 0,
-                    ThemeMode::Dark => 1,
-                    ThemeMode::Auto => 2,
-                };
-                f.label_sized("Theme", SETTINGS_CAPTION_SIZE);
-                f.row_ex(&radio_row, |f| {
-                    f.radio("Light", &mut theme_sel, 0);
-                    f.radio("Dark", &mut theme_sel, 1);
-                    f.radio("Match system", &mut theme_sel, 2);
-                });
-                st.settings.theme = match theme_sel {
-                    1 => ThemeMode::Dark,
-                    2 => ThemeMode::Auto,
-                    _ => ThemeMode::Light,
-                };
-                // Font size: a discrete dropdown of common sizes — font sizes
-                // are not really continuous, so a slider gave imprecise values.
-                let mut size_sel = nearest_preset_index(&FONT_SIZES, st.settings.font_size);
-                let size_items: Vec<String> =
-                    FONT_SIZES.iter().map(|s| format!("{s:.0}")).collect();
-                let size_refs: Vec<&str> = size_items.iter().map(|s| s.as_str()).collect();
-                f.label_sized("Body text size##cap", SETTINGS_CAPTION_SIZE);
-                f.dropdown("Body text size", &mut size_sel, &size_refs);
-                let idx = (size_sel as usize).min(FONT_SIZES.len() - 1);
-                st.settings.font_size = FONT_SIZES[idx];
-                let mut fam_sel = match st.settings.font_family {
-                    FontFamily::Sans => 0,
-                    FontFamily::Serif => 1,
-                    FontFamily::Mono => 2,
-                };
-                f.label_sized("Font family", SETTINGS_CAPTION_SIZE);
-                f.row_ex(&radio_row, |f| {
-                    f.radio("Sans", &mut fam_sel, 0);
-                    f.radio("Serif", &mut fam_sel, 1);
-                    f.radio("Mono", &mut fam_sel, 2);
-                });
-                st.settings.font_family = match fam_sel {
-                    1 => FontFamily::Serif,
-                    2 => FontFamily::Mono,
-                    _ => FontFamily::Sans,
-                };
-                f.label_sized("Line height##cap", SETTINGS_CAPTION_SIZE);
-                f.slider(
-                    "Line height",
-                    &mut st.settings.line_height,
-                    MIN_LINE_HEIGHT,
-                    MAX_LINE_HEIGHT,
-                );
-                f.label_sized("Page width##cap", SETTINGS_CAPTION_SIZE);
-                f.slider(
-                    "Page width",
-                    &mut st.settings.page_width,
-                    MIN_PAGE_WIDTH,
-                    MAX_PAGE_WIDTH,
-                );
+fn settings_page(f: &mut Frame, st: &mut ChromeState<'_>) {
+    let theme = f.theme();
+    f.column_ex(
+        &LayoutOpts {
+            pad: 28.0,
+            cross: Align::Start,
+            ..Default::default()
+        },
+        |f| {
+            f.size_next(SETTINGS_PANEL_W, 0.0);
+            f.row_ex(
+                &LayoutOpts {
+                    width: SETTINGS_PANEL_W,
+                    bg: settings_surface(theme),
+                    radius: 8.0,
+                    cross: Align::Stretch,
+                    ..Default::default()
+                },
+                |f| {
+                    f.column_ex(
+                        &LayoutOpts {
+                            width: SETTINGS_NAV_W,
+                            pad: 8.0,
+                            gap: 4.0,
+                            bg: settings_nav_surface(theme),
+                            ..Default::default()
+                        },
+                        |f| {
+                            f.size_next(SETTINGS_NAV_W - 16.0, 34.0);
+                            f.selectable("General", true);
+                            f.size_next(SETTINGS_NAV_W - 16.0, 34.0);
+                            f.selectable("Appearance", false);
+                            f.size_next(SETTINGS_NAV_W - 16.0, 34.0);
+                            f.selectable("Editor", false);
+                            f.size_next(SETTINGS_NAV_W - 16.0, 34.0);
+                            f.selectable("Sidebar", false);
+                            f.size_next(SETTINGS_NAV_W - 16.0, 34.0);
+                            f.selectable("Storage", false);
+                        },
+                    );
 
-                // ---- Editor -----------------------------------------------
-                f.spacer(SETTINGS_SECTION_GAP);
-                f.label("Editor");
-                let mut tab_sel = nearest_preset_index(&TAB_WIDTHS, st.settings.tab_width);
-                let tab_items: Vec<String> = TAB_WIDTHS.iter().map(|w| format!("{w:.0}")).collect();
-                let tab_refs: Vec<&str> = tab_items.iter().map(|w| w.as_str()).collect();
-                f.label_sized("Tab width (spaces)##cap", SETTINGS_CAPTION_SIZE);
-                f.dropdown("Tab width (spaces)", &mut tab_sel, &tab_refs);
-                let tab_idx = (tab_sel as usize).min(TAB_WIDTHS.len() - 1);
-                st.settings.tab_width = TAB_WIDTHS[tab_idx];
-                f.checkbox("Code line numbers", &mut st.settings.code_line_numbers);
-                f.checkbox("Show invisible spaces", &mut st.settings.show_invisibles);
-                f.checkbox(
-                    "Source mode (show Markdown markup)",
-                    &mut st.settings.source_mode,
-                );
-                f.checkbox("Auto-pair brackets and quotes", &mut st.settings.auto_pair);
-                f.checkbox("Show word count", &mut st.settings.show_word_count);
-                let mut startup_sel = match st.settings.startup {
-                    StartupMode::LastNote => 0,
-                    StartupMode::NewNote => 1,
-                };
-                f.label_sized("On launch", SETTINGS_CAPTION_SIZE);
-                f.radio("Open last note on launch", &mut startup_sel, 0);
-                f.radio("Open a new note on launch", &mut startup_sel, 1);
-                st.settings.startup = if startup_sel == 1 {
-                    StartupMode::NewNote
-                } else {
-                    StartupMode::LastNote
-                };
+                    f.column_ex(
+                        &LayoutOpts {
+                            width: SETTINGS_BODY_W,
+                            pad: SETTINGS_PAD,
+                            gap: 0.0,
+                            cross: Align::Stretch,
+                            ..Default::default()
+                        },
+                        |f| {
+                            f.label_compact_sized("General", 16.0);
+                            f.spacer(SETTINGS_SECTION_GAP);
+                            f.separator();
 
-                // ---- Sidebar ----------------------------------------------
-                f.spacer(SETTINGS_SECTION_GAP);
-                f.label("Sidebar");
-                f.checkbox(
-                    "Start with sidebar expanded",
-                    &mut st.settings.sidebar_expanded,
-                );
+                            let mut theme_sel = match st.settings.theme {
+                                ThemeMode::Light => 0,
+                                ThemeMode::Dark => 1,
+                                ThemeMode::Auto => 2,
+                            };
+                            let theme_items = ["Light", "Dark", "System"];
+                            settings_row(f, "Appearance", |f| {
+                                f.dropdown("Appearance##theme", &mut theme_sel, &theme_items);
+                            });
+                            st.settings.theme = match theme_sel {
+                                1 => ThemeMode::Dark,
+                                2 => ThemeMode::Auto,
+                                _ => ThemeMode::Light,
+                            };
 
-                // ---- Storage ----------------------------------------------
-                f.spacer(SETTINGS_SECTION_GAP);
-                f.label("Storage");
-                f.label(st.data_dir);
-                f.label("Notes are managed for you — no files to maintain.");
+                            let mut fam_sel = match st.settings.font_family {
+                                FontFamily::Sans => 0,
+                                FontFamily::Serif => 1,
+                                FontFamily::Mono => 2,
+                            };
+                            let fam_items = ["Sans", "Serif", "Mono"];
+                            settings_row(f, "Font family", |f| {
+                                f.dropdown("Font family##font", &mut fam_sel, &fam_items);
+                            });
+                            st.settings.font_family = match fam_sel {
+                                1 => FontFamily::Serif,
+                                2 => FontFamily::Mono,
+                                _ => FontFamily::Sans,
+                            };
 
-                // While the Settings view is open, edits go to a host-owned
-                // draft snapshot rather than the live settings. These buttons
-                // commit, discard, or reset that draft. Reset stays on the
-                // page so the user can review the defaults before deciding.
-                f.spacer(SETTINGS_SECTION_GAP);
-                f.row_ex(
-                    &LayoutOpts {
-                        gap: 8.0,
-                        cross: Align::Center,
-                        ..Default::default()
-                    },
-                    |f| {
-                        if f.button("Reset to defaults") {
-                            st.actions.push(Action::SettingsReset);
-                        }
-                        f.flex(1.0);
-                        f.spacer(0.0);
-                        if f.button("Cancel") {
-                            st.actions.push(Action::SettingsCancel);
-                        }
-                        if f.button("Save") {
-                            st.actions.push(Action::SettingsSave);
-                        }
-                    },
-                );
-            },
-        );
-    });
+                            let mut size_sel =
+                                nearest_preset_index(&FONT_SIZES, st.settings.font_size);
+                            let size_items: Vec<String> =
+                                FONT_SIZES.iter().map(|s| format!("{s:.0}")).collect();
+                            let size_refs: Vec<&str> =
+                                size_items.iter().map(|s| s.as_str()).collect();
+                            settings_row(f, "Body text size", |f| {
+                                f.dropdown("Body text size##font-size", &mut size_sel, &size_refs);
+                            });
+                            let idx = (size_sel as usize).min(FONT_SIZES.len() - 1);
+                            st.settings.font_size = FONT_SIZES[idx];
+
+                            settings_row(f, "Line height", |f| {
+                                f.slider(
+                                    "Line height##line-height",
+                                    &mut st.settings.line_height,
+                                    MIN_LINE_HEIGHT,
+                                    MAX_LINE_HEIGHT,
+                                );
+                            });
+                            settings_row(f, "Page width", |f| {
+                                f.slider(
+                                    "Page width##page-width",
+                                    &mut st.settings.page_width,
+                                    MIN_PAGE_WIDTH,
+                                    MAX_PAGE_WIDTH,
+                                );
+                            });
+
+                            f.spacer(SETTINGS_SECTION_GAP);
+                            f.label_compact_sized("Editor", 16.0);
+                            f.spacer(SETTINGS_SECTION_GAP);
+                            f.separator();
+
+                            let mut tab_sel =
+                                nearest_preset_index(&TAB_WIDTHS, st.settings.tab_width);
+                            let tab_items: Vec<String> =
+                                TAB_WIDTHS.iter().map(|w| format!("{w:.0}")).collect();
+                            let tab_refs: Vec<&str> =
+                                tab_items.iter().map(|w| w.as_str()).collect();
+                            settings_row(f, "Tab width", |f| {
+                                f.dropdown("Tab width##tab-width", &mut tab_sel, &tab_refs);
+                            });
+                            let tab_idx = (tab_sel as usize).min(TAB_WIDTHS.len() - 1);
+                            st.settings.tab_width = TAB_WIDTHS[tab_idx];
+
+                            settings_checkbox_row(
+                                f,
+                                "##code-line-numbers",
+                                "Code line numbers",
+                                None,
+                                &mut st.settings.code_line_numbers,
+                            );
+                            settings_checkbox_row(
+                                f,
+                                "##show-invisibles",
+                                "Show invisible spaces",
+                                None,
+                                &mut st.settings.show_invisibles,
+                            );
+                            settings_checkbox_row(
+                                f,
+                                "##source-mode",
+                                "Source mode",
+                                Some("Show Markdown markup in the editor."),
+                                &mut st.settings.source_mode,
+                            );
+                            settings_checkbox_row(
+                                f,
+                                "##auto-pair",
+                                "Auto-pair brackets and quotes",
+                                None,
+                                &mut st.settings.auto_pair,
+                            );
+                            settings_checkbox_row(
+                                f,
+                                "##word-count",
+                                "Show word count",
+                                None,
+                                &mut st.settings.show_word_count,
+                            );
+                            settings_checkbox_row(
+                                f,
+                                "##sidebar-expanded",
+                                "Start with sidebar expanded",
+                                None,
+                                &mut st.settings.sidebar_expanded,
+                            );
+
+                            let mut startup_sel = match st.settings.startup {
+                                StartupMode::LastNote => 0,
+                                StartupMode::NewNote => 1,
+                            };
+                            let startup_items = ["Last note", "New note"];
+                            settings_row(f, "On launch", |f| {
+                                f.dropdown("On launch##startup", &mut startup_sel, &startup_items);
+                            });
+                            st.settings.startup = if startup_sel == 1 {
+                                StartupMode::NewNote
+                            } else {
+                                StartupMode::LastNote
+                            };
+
+                            f.spacer(SETTINGS_SECTION_GAP);
+                            f.label_compact_sized("Storage", 16.0);
+                            f.spacer(SETTINGS_SECTION_GAP);
+                            f.separator();
+                            settings_row(f, "Data directory", |f| {
+                                f.label_compact_sized(st.data_dir, 12.0);
+                            });
+
+                            f.spacer(SETTINGS_SECTION_GAP);
+                            f.row_ex(
+                                &LayoutOpts {
+                                    gap: 8.0,
+                                    cross: Align::Center,
+                                    ..Default::default()
+                                },
+                                |f| {
+                                    if f.button("Reset") {
+                                        st.actions.push(Action::SettingsReset);
+                                    }
+                                    f.flex(1.0);
+                                    f.spacer(0.0);
+                                    if f.button("Cancel") {
+                                        st.actions.push(Action::SettingsCancel);
+                                    }
+                                    if f.button("Save") {
+                                        st.actions.push(Action::SettingsSave);
+                                    }
+                                },
+                            );
+                        },
+                    );
+                },
+            );
+        },
+    );
 }
 
 #[cfg(test)]

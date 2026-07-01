@@ -18,8 +18,8 @@ queue and applies each effect.
 | `OpenNote(NoteId)` | Note row click, palette row click | Load and show that note. If the id is in trash, open it as a read-only preview (`viewing_trash = true`). |
 | `ToggleSidebar` | Strip file-text icon | Flip `expanded` |
 | `TrashNote(NoteId)` | Context menu `Trash` (active note) | Move the note to store trash |
-| `RestoreNote(NoteId)` | Context menu `Restore` (trashed note) | Move the note back from trash to `notes/` |
-| `DeletePermanently(NoteId)` | Context menu `Delete permanently` (trashed note) | Remove `trash/<id>.md` from disk; irreversible |
+| `RestoreNote(NoteId)` | Context menu `Restore` (trashed note) | Move the note back from trash to the active list |
+| `DeletePermanently(NoteId)` | Context menu `Delete permanently` (trashed note) | Remove the note from the store; irreversible |
 | `FindNext` / `FindPrevious` | Find bar Prev / Next | Cycle the focused match |
 | `ReplaceOne` / `ReplaceAll` | Find bar Replace / All | Substitute matches in the body |
 

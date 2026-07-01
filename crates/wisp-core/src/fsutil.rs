@@ -1,19 +1,20 @@
-//! Atomic, durable file writes shared by the store, settings, and aliases.
+//! Atomic, durable file writes for small store-adjacent files.
 //!
 //! [`write_atomic`] writes a temp sibling, fsyncs the file data, renames over
 //! the target, then fsyncs the parent directory. This is the strongest
 //! durability std offers without a journalling API: a crash or power loss at
 //! any point leaves either the previous version or the new version on disk —
-//! never a truncated or half-written file. Settings, aliases, notes, media,
-//! and crash-recovery drafts all go through this one path.
+//! never a truncated or half-written file. Settings, session, media, and
+//! legacy sidecar imports use this path; notes, aliases, groups, and
+//! crash-recovery drafts use SQLite.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 /// Suffix appended to a target path to form the temp sibling written by
-/// [`write_atomic`]. One consistent scheme across the store so a cleanup pass
-/// could reap stragglers left by a crash mid-write.
+/// [`write_atomic`]. One consistent scheme so a cleanup pass could reap
+/// stragglers left by a crash mid-write.
 pub const TMP_SUFFIX: &str = ".wisptmp";
 
 /// Write `bytes` to `path` atomically and durably.

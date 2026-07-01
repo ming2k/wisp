@@ -341,7 +341,9 @@ impl Doc {
         let spans: &[Span] = match &obj.data {
             crate::ObjData::Heading { spans, .. }
             | crate::ObjData::Paragraph { spans }
-            | crate::ObjData::Bullet { spans } => spans,
+            | crate::ObjData::Bullet { spans }
+            | crate::ObjData::Blockquote { spans }
+            | crate::ObjData::TaskItem { spans, .. } => spans,
             _ => return Vec::new(),
         };
         let mut split: Vec<Span> = spans.to_vec();
@@ -577,23 +579,53 @@ impl Editor {
             .find(|&id| self.doc.get(id).kind.is_text_bearing())
     }
 
-    fn first_text_pos(&self) -> Option<ObjPos> {
-        self.doc
-            .children(self.doc.root())
-            .iter()
-            .copied()
-            .find(|&id| self.doc.get(id).kind.is_text_bearing())
-            .map(ObjPos::start_of)
+    fn previous_root_child(&self, obj: ObjId) -> Option<ObjId> {
+        let idx = self.root_index_of(obj)?;
+        idx.checked_sub(1)
+            .and_then(|i| self.doc.children(self.doc.root()).get(i).copied())
     }
 
-    fn last_text_pos(&self) -> Option<ObjPos> {
-        self.doc
-            .children(self.doc.root())
-            .iter()
-            .rev()
-            .copied()
-            .find(|&id| self.doc.get(id).kind.is_text_bearing())
-            .map(|id| ObjPos::end_of(self.doc.get(id)))
+    fn next_root_child(&self, obj: ObjId) -> Option<ObjId> {
+        let idx = self.root_index_of(obj)?;
+        self.doc.children(self.doc.root()).get(idx + 1).copied()
+    }
+
+    fn block_end_offset(&self, obj: &Obj) -> usize {
+        if obj.kind.is_text_bearing() {
+            obj.text_len()
+        } else {
+            1
+        }
+    }
+
+    fn block_end_pos(&self, id: ObjId) -> ObjPos {
+        let obj = self.doc.get(id);
+        ObjPos {
+            obj: id,
+            offset: self.block_end_offset(obj),
+        }
+    }
+
+    fn previous_position(&self, pos: ObjPos) -> Option<ObjPos> {
+        if pos.offset > 0 {
+            return Some(ObjPos {
+                obj: pos.obj,
+                offset: pos.offset - 1,
+            });
+        }
+        self.previous_root_child(pos.obj)
+            .map(|id| self.block_end_pos(id))
+    }
+
+    fn next_position(&self, pos: ObjPos) -> Option<ObjPos> {
+        let end = self.block_end_offset(self.doc.get(pos.obj));
+        if pos.offset < end {
+            return Some(ObjPos {
+                obj: pos.obj,
+                offset: pos.offset + 1,
+            });
+        }
+        self.next_root_child(pos.obj).map(ObjPos::start_of)
     }
 
     fn text_slice(obj: &Obj, from: usize, to: usize) -> String {
@@ -610,10 +642,13 @@ impl Editor {
     fn whole_block_span_for_range(&self, range: ObjRange) -> Option<(usize, usize)> {
         let from_obj = self.doc.get(range.from.obj);
         let to_obj = self.doc.get(range.to.obj);
-        if range.from.offset != 0 || range.to.offset != to_obj.text_len() {
+        if range.from.offset != 0 || range.to.offset != self.block_end_offset(to_obj) {
             return None;
         }
-        if !from_obj.kind.is_text_bearing() || !to_obj.kind.is_text_bearing() {
+        if range.from.obj == range.to.obj && range.to.offset == 0 {
+            return None;
+        }
+        if range.from.offset > self.block_end_offset(from_obj) {
             return None;
         }
         let from = self.root_index_of(range.from.obj)?;
@@ -722,6 +757,23 @@ impl Editor {
         })
     }
 
+    fn thematic_break_transform_data(text: &str) -> Option<ObjData> {
+        let trimmed = text.trim();
+        if trimmed.len() < 3 {
+            return None;
+        }
+        let mut chars = trimmed.chars();
+        let marker = chars.next()?;
+        if !matches!(marker, '-' | '*' | '_') {
+            return None;
+        }
+        if chars.all(|c| c == marker) {
+            Some(ObjData::ThematicBreak)
+        } else {
+            None
+        }
+    }
+
     fn prefix_transform_after_insert(
         &self,
         inserted_at: ObjPos,
@@ -812,6 +864,9 @@ impl Editor {
         if let Some(range) = self.selection() {
             self.delete_range(range);
         }
+        if !self.doc.get(self.caret.obj).kind.is_text_bearing() {
+            self.materialize_paragraph_for_insert();
+        }
         let at = self.caret;
         let transform = self.prefix_transform_after_insert(at, text);
         let mut edit = Edit::new();
@@ -837,7 +892,69 @@ impl Editor {
         self.anchor = None;
     }
 
-    /// Delete the active selection, or the character before the caret.
+    /// Move the caret into text before an insertion that currently targets a
+    /// non-text block. The root Page means an empty document; atomic blocks
+    /// use offset 0/1 for before/after, so typing beside an image or rule
+    /// creates or reuses a neighboring paragraph on the requested side.
+    fn materialize_paragraph_for_insert(&mut self) {
+        let parent = self.doc.root();
+
+        if self.caret.obj != parent {
+            if let Some(index) = self.root_index_of(self.caret.obj) {
+                if self.caret.offset == 0 {
+                    if index > 0 {
+                        if let Some(&prev) = self.doc.children(parent).get(index - 1) {
+                            if self.doc.get(prev).kind.is_text_bearing() {
+                                self.caret = ObjPos::end_of(self.doc.get(prev));
+                                self.anchor = None;
+                                return;
+                            }
+                        }
+                    }
+                    self.insert_empty_paragraph_at_root_index(index);
+                    return;
+                }
+
+                if let Some(&next) = self.doc.children(parent).get(index + 1) {
+                    if self.doc.get(next).kind.is_text_bearing() {
+                        self.caret = ObjPos::start_of(next);
+                        self.anchor = None;
+                        return;
+                    }
+                }
+                self.insert_empty_paragraph_at_root_index(index + 1);
+                return;
+            }
+        }
+
+        let para = Obj::paragraph(vec![Span::plain("")]);
+        let id = para.id;
+        let mut edit = Edit::new();
+        edit.push(Op::InsertChild {
+            parent,
+            index: 0,
+            obj: para,
+        });
+        self.apply(edit);
+        self.caret = ObjPos::start_of(id);
+        self.anchor = None;
+    }
+
+    fn insert_empty_paragraph_at_root_index(&mut self, index: usize) {
+        let parent = self.doc.root();
+        let para = Obj::paragraph(vec![Span::plain("")]);
+        let id = para.id;
+        let mut edit = Edit::new();
+        edit.push(Op::InsertChild {
+            parent,
+            index,
+            obj: para,
+        });
+        self.apply(edit);
+        self.caret = ObjPos::start_of(id);
+        self.anchor = None;
+    }
+
     /// Returns whether anything changed. At the start of an object with
     /// no selection, returns `false` (M3 does not merge across objects —
     /// paragraph-join is a structural op that lands later).
@@ -846,8 +963,18 @@ impl Editor {
             self.delete_range(range);
             return true;
         }
+        if !self.doc.get(self.caret.obj).kind.is_text_bearing() {
+            let Some(index) = self.root_index_of(self.caret.obj) else {
+                return false;
+            };
+            self.delete_root_span(index, index);
+            return true;
+        }
         if self.caret.offset == 0 {
             if self.unstyle_current_block() {
+                return true;
+            }
+            if self.remove_adjacent_previous_non_text_block() {
                 return true;
             }
             return self.join_with_previous_text_object();
@@ -868,8 +995,18 @@ impl Editor {
             self.delete_range(range);
             return true;
         }
+        if !self.doc.get(self.caret.obj).kind.is_text_bearing() {
+            let Some(index) = self.root_index_of(self.caret.obj) else {
+                return false;
+            };
+            self.delete_root_span(index, index);
+            return true;
+        }
         let len = self.doc.get(self.caret.obj).text_len();
         if self.caret.offset >= len {
+            if self.remove_adjacent_next_non_text_block() {
+                return true;
+            }
             return self.join_with_next_text_object();
         }
         let from = self.caret;
@@ -900,6 +1037,30 @@ impl Editor {
         }
         if obj.kind == ObjKind::Paragraph {
             let text = obj.text();
+            if at.offset == obj.text_len() {
+                if let Some(data) = Self::thematic_break_transform_data(&text) {
+                    let parent = obj.parent;
+                    let index_in_parent = self
+                        .doc
+                        .children(parent)
+                        .iter()
+                        .position(|&id| id == at.obj)
+                        .unwrap_or(0);
+                    let next = Obj::paragraph(vec![Span::plain("")]);
+                    let next_id = next.id;
+                    let mut edit = Edit::new();
+                    edit.push(Op::ReplaceData { obj: at.obj, data });
+                    edit.push(Op::InsertChild {
+                        parent,
+                        index: index_in_parent + 1,
+                        obj: next,
+                    });
+                    self.apply(edit);
+                    self.caret = ObjPos::start_of(next_id);
+                    self.anchor = None;
+                    return;
+                }
+            }
             if let Some(data) = Self::code_fence_transform_data(&text) {
                 let mut edit = Edit::new();
                 edit.push(Op::ReplaceData { obj: at.obj, data });
@@ -1070,6 +1231,89 @@ impl Editor {
         self.anchor = None;
     }
 
+    fn remove_root_child_preserving_caret(&mut self, index: usize, caret: ObjPos) -> bool {
+        let parent = self.doc.root();
+        if index >= self.doc.children(parent).len() {
+            return false;
+        }
+        let mut edit = Edit::new();
+        edit.push(Op::RemoveChild { parent, index });
+        self.apply(edit);
+        if self.doc.objects.contains_key(&caret.obj) {
+            let offset = caret.offset.min(self.doc.get(caret.obj).text_len());
+            self.caret = ObjPos {
+                obj: caret.obj,
+                offset,
+            };
+        } else {
+            self.caret = Self::initial_caret(&self.doc);
+        }
+        self.anchor = None;
+        true
+    }
+
+    fn remove_adjacent_previous_non_text_block(&mut self) -> bool {
+        let Some(prev) = self.previous_root_child(self.caret.obj) else {
+            return false;
+        };
+        if self.doc.get(prev).kind.is_text_bearing() {
+            return false;
+        }
+        let Some(index) = self.root_index_of(prev) else {
+            return false;
+        };
+        self.remove_root_child_preserving_caret(index, self.caret)
+    }
+
+    fn remove_adjacent_next_non_text_block(&mut self) -> bool {
+        let Some(next) = self.next_root_child(self.caret.obj) else {
+            return false;
+        };
+        if self.doc.get(next).kind.is_text_bearing() {
+            return false;
+        }
+        let Some(index) = self.root_index_of(next) else {
+            return false;
+        };
+        self.remove_root_child_preserving_caret(index, self.caret)
+    }
+
+    fn insert_empty_paragraph_after_root_index(&mut self, index: usize) -> bool {
+        let parent = self.doc.root();
+        if index >= self.doc.children(parent).len() {
+            return false;
+        }
+        let next = Obj::paragraph(vec![Span::plain("")]);
+        let next_id = next.id;
+        let mut edit = Edit::new();
+        edit.push(Op::InsertChild {
+            parent,
+            index: index + 1,
+            obj: next,
+        });
+        self.apply(edit);
+        self.caret = ObjPos::start_of(next_id);
+        self.anchor = None;
+        true
+    }
+
+    fn newline_after_selected_non_text_blocks(&mut self) -> bool {
+        let Some(range) = self.selection() else {
+            return false;
+        };
+        let Some((from_idx, to_idx)) = self.whole_block_span_for_range(range) else {
+            return false;
+        };
+        let children = self.doc.children(self.doc.root());
+        if !children[from_idx..=to_idx]
+            .iter()
+            .any(|&id| !self.doc.get(id).kind.is_text_bearing())
+        {
+            return false;
+        }
+        self.insert_empty_paragraph_after_root_index(to_idx)
+    }
+
     /// Insert the root blocks from `fragment` at the caret. This is the
     /// structured paste path: callers parse Markdown into a typed `Doc`, and
     /// the editor inserts its blocks without flattening them into plain text.
@@ -1078,11 +1322,24 @@ impl Editor {
         if ids.is_empty() {
             return false;
         }
-        if let Some(range) = self.selection() {
-            self.delete_range(range);
-        }
 
         let parent = self.doc.root();
+        let mut edit = Edit::new();
+        let selected_block_insert_index = if let Some(range) = self.selection() {
+            if let Some((from_idx, to_idx)) = self.whole_block_span_for_range(range) {
+                for idx in (from_idx..=to_idx).rev() {
+                    edit.push(Op::RemoveChild { parent, index: idx });
+                }
+                self.anchor = None;
+                Some(from_idx)
+            } else {
+                self.delete_range(range);
+                None
+            }
+        } else {
+            None
+        };
+
         let blocks: Vec<Obj> = ids
             .iter()
             .map(|&id| {
@@ -1099,43 +1356,46 @@ impl Editor {
         };
         let last_id = blocks.last().map(|obj| obj.id).unwrap_or(first_id);
 
-        let mut edit = Edit::new();
         let insert_index;
         let mut after_obj = None;
 
-        if let Some(current_index) = self.root_index_of(self.caret.obj) {
+        if let Some(index) = selected_block_insert_index {
+            insert_index = index;
+        } else if let Some(current_index) = self.root_index_of(self.caret.obj) {
             let obj = self.doc.get(self.caret.obj);
             if !obj.kind.is_text_bearing() {
-                return false;
-            }
-            let len = obj.text_len();
-            let full = obj.text();
-            let after_byte = char_index_to_byte(&full, self.caret.offset);
-            let after_text = full[after_byte..].to_string();
-            let empty_paragraph = obj.kind == ObjKind::Paragraph && len == 0;
-
-            if empty_paragraph {
-                edit.push(Op::RemoveChild {
-                    parent,
-                    index: current_index,
-                });
-                insert_index = current_index;
-            } else if self.caret.offset == 0 {
-                insert_index = current_index;
+                insert_index = current_index + usize::from(self.caret.offset > 0);
+                after_obj = None;
             } else {
-                if self.caret.offset < len {
-                    edit.push(Op::DeleteText {
-                        range: ObjRange {
-                            from: self.caret,
-                            to: ObjPos {
-                                obj: self.caret.obj,
-                                offset: len,
-                            },
-                        },
+                let len = obj.text_len();
+                let full = obj.text();
+                let after_byte = char_index_to_byte(&full, self.caret.offset);
+                let after_text = full[after_byte..].to_string();
+                let empty_paragraph = obj.kind == ObjKind::Paragraph && len == 0;
+
+                if empty_paragraph {
+                    edit.push(Op::RemoveChild {
+                        parent,
+                        index: current_index,
                     });
-                    after_obj = Self::continuation_object(obj, after_text);
+                    insert_index = current_index;
+                } else if self.caret.offset == 0 {
+                    insert_index = current_index;
+                } else {
+                    if self.caret.offset < len {
+                        edit.push(Op::DeleteText {
+                            range: ObjRange {
+                                from: self.caret,
+                                to: ObjPos {
+                                    obj: self.caret.obj,
+                                    offset: len,
+                                },
+                            },
+                        });
+                        after_obj = Self::continuation_object(obj, after_text);
+                    }
+                    insert_index = current_index + 1;
                 }
-                insert_index = current_index + 1;
             }
         } else {
             insert_index = self.doc.children(parent).len();
@@ -1156,7 +1416,7 @@ impl Editor {
             });
         }
         self.apply(edit);
-        self.caret = ObjPos::end_of(self.doc.get(last_id));
+        self.caret = self.block_end_pos(last_id);
         self.anchor = None;
         true
     }
@@ -1360,36 +1620,82 @@ impl Editor {
         let from = children[ai.min(bi)];
         let to = children[ai.max(bi)];
         self.anchor = Some(ObjPos::start_of(from));
-        self.caret = ObjPos::end_of(self.doc.get(to));
+        self.caret = self.block_end_pos(to);
         true
+    }
+
+    fn mark_ranges_for_range(&self, range: ObjRange) -> Vec<ObjRange> {
+        if range.from == range.to {
+            return Vec::new();
+        }
+        let (from, to) = if self.pos_le(range.from, range.to) {
+            (range.from, range.to)
+        } else {
+            (range.to, range.from)
+        };
+        let (Some(from_idx), Some(to_idx)) =
+            (self.root_index_of(from.obj), self.root_index_of(to.obj))
+        else {
+            return Vec::new();
+        };
+
+        let mut ranges = Vec::new();
+        for &id in &self.doc.children(self.doc.root())[from_idx..=to_idx] {
+            let obj = self.doc.get(id);
+            if !obj.kind.is_text_bearing() {
+                continue;
+            }
+            let start = if id == from.obj { from.offset } else { 0 };
+            let end = if id == to.obj {
+                to.offset
+            } else {
+                obj.text_len()
+            };
+            if start < end {
+                ranges.push(ObjRange {
+                    from: ObjPos {
+                        obj: id,
+                        offset: start,
+                    },
+                    to: ObjPos {
+                        obj: id,
+                        offset: end,
+                    },
+                });
+            }
+        }
+        ranges
     }
 
     /// Apply `mark` to every span in `range` (the object-space analogue of
     /// selecting text and pressing Ctrl+B). Spans already carrying `mark`
     /// are left as-is (no duplicates). The caret and selection are
     /// preserved so the user can immediately toggle another mark or move on.
-    /// No-op if the range is collapsed or on a non-text object.
-    pub fn set_mark(&mut self, range: ObjRange, mark: Mark) {
-        if range.from.obj != range.to.obj
-            || (range.from.offset == range.to.offset)
-            || !self.doc.get(range.from.obj).kind.is_text_bearing()
-        {
-            return;
-        }
-        let mut new_spans = self.doc.spans_in_range(range);
-        for span in &mut new_spans {
-            if !span.marks.0.iter().any(|m| m == &mark) {
-                span.marks.push(mark.clone());
-            }
-        }
-        merge_adjacent_equal(&mut new_spans);
+    /// No-op if the range is collapsed or has no span-backed text.
+    pub fn set_mark(&mut self, range: ObjRange, mark: Mark) -> bool {
         let mut edit = Edit::new();
-        edit.push(Op::ReplaceSpans {
-            range,
-            spans: new_spans,
-        });
+        for range in self.mark_ranges_for_range(range) {
+            let mut new_spans = self.doc.spans_in_range(range);
+            if new_spans.is_empty() {
+                continue;
+            }
+            for span in &mut new_spans {
+                if !span.marks.0.iter().any(|m| m == &mark) {
+                    span.marks.push(mark.clone());
+                }
+            }
+            merge_adjacent_equal(&mut new_spans);
+            edit.push(Op::ReplaceSpans {
+                range,
+                spans: new_spans,
+            });
+        }
+        if edit.is_empty() {
+            return false;
+        }
         self.apply(edit);
         // Selection survives a mark toggle.
+        true
     }
 
     /// Toggle `mark` on every span in `range`: if all spans already carry
@@ -1397,31 +1703,39 @@ impl Editor {
     /// This is the Ctrl+B / Ctrl+I affordance — the same key either adds
     /// or removes the mark depending on whether the selection is already
     /// marked.
-    pub fn toggle_mark(&mut self, range: ObjRange, mark: Mark) {
-        if range.from.obj != range.to.obj
-            || (range.from.offset == range.to.offset)
-            || !self.doc.get(range.from.obj).kind.is_text_bearing()
-        {
-            return;
-        }
-        let mut new_spans = self.doc.spans_in_range(range);
-        let all_have = new_spans
-            .iter()
-            .all(|s| s.marks.0.iter().any(|m| m == &mark));
-        for span in &mut new_spans {
-            if all_have {
-                span.marks.0.retain(|m| m != &mark);
-            } else if !span.marks.0.iter().any(|m| m == &mark) {
-                span.marks.push(mark.clone());
+    pub fn toggle_mark(&mut self, range: ObjRange, mark: Mark) -> bool {
+        let mut jobs = Vec::new();
+        for range in self.mark_ranges_for_range(range) {
+            let spans = self.doc.spans_in_range(range);
+            if !spans.is_empty() {
+                jobs.push((range, spans));
             }
         }
-        merge_adjacent_equal(&mut new_spans);
+        if jobs.is_empty() {
+            return false;
+        }
+        let all_have = jobs
+            .iter()
+            .flat_map(|(_, spans)| spans)
+            .all(|s| s.marks.0.iter().any(|m| m == &mark));
+
         let mut edit = Edit::new();
-        edit.push(Op::ReplaceSpans {
-            range,
-            spans: new_spans,
-        });
+        for (range, mut new_spans) in jobs {
+            for span in &mut new_spans {
+                if all_have {
+                    span.marks.0.retain(|m| m != &mark);
+                } else if !span.marks.0.iter().any(|m| m == &mark) {
+                    span.marks.push(mark.clone());
+                }
+            }
+            merge_adjacent_equal(&mut new_spans);
+            edit.push(Op::ReplaceSpans {
+                range,
+                spans: new_spans,
+            });
+        }
         self.apply(edit);
+        true
     }
 
     // ---- selection ----
@@ -1475,6 +1789,45 @@ mod tests {
     fn new_editor_on_empty_doc_parks_caret_on_root() {
         let e = Editor::new(Doc::new());
         assert_eq!(e.caret().obj, e.doc().root());
+    }
+
+    #[test]
+    fn insert_into_empty_doc_creates_first_paragraph() {
+        // A brand-new note parses to an empty Page root with no children.
+        // Typing the first character must materialize a paragraph and
+        // place the text there — not silently no-op on the root.
+        let mut e = Editor::new(Doc::new());
+        assert_eq!(e.caret().obj, e.doc().root(), "precondition: empty doc");
+        e.insert_text("h");
+        let kids = e.doc().children(e.doc().root());
+        assert_eq!(kids.len(), 1, "first paragraph materialized");
+        let para = kids[0];
+        assert_eq!(
+            e.doc().get(para).kind,
+            crate::ObjKind::Paragraph,
+            "first child is a paragraph"
+        );
+        assert_eq!(e.doc().get(para).text(), "h");
+        assert_eq!(e.caret().obj, para, "caret moved into the paragraph");
+        assert_eq!(e.caret().offset, 1);
+
+        // Subsequent typing appends normally (no second paragraph).
+        e.insert_text("i");
+        assert_eq!(e.doc().children(e.doc().root()).len(), 1);
+        assert_eq!(e.doc().get(para).text(), "hi");
+        assert_eq!(e.caret().offset, 2);
+    }
+
+    #[test]
+    fn insert_marker_into_empty_doc_transforms_to_heading() {
+        // The materialized paragraph still flows through prefix-transform,
+        // so "# " turns it into a heading — the WYSIWYG contract holds for
+        // the very first keystrokes of a note.
+        let mut e = Editor::new(Doc::new());
+        e.insert_text("# ");
+        let kids = e.doc().children(e.doc().root());
+        assert_eq!(kids.len(), 1);
+        assert_eq!(e.doc().get(kids[0]).kind, crate::ObjKind::Heading);
     }
 
     #[test]
@@ -1802,6 +2155,132 @@ mod tests {
     }
 
     #[test]
+    fn inline_marks_apply_to_quote_and_task_text() {
+        let mut doc = Doc::new();
+        let quote = doc.push_child(doc.root(), Obj::blockquote(vec![Span::plain("quoted")]));
+        let task = doc.push_child(doc.root(), Obj::task_item(vec![Span::plain("todo")], false));
+        let mut e = Editor::new(doc);
+
+        e.toggle_mark(
+            ObjRange {
+                from: ObjPos {
+                    obj: quote,
+                    offset: 0,
+                },
+                to: ObjPos {
+                    obj: quote,
+                    offset: 6,
+                },
+            },
+            Mark::Bold,
+        );
+        e.toggle_mark(
+            ObjRange {
+                from: ObjPos {
+                    obj: task,
+                    offset: 0,
+                },
+                to: ObjPos {
+                    obj: task,
+                    offset: 4,
+                },
+            },
+            Mark::Italic,
+        );
+
+        match &e.doc().get(quote).data {
+            crate::ObjData::Blockquote { spans } => assert!(spans[0].marks.is_bold()),
+            other => panic!("expected quote, got {other:?}"),
+        }
+        match &e.doc().get(task).data {
+            crate::ObjData::TaskItem { spans, .. } => {
+                assert!(spans[0].marks.0.iter().any(|m| matches!(m, Mark::Italic)));
+            }
+            other => panic!("expected task, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn inline_marks_do_not_create_empty_history_for_code_blocks() {
+        let mut doc = Doc::new();
+        let code = doc.push_child(doc.root(), Obj::code(None, "let x = 1;".into()));
+        let mut e = Editor::new(doc);
+
+        e.toggle_mark(
+            ObjRange {
+                from: ObjPos {
+                    obj: code,
+                    offset: 0,
+                },
+                to: ObjPos {
+                    obj: code,
+                    offset: 3,
+                },
+            },
+            Mark::Bold,
+        );
+
+        assert!(!e.can_undo());
+        assert_eq!(e.doc().get(code).text(), "let x = 1;");
+    }
+
+    #[test]
+    fn toggle_mark_spans_multiple_blocks_as_one_edit() {
+        let mut doc = Doc::new();
+        let para = doc.push_child(doc.root(), Obj::paragraph(vec![Span::plain("alpha")]));
+        let quote = doc.push_child(doc.root(), Obj::blockquote(vec![Span::plain("quoted")]));
+        let task = doc.push_child(doc.root(), Obj::task_item(vec![Span::plain("todo")], false));
+        let range = ObjRange {
+            from: ObjPos {
+                obj: para,
+                offset: 2,
+            },
+            to: ObjPos {
+                obj: task,
+                offset: 2,
+            },
+        };
+        let mut e = Editor::new(doc);
+
+        assert!(e.toggle_mark(range, Mark::Bold));
+
+        match &e.doc().get(para).data {
+            crate::ObjData::Paragraph { spans } => {
+                assert_eq!(spans[0].text, "al");
+                assert!(!spans[0].marks.is_bold());
+                assert_eq!(spans[1].text, "pha");
+                assert!(spans[1].marks.is_bold());
+            }
+            other => panic!("expected paragraph, got {other:?}"),
+        }
+        match &e.doc().get(quote).data {
+            crate::ObjData::Blockquote { spans } => assert!(spans[0].marks.is_bold()),
+            other => panic!("expected quote, got {other:?}"),
+        }
+        match &e.doc().get(task).data {
+            crate::ObjData::TaskItem { spans, .. } => {
+                assert_eq!(spans[0].text, "to");
+                assert!(spans[0].marks.is_bold());
+                assert_eq!(spans[1].text, "do");
+                assert!(!spans[1].marks.is_bold());
+            }
+            other => panic!("expected task, got {other:?}"),
+        }
+
+        assert!(e.undo());
+        for id in [para, quote, task] {
+            match &e.doc().get(id).data {
+                crate::ObjData::Paragraph { spans }
+                | crate::ObjData::Blockquote { spans }
+                | crate::ObjData::TaskItem { spans, .. } => {
+                    assert!(spans.iter().all(|s| !s.marks.is_bold()));
+                }
+                other => panic!("expected span-backed block, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn undo_after_set_mark_restores_plain_spans() {
         let mut doc = Doc::new();
         let id = doc.push_child(doc.root(), Obj::paragraph(vec![Span::plain("hello")]));
@@ -1897,6 +2376,104 @@ mod tests {
     }
 
     #[test]
+    fn arrow_keys_traverse_non_text_blocks_as_atomic_positions() {
+        let mut doc = Doc::new();
+        let before = doc.push_child(doc.root(), Obj::paragraph(vec![Span::plain("before")]));
+        let rule = doc.push_child(doc.root(), Obj::thematic_break());
+        let after = doc.push_child(doc.root(), Obj::paragraph(vec![Span::plain("after")]));
+        let mut e = Editor::new(doc);
+        e.set_caret(ObjPos::end_of(e.doc().get(before)));
+
+        e.move_right();
+        assert_eq!(e.caret(), ObjPos::start_of(rule));
+
+        e.move_right();
+        assert_eq!(
+            e.caret(),
+            ObjPos {
+                obj: rule,
+                offset: 1
+            }
+        );
+
+        e.move_right();
+        assert_eq!(e.caret(), ObjPos::start_of(after));
+
+        e.move_left();
+        assert_eq!(
+            e.caret(),
+            ObjPos {
+                obj: rule,
+                offset: 1
+            }
+        );
+
+        e.move_left();
+        assert_eq!(e.caret(), ObjPos::start_of(rule));
+
+        e.move_left();
+        assert_eq!(e.caret(), ObjPos::end_of(e.doc().get(before)));
+    }
+
+    #[test]
+    fn shift_arrow_selection_can_span_non_text_blocks() {
+        let mut doc = Doc::new();
+        let before = doc.push_child(doc.root(), Obj::paragraph(vec![Span::plain("a")]));
+        let rule = doc.push_child(doc.root(), Obj::thematic_break());
+        let after = doc.push_child(doc.root(), Obj::paragraph(vec![Span::plain("b")]));
+        let mut e = Editor::new(doc);
+        e.set_caret(ObjPos::end_of(e.doc().get(before)));
+
+        e.move_right_extending();
+        e.move_right_extending();
+
+        assert_eq!(
+            e.selection(),
+            Some(ObjRange {
+                from: ObjPos::end_of(e.doc().get(before)),
+                to: ObjPos {
+                    obj: rule,
+                    offset: 1
+                },
+            })
+        );
+
+        e.move_right_extending();
+        assert_eq!(
+            e.selection(),
+            Some(ObjRange {
+                from: ObjPos::end_of(e.doc().get(before)),
+                to: ObjPos::start_of(after),
+            })
+        );
+    }
+
+    #[test]
+    fn plain_arrow_collapses_selection_to_edge() {
+        let mut doc = Doc::new();
+        let before = doc.push_child(doc.root(), Obj::paragraph(vec![Span::plain("before")]));
+        let rule = doc.push_child(doc.root(), Obj::thematic_break());
+        let after = doc.push_child(doc.root(), Obj::paragraph(vec![Span::plain("after")]));
+        let mut e = Editor::new(doc);
+        assert!(e.select_blocks_between(rule, after));
+
+        e.move_left();
+        assert_eq!(e.caret(), ObjPos::start_of(rule));
+        assert_eq!(e.selection(), None);
+
+        assert!(e.select_blocks_between(before, rule));
+        e.move_right();
+        assert_eq!(
+            e.caret(),
+            ObjPos {
+                obj: rule,
+                offset: 1
+            }
+        );
+        assert_eq!(e.selection(), None);
+    }
+
+    #[test]
     fn backspace_at_start_joins_with_previous_text_block() {
         let mut doc = Doc::new();
         let a = doc.push_child(doc.root(), Obj::paragraph(vec![Span::plain("one")]));
@@ -1989,6 +2566,32 @@ mod tests {
     }
 
     #[test]
+    fn select_blocks_between_supports_single_non_text_block() {
+        let mut doc = Doc::new();
+        let a = doc.push_child(doc.root(), Obj::paragraph(vec![Span::plain("one")]));
+        let rule = doc.push_child(doc.root(), Obj::thematic_break());
+        let c = doc.push_child(doc.root(), Obj::paragraph(vec![Span::plain("three")]));
+        let mut e = Editor::new(doc);
+
+        assert!(e.select_blocks_between(rule, rule));
+
+        assert_eq!(
+            e.selection(),
+            Some(ObjRange {
+                from: ObjPos::start_of(rule),
+                to: ObjPos {
+                    obj: rule,
+                    offset: 1
+                },
+            })
+        );
+        assert_eq!(e.active_root_span(), Some((1, 1)));
+
+        assert!(e.backspace());
+        assert_eq!(e.doc().children(e.doc().root()), &[a, c]);
+    }
+
+    #[test]
     fn selected_blocks_doc_contains_only_full_selected_blocks() {
         let mut doc = Doc::new();
         let a = doc.push_child(doc.root(), Obj::heading(1, vec![Span::plain("Title")]));
@@ -2007,6 +2610,62 @@ mod tests {
 
         e.select_range(ObjPos::start_of(a), ObjPos { obj: a, offset: 2 });
         assert!(e.selected_blocks_doc().is_none());
+    }
+
+    #[test]
+    fn selected_blocks_doc_preserves_non_text_blocks() {
+        let mut doc = Doc::new();
+        let rule = doc.push_child(doc.root(), Obj::thematic_break());
+        let table = doc.push_child(
+            doc.root(),
+            Obj::table(
+                vec![crate::Align::None, crate::Align::Right],
+                vec![vec![Span::plain("Name")], vec![Span::plain("Status")]],
+                vec![vec![vec![Span::plain("wisp")], vec![Span::plain("ok")]]],
+            ),
+        );
+        let image = doc.push_child(doc.root(), Obj::image("alt".into(), "media/a.png".into()));
+        let tail = doc.push_child(doc.root(), Obj::paragraph(vec![Span::plain("tail")]));
+        let mut e = Editor::new(doc);
+        assert!(e.select_blocks_between(rule, image));
+
+        let selected = e
+            .selected_blocks_doc()
+            .expect("full non-text block selection");
+
+        let kids = selected.children(selected.root());
+        assert_eq!(kids.len(), 3);
+        assert_eq!(kids[0], rule);
+        assert_eq!(kids[1], table);
+        assert_eq!(kids[2], image);
+        assert_eq!(selected.get(rule).kind, ObjKind::ThematicBreak);
+        assert_eq!(selected.get(table).kind, ObjKind::Table);
+        assert_eq!(selected.get(image).kind, ObjKind::Image);
+        assert!(!selected.children(selected.root()).contains(&tail));
+    }
+
+    #[test]
+    fn select_all_includes_non_text_edge_blocks() {
+        let mut doc = Doc::new();
+        let rule = doc.push_child(doc.root(), Obj::thematic_break());
+        let p = doc.push_child(doc.root(), Obj::paragraph(vec![Span::plain("body")]));
+        let image = doc.push_child(doc.root(), Obj::image("alt".into(), "media/a.png".into()));
+        let mut e = Editor::new(doc);
+
+        e.select_all();
+
+        assert_eq!(
+            e.selection(),
+            Some(ObjRange {
+                from: ObjPos::start_of(rule),
+                to: ObjPos {
+                    obj: image,
+                    offset: 1
+                },
+            })
+        );
+        assert_eq!(e.active_root_span(), Some((0, 2)));
+        assert_eq!(e.doc().get(p).text(), "body");
     }
 
     #[test]
@@ -2051,6 +2710,86 @@ mod tests {
         assert_eq!(e.doc().get(kids[0]).text(), "before");
         assert_eq!(e.doc().get(kids[1]).kind, ObjKind::Code);
         assert_eq!(e.doc().get(kids[2]).text(), "after");
+    }
+
+    #[test]
+    fn insert_doc_blocks_replaces_selected_non_text_block() {
+        let mut doc = Doc::new();
+        let before = doc.push_child(doc.root(), Obj::paragraph(vec![Span::plain("before")]));
+        let rule = doc.push_child(doc.root(), Obj::thematic_break());
+        let after = doc.push_child(doc.root(), Obj::paragraph(vec![Span::plain("after")]));
+        let mut fragment = Doc::new();
+        let table = fragment.push_child(
+            fragment.root(),
+            Obj::table(
+                vec![crate::Align::Left],
+                vec![vec![Span::plain("Name")]],
+                vec![vec![vec![Span::plain("wisp")]]],
+            ),
+        );
+        let mut e = Editor::new(doc);
+        assert!(e.select_blocks_between(rule, rule));
+
+        assert!(e.insert_doc_blocks(fragment));
+
+        assert_eq!(e.doc().children(e.doc().root()), &[before, table, after]);
+        assert_eq!(e.doc().get(table).kind, ObjKind::Table);
+        assert_eq!(
+            e.caret(),
+            ObjPos {
+                obj: table,
+                offset: 1
+            }
+        );
+
+        assert!(e.undo());
+        assert_eq!(e.doc().children(e.doc().root()), &[before, rule, after]);
+    }
+
+    #[test]
+    fn insert_doc_blocks_at_atomic_caret_uses_before_after_offset() {
+        let mut doc = Doc::new();
+        let first = doc.push_child(doc.root(), Obj::image("one".into(), "media/one.png".into()));
+        let mut fragment = Doc::new();
+        let second = fragment.push_child(
+            fragment.root(),
+            Obj::image("two".into(), "media/two.png".into()),
+        );
+        let mut e = Editor::new(doc);
+        e.set_caret(ObjPos {
+            obj: first,
+            offset: 1,
+        });
+
+        assert!(e.insert_doc_blocks(fragment));
+
+        assert_eq!(e.doc().children(e.doc().root()), &[first, second]);
+        assert_eq!(
+            e.caret(),
+            ObjPos {
+                obj: second,
+                offset: 1
+            }
+        );
+    }
+
+    #[test]
+    fn typing_after_atomic_block_creates_following_paragraph() {
+        let mut doc = Doc::new();
+        let image = doc.push_child(doc.root(), Obj::image("alt".into(), "media/a.png".into()));
+        let mut e = Editor::new(doc);
+        e.set_caret(ObjPos {
+            obj: image,
+            offset: 1,
+        });
+
+        e.insert("caption");
+
+        let kids = e.doc().children(e.doc().root());
+        assert_eq!(kids.len(), 2);
+        assert_eq!(kids[0], image);
+        assert_eq!(e.doc().get(kids[1]).kind, ObjKind::Paragraph);
+        assert_eq!(e.doc().get(kids[1]).text(), "caption");
     }
 
     #[test]
@@ -2104,6 +2843,61 @@ mod tests {
         assert_eq!(e.doc().children(e.doc().root()), &[a, b, c, d]);
         assert_eq!(e.doc().get(b).text(), "two");
         assert_eq!(e.doc().get(c).text(), "three");
+    }
+
+    #[test]
+    fn backspace_at_start_removes_adjacent_non_text_block_before_joining_text() {
+        let mut doc = Doc::new();
+        let before = doc.push_child(doc.root(), Obj::paragraph(vec![Span::plain("before")]));
+        let rule = doc.push_child(doc.root(), Obj::thematic_break());
+        let after = doc.push_child(doc.root(), Obj::paragraph(vec![Span::plain("after")]));
+        let mut e = Editor::new(doc);
+        e.set_caret(ObjPos::start_of(after));
+
+        assert!(e.backspace());
+
+        assert_eq!(e.doc().children(e.doc().root()), &[before, after]);
+        assert_eq!(e.caret(), ObjPos::start_of(after));
+        assert_eq!(e.doc().get(before).text(), "before");
+        assert_eq!(e.doc().get(after).text(), "after");
+
+        assert!(e.undo());
+        assert_eq!(e.doc().children(e.doc().root()), &[before, rule, after]);
+    }
+
+    #[test]
+    fn delete_at_end_removes_adjacent_non_text_block_before_joining_text() {
+        let mut doc = Doc::new();
+        let before = doc.push_child(doc.root(), Obj::paragraph(vec![Span::plain("before")]));
+        let rule = doc.push_child(doc.root(), Obj::thematic_break());
+        let after = doc.push_child(doc.root(), Obj::paragraph(vec![Span::plain("after")]));
+        let mut e = Editor::new(doc);
+        e.set_caret(ObjPos::end_of(e.doc().get(before)));
+
+        assert!(e.delete_forward());
+
+        assert_eq!(e.doc().children(e.doc().root()), &[before, after]);
+        assert_eq!(e.caret(), ObjPos::end_of(e.doc().get(before)));
+        assert_eq!(e.doc().get(before).text(), "before");
+        assert_eq!(e.doc().get(after).text(), "after");
+
+        assert!(e.undo());
+        assert_eq!(e.doc().children(e.doc().root()), &[before, rule, after]);
+    }
+
+    #[test]
+    fn backspace_on_current_non_text_block_removes_that_block() {
+        let mut doc = Doc::new();
+        let before = doc.push_child(doc.root(), Obj::paragraph(vec![Span::plain("before")]));
+        let rule = doc.push_child(doc.root(), Obj::thematic_break());
+        let after = doc.push_child(doc.root(), Obj::paragraph(vec![Span::plain("after")]));
+        let mut e = Editor::new(doc);
+        e.set_caret(ObjPos::start_of(rule));
+
+        assert!(e.backspace());
+
+        assert_eq!(e.doc().children(e.doc().root()), &[before, after]);
+        assert_eq!(e.caret(), ObjPos::start_of(after));
     }
 
     #[test]
@@ -2215,6 +3009,32 @@ mod tests {
     }
 
     #[test]
+    fn byte_selection_maps_non_text_block_as_atomic_range() {
+        let mut doc = Doc::new();
+        let a = doc.push_child(doc.root(), Obj::paragraph(vec![Span::plain("alpha")]));
+        let rule = doc.push_child(doc.root(), Obj::thematic_break());
+        let b = doc.push_child(doc.root(), Obj::paragraph(vec![Span::plain("beta")]));
+        let mut e = Editor::new(doc);
+
+        e.select_range_bytes(7, 10); // "alpha\n\n---"
+
+        assert_eq!(
+            e.selection(),
+            Some(ObjRange {
+                from: ObjPos::start_of(rule),
+                to: ObjPos {
+                    obj: rule,
+                    offset: 1,
+                },
+            })
+        );
+        assert_eq!(e.selection_bytes(), Some((7, 10)));
+        assert_eq!(e.body(), "alpha\n\n---\n\nbeta");
+        assert_eq!(e.doc().get(a).text(), "alpha");
+        assert_eq!(e.doc().get(b).text(), "beta");
+    }
+
+    #[test]
     fn code_object_body_is_editable_text() {
         let mut doc = Doc::new();
         let code = doc.push_child(
@@ -2260,6 +3080,122 @@ mod tests {
                 offset: 7
             }
         );
+    }
+
+    #[test]
+    fn enter_on_selected_non_text_block_inserts_paragraph_after_it() {
+        let mut doc = Doc::new();
+        let before = doc.push_child(doc.root(), Obj::paragraph(vec![Span::plain("before")]));
+        let rule = doc.push_child(doc.root(), Obj::thematic_break());
+        let after = doc.push_child(doc.root(), Obj::paragraph(vec![Span::plain("after")]));
+        let mut e = Editor::new(doc);
+        assert!(e.select_blocks_between(rule, rule));
+
+        assert!(e.newline());
+
+        let kids = e.doc().children(e.doc().root());
+        assert_eq!(kids.len(), 4);
+        assert_eq!(kids[0], before);
+        assert_eq!(kids[1], rule);
+        let inserted = kids[2];
+        assert_eq!(kids[3], after);
+        assert_eq!(e.doc().get(rule).kind, ObjKind::ThematicBreak);
+        assert_eq!(e.doc().get(inserted).kind, ObjKind::Paragraph);
+        assert_eq!(e.doc().get(inserted).text(), "");
+        assert_eq!(e.caret(), ObjPos::start_of(inserted));
+        assert_eq!(e.selection(), None);
+
+        assert!(e.undo());
+        assert_eq!(e.doc().children(e.doc().root()), &[before, rule, after]);
+    }
+
+    #[test]
+    fn enter_on_selected_range_with_non_text_block_inserts_after_selection() {
+        let mut doc = Doc::new();
+        let first = doc.push_child(doc.root(), Obj::paragraph(vec![Span::plain("first")]));
+        let table = doc.push_child(
+            doc.root(),
+            Obj::table(
+                vec![crate::Align::None],
+                vec![vec![Span::plain("Name")]],
+                vec![vec![vec![Span::plain("wisp")]]],
+            ),
+        );
+        let last = doc.push_child(doc.root(), Obj::paragraph(vec![Span::plain("last")]));
+        let mut e = Editor::new(doc);
+        assert!(e.select_blocks_between(first, table));
+
+        assert!(e.newline());
+
+        let kids = e.doc().children(e.doc().root());
+        assert_eq!(kids.len(), 4);
+        assert_eq!(kids[0], first);
+        assert_eq!(kids[1], table);
+        let inserted = kids[2];
+        assert_eq!(kids[3], last);
+        assert_eq!(e.doc().get(inserted).kind, ObjKind::Paragraph);
+        assert_eq!(e.caret(), ObjPos::start_of(inserted));
+    }
+
+    #[test]
+    fn soft_break_inserts_newline_inside_current_text_object() {
+        let mut doc = Doc::new();
+        let para = doc.push_child(doc.root(), Obj::paragraph(vec![Span::plain("firstsecond")]));
+        let mut e = Editor::new(doc);
+        e.set_caret(ObjPos {
+            obj: para,
+            offset: 5,
+        });
+
+        assert!(e.soft_break());
+
+        assert_eq!(e.doc().children(e.doc().root()), &[para]);
+        assert_eq!(e.doc().get(para).text(), "first\nsecond");
+        assert_eq!(
+            e.caret(),
+            ObjPos {
+                obj: para,
+                offset: 6
+            }
+        );
+    }
+
+    #[test]
+    fn ctrl_enter_exits_code_block_to_following_paragraph() {
+        let mut doc = Doc::new();
+        let code = doc.push_child(
+            doc.root(),
+            Obj::code(Some("rust".into()), "fn main() {}".into()),
+        );
+        let mut e = Editor::new(doc);
+        e.set_caret(ObjPos {
+            obj: code,
+            offset: 2,
+        });
+
+        assert!(e.exit_code_block());
+
+        let kids = e.doc().children(e.doc().root());
+        assert_eq!(kids.len(), 2);
+        assert_eq!(kids[0], code);
+        let next = kids[1];
+        assert_eq!(e.doc().get(next).kind, ObjKind::Paragraph);
+        assert_eq!(e.doc().get(next).text(), "");
+        assert_eq!(e.caret(), ObjPos::start_of(next));
+
+        assert!(e.undo());
+        assert_eq!(e.doc().children(e.doc().root()), &[code]);
+    }
+
+    #[test]
+    fn exit_code_block_is_noop_outside_code() {
+        let mut e = ed_on_para("plain");
+
+        assert!(!e.exit_code_block());
+
+        let kids = e.doc().children(e.doc().root());
+        assert_eq!(kids.len(), 1);
+        assert_eq!(e.doc().get(kids[0]).text(), "plain");
     }
 
     #[test]
@@ -2332,6 +3268,46 @@ mod tests {
 
         assert_eq!(e.doc().get(id).kind, ObjKind::Blockquote);
         assert_eq!(e.caret(), ObjPos { obj: id, offset: 0 });
+    }
+
+    #[test]
+    fn enter_after_thematic_break_marker_creates_rule_and_following_paragraph() {
+        let mut doc = Doc::new();
+        let id = doc.push_child(doc.root(), Obj::paragraph(vec![Span::plain("---")]));
+        let mut e = Editor::new(doc);
+        e.set_caret(ObjPos::end_of(e.doc().get(id)));
+
+        assert!(e.newline());
+
+        let kids = e.doc().children(e.doc().root());
+        assert_eq!(kids.len(), 2);
+        assert_eq!(kids[0], id);
+        assert_eq!(e.doc().get(id).kind, ObjKind::ThematicBreak);
+        assert_eq!(e.doc().get(kids[1]).kind, ObjKind::Paragraph);
+        assert_eq!(e.doc().get(kids[1]).text(), "");
+        assert_eq!(e.caret(), ObjPos::start_of(kids[1]));
+
+        assert!(e.undo());
+        assert_eq!(e.doc().children(e.doc().root()), &[id]);
+        assert_eq!(e.doc().get(id).kind, ObjKind::Paragraph);
+        assert_eq!(e.doc().get(id).text(), "---");
+    }
+
+    #[test]
+    fn thematic_break_marker_only_transforms_at_end_of_paragraph() {
+        let mut doc = Doc::new();
+        let id = doc.push_child(doc.root(), Obj::paragraph(vec![Span::plain("---after")]));
+        let mut e = Editor::new(doc);
+        e.set_caret(ObjPos { obj: id, offset: 3 });
+
+        assert!(e.newline());
+
+        let kids = e.doc().children(e.doc().root());
+        assert_eq!(kids.len(), 2);
+        assert_eq!(e.doc().get(kids[0]).kind, ObjKind::Paragraph);
+        assert_eq!(e.doc().get(kids[0]).text(), "---");
+        assert_eq!(e.doc().get(kids[1]).kind, ObjKind::Paragraph);
+        assert_eq!(e.doc().get(kids[1]).text(), "after");
     }
 
     #[test]
@@ -2457,19 +3433,18 @@ impl Editor {
         self.anchor = None;
     }
     pub fn move_left(&mut self) {
-        if self.caret.offset > 0 {
-            self.caret.offset -= 1;
-        } else if let Some(prev) = self.previous_text_object(self.caret.obj) {
-            self.caret = ObjPos::end_of(self.doc.get(prev));
+        if let Some(range) = self.selection() {
+            self.caret = range.from;
+        } else if let Some(pos) = self.previous_position(self.caret) {
+            self.caret = pos;
         }
         self.anchor = None;
     }
     pub fn move_right(&mut self) {
-        let len = self.doc.get(self.caret.obj).text_len();
-        if self.caret.offset < len {
-            self.caret.offset += 1;
-        } else if let Some(next) = self.next_text_object(self.caret.obj) {
-            self.caret = ObjPos::start_of(next);
+        if let Some(range) = self.selection() {
+            self.caret = range.to;
+        } else if let Some(pos) = self.next_position(self.caret) {
+            self.caret = pos;
         }
         self.anchor = None;
     }
@@ -2492,8 +3467,7 @@ impl Editor {
         self.anchor = None;
     }
     pub fn move_end(&mut self) {
-        let len = self.doc.get(self.caret.obj).text_len();
-        self.caret.offset = len;
+        self.caret.offset = self.block_end_offset(self.doc.get(self.caret.obj));
         self.anchor = None;
     }
     pub fn move_word_left(&mut self) {
@@ -2508,21 +3482,16 @@ impl Editor {
         if self.anchor.is_none() {
             self.anchor = Some(self.caret);
         }
-        if self.caret.offset > 0 {
-            self.caret.offset -= 1;
-        } else if let Some(prev) = self.previous_text_object(self.caret.obj) {
-            self.caret = ObjPos::end_of(self.doc.get(prev));
+        if let Some(pos) = self.previous_position(self.caret) {
+            self.caret = pos;
         }
     }
     pub fn move_right_extending(&mut self) {
         if self.anchor.is_none() {
             self.anchor = Some(self.caret);
         }
-        let len = self.doc.get(self.caret.obj).text_len();
-        if self.caret.offset < len {
-            self.caret.offset += 1;
-        } else if let Some(next) = self.next_text_object(self.caret.obj) {
-            self.caret = ObjPos::start_of(next);
+        if let Some(pos) = self.next_position(self.caret) {
+            self.caret = pos;
         }
     }
     pub fn move_down_extending(&mut self) {
@@ -2553,8 +3522,7 @@ impl Editor {
         if self.anchor.is_none() {
             self.anchor = Some(self.caret);
         }
-        let len = self.doc.get(self.caret.obj).text_len();
-        self.caret.offset = len;
+        self.caret.offset = self.block_end_offset(self.doc.get(self.caret.obj));
     }
     pub fn move_word_left_extending(&mut self) {
         if self.anchor.is_none() {
@@ -2571,9 +3539,10 @@ impl Editor {
         self.set_caret_extending(self.pos_for_body_byte(byte));
     }
     pub fn select_all(&mut self) {
-        if let (Some(first), Some(last)) = (self.first_text_pos(), self.last_text_pos()) {
-            self.anchor = Some(first);
-            self.caret = last;
+        let children = self.doc.children(self.doc.root());
+        if let (Some(&first), Some(&last)) = (children.first(), children.last()) {
+            self.anchor = Some(ObjPos::start_of(first));
+            self.caret = self.block_end_pos(last);
         }
     }
     pub fn select_word_at(&mut self, pos: ObjPos) {
@@ -2594,11 +3563,44 @@ impl Editor {
         self.caret = to;
     }
     pub fn exit_code_block(&mut self) -> bool {
-        false
+        let obj = self.doc.get(self.caret.obj);
+        if obj.kind != ObjKind::Code {
+            return false;
+        }
+        let parent = obj.parent;
+        let Some(index_in_parent) = self
+            .doc
+            .children(parent)
+            .iter()
+            .position(|&id| id == self.caret.obj)
+        else {
+            return false;
+        };
+
+        let next = Obj::paragraph(vec![Span::plain("")]);
+        let next_id = next.id;
+        let mut edit = Edit::new();
+        edit.push(Op::InsertChild {
+            parent,
+            index: index_in_parent + 1,
+            obj: next,
+        });
+        self.apply(edit);
+        self.caret = ObjPos::start_of(next_id);
+        self.anchor = None;
+        true
     }
     pub fn newline(&mut self) -> bool {
+        if self.newline_after_selected_non_text_blocks() {
+            return true;
+        }
         if self.doc.get(self.caret.obj).kind == ObjKind::Code {
             self.insert_text("\n");
+        } else if !self.doc.get(self.caret.obj).kind.is_text_bearing() {
+            let Some(index) = self.root_index_of(self.caret.obj) else {
+                return false;
+            };
+            return self.insert_empty_paragraph_after_root_index(index);
         } else {
             self.split_paragraph();
         }
@@ -2660,20 +3662,21 @@ impl Editor {
         self.anchor = None;
     }
 
-    fn body_segments(&self) -> (String, Vec<(usize, usize, ObjId)>) {
+    fn body_segments(&self) -> (String, Vec<(usize, usize, ObjId, bool)>) {
         let mut out = String::new();
         let mut segments = Vec::new();
         for (i, &id) in self.doc.children(self.doc.root()).iter().enumerate() {
             if i > 0 {
                 out.push_str("\n\n");
             }
+            let obj = self.doc.get(id);
             let start = out.len();
-            let text = match &self.doc.get(id).data {
+            let text = match &obj.data {
                 crate::ObjData::Heading { .. }
                 | crate::ObjData::Paragraph { .. }
                 | crate::ObjData::Bullet { .. }
                 | crate::ObjData::Blockquote { .. }
-                | crate::ObjData::TaskItem { .. } => self.doc.get(id).text(),
+                | crate::ObjData::TaskItem { .. } => obj.text(),
                 crate::ObjData::Code { body, .. } => body.clone(),
                 crate::ObjData::Image { alt, src } => {
                     if alt.is_empty() {
@@ -2702,17 +3705,18 @@ impl Editor {
             };
             out.push_str(&text);
             let end = out.len();
-            if self.doc.get(id).kind.is_text_bearing() {
-                segments.push((start, end, id));
-            }
+            segments.push((start, end, id, !obj.kind.is_text_bearing()));
         }
         (out, segments)
     }
 
     fn byte_for_pos(&self, pos: ObjPos) -> usize {
         let (_body, segments) = self.body_segments();
-        for (start, end, id) in segments {
+        for (start, end, id, atomic) in segments {
             if id == pos.obj {
+                if atomic {
+                    return if pos.offset == 0 { start } else { end };
+                }
                 let text = self.doc.get(id).text();
                 let byte = char_index_to_byte(&text, pos.offset);
                 return (start + byte).min(end);
@@ -2730,8 +3734,14 @@ impl Editor {
             };
         }
         let b = byte.min(body.len());
-        for (start, end, id) in &segments {
+        for (start, end, id, atomic) in &segments {
             if b >= *start && b <= *end {
+                if *atomic {
+                    return ObjPos {
+                        obj: *id,
+                        offset: usize::from(b > *start),
+                    };
+                }
                 let text = self.doc.get(*id).text();
                 let rel = b.saturating_sub(*start).min(text.len());
                 let rel = if text.is_char_boundary(rel) {
@@ -2749,13 +3759,13 @@ impl Editor {
                 };
             }
         }
-        for (start, _, id) in &segments {
+        for (start, _, id, _) in &segments {
             if b < *start {
                 return ObjPos::start_of(*id);
             }
         }
-        let &(_, _, id) = segments.last().unwrap();
-        ObjPos::end_of(self.doc.get(id))
+        let &(_, _, id, _) = segments.last().unwrap();
+        self.block_end_pos(id)
     }
 
     fn previous_word_boundary(&self, byte: usize) -> usize {

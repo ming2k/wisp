@@ -42,6 +42,29 @@ pub struct DropIndicator {
     pub after: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SelectionRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl SelectionRect {
+    fn union(self, other: SelectionRect) -> SelectionRect {
+        let x0 = self.x.min(other.x);
+        let y0 = self.y.min(other.y);
+        let x1 = (self.x + self.w).max(other.x + other.w);
+        let y1 = (self.y + self.h).max(other.y + other.h);
+        SelectionRect {
+            x: x0,
+            y: y0,
+            w: x1 - x0,
+            h: y1 - y0,
+        }
+    }
+}
+
 /// Paint a note body, scrolled up by `scroll_y` pixels. If `caret` is
 /// `Some(byte_offset)`, that position drives caret-line marker reveal and
 /// geometry; the insertion bar itself is only drawn when `caret_visible` is
@@ -61,16 +84,13 @@ fn char_to_byte(s: &str, char_idx: usize) -> usize {
         .unwrap_or(s.len())
 }
 
-fn normalize_display_text(s: &str) -> String {
-    s.chars().map(|c| if c == '\n' { ' ' } else { c }).collect()
-}
-
 #[derive(Clone, Copy)]
 struct DrawRun {
     lo: usize,
     hi: usize,
     style: wisp_render::Style,
     code_bg: bool,
+    strikethrough: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -78,6 +98,105 @@ struct LinearSegment {
     start: usize,
     end: usize,
     id: wisp_doc::ObjId,
+}
+
+fn page_content_width(page_w: f32) -> f32 {
+    (page_w - MARGIN * 2.0).min(720.0).max(80.0)
+}
+
+fn block_surface_rect(y: f32, h: f32, page_w: f32) -> (f32, f32, f32, f32) {
+    let x = MARGIN - 14.0;
+    let w = page_content_width(page_w) + 28.0;
+    let top = y - 5.0;
+    let bottom = y + (h - PARA_GAP * 0.5).max(0.0);
+    (x, top, w, (bottom - top).max(12.0))
+}
+
+fn paint_block_surface(
+    canvas: &flux::Canvas,
+    theme: Theme,
+    y: f32,
+    h: f32,
+    page_w: f32,
+    hovered: bool,
+    selected: bool,
+) {
+    if !hovered && !selected {
+        return;
+    }
+    let (x, top, w, height) = block_surface_rect(y, h, page_w);
+    let fill = if selected {
+        theme
+            .accent
+            .with_alpha(if theme.is_dark() { 54 } else { 34 })
+    } else {
+        theme
+            .muted
+            .with_alpha(if theme.is_dark() { 28 } else { 18 })
+    };
+    canvas.fill_rect(x, top, w, height, fill.to_flux());
+    if selected {
+        canvas.fill_rect(x, top, 3.0, height, theme.accent.with_alpha(210).to_flux());
+    }
+}
+
+fn task_checkbox_size(layout: &Layout) -> f32 {
+    (layout.body_px * 0.82).clamp(12.0, 18.0)
+}
+
+fn task_checkbox_advance(layout: &Layout) -> f32 {
+    task_checkbox_size(layout) + 10.0
+}
+
+fn task_checkbox_hit_range(layout: &Layout) -> (f32, f32) {
+    let x0 = MARGIN + 16.0;
+    (x0, x0 + task_checkbox_advance(layout))
+}
+
+fn text_prefix_advance(engine: &TextEngine, theme: Theme, layout: &Layout, prefix: &str) -> f32 {
+    if prefix.is_empty() {
+        0.0
+    } else {
+        let st = style(layout.body_px, theme.muted);
+        engine.measure(prefix, &st).width
+    }
+}
+
+fn paint_task_checkbox(
+    canvas: &flux::Canvas,
+    engine: &TextEngine,
+    theme: Theme,
+    layout: &Layout,
+    x: f32,
+    line_y: f32,
+    text_h: f32,
+    checked: bool,
+) {
+    let size = task_checkbox_size(layout);
+    let box_y = line_y + ((text_h - size) * 0.5).max(0.0);
+    let border = 1.5;
+    let color = if checked { theme.accent } else { theme.muted };
+
+    if checked {
+        canvas.fill_rect(x, box_y, size, size, theme.accent.to_flux());
+        let check_st = style(layout.body_px * 0.82, Rgba::rgb(255, 255, 255)).with_weight(700.0);
+        engine.draw(canvas, x + size * 0.18, box_y - size * 0.18, "✓", &check_st);
+    } else {
+        canvas.fill_rect(
+            x,
+            box_y,
+            size,
+            size,
+            theme
+                .background
+                .with_alpha(if theme.is_dark() { 80 } else { 180 })
+                .to_flux(),
+        );
+        canvas.fill_rect(x, box_y, size, border, color.to_flux());
+        canvas.fill_rect(x, box_y + size - border, size, border, color.to_flux());
+        canvas.fill_rect(x, box_y, border, size, color.to_flux());
+        canvas.fill_rect(x + size - border, box_y, border, size, color.to_flux());
+    }
 }
 
 fn linear_text_for_obj(obj: &wisp_doc::Obj) -> String {
@@ -164,7 +283,7 @@ fn push_span_runs(
 ) {
     for span in spans {
         let lo = out.len();
-        out.push_str(&normalize_display_text(&span.text));
+        out.push_str(&span.text);
         let hi = out.len();
         if hi > lo {
             runs.push(DrawRun {
@@ -172,6 +291,11 @@ fn push_span_runs(
                 hi,
                 style: style_for_marks(layout, theme, obj, &span.marks),
                 code_bg: span.marks.is_code(),
+                strikethrough: span
+                    .marks
+                    .0
+                    .iter()
+                    .any(|m| matches!(m, wisp_doc::Mark::Strikethrough)),
             });
         }
     }
@@ -199,6 +323,7 @@ fn text_and_runs_for_obj(
                 hi: text.len(),
                 style: style_for_obj(layout, theme, obj),
                 code_bg: false,
+                strikethrough: false,
             });
         }
         wisp_doc::ObjData::Table { header, .. } => {
@@ -212,6 +337,7 @@ fn text_and_runs_for_obj(
                 hi: text.len(),
                 style: style_for_obj(layout, theme, obj),
                 code_bg: false,
+                strikethrough: false,
             });
         }
         wisp_doc::ObjData::Image { alt, src } => {
@@ -225,11 +351,157 @@ fn text_and_runs_for_obj(
                 hi: text.len(),
                 style: style_for_obj(layout, theme, obj),
                 code_bg: false,
+                strikethrough: false,
             });
         }
         wisp_doc::ObjData::ThematicBreak | wisp_doc::ObjData::Page { .. } => {}
     }
     (text, runs)
+}
+
+fn table_cell_text(cell: &[wisp_doc::Span]) -> String {
+    cell.iter().map(|span| span.text.as_str()).collect()
+}
+
+fn table_columns(obj: &wisp_doc::Obj) -> usize {
+    match &obj.data {
+        wisp_doc::ObjData::Table { header, rows, .. } => rows
+            .iter()
+            .map(|row| row.len())
+            .chain(std::iter::once(header.len()))
+            .max()
+            .unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn table_widths(
+    engine: &TextEngine,
+    theme: Theme,
+    obj: &wisp_doc::Obj,
+    layout: &Layout,
+) -> Vec<f32> {
+    let cols = table_columns(obj);
+    let mut widths = vec![0.0f32; cols];
+    let body_st = style(layout.body_px, theme.text);
+    let header_st = body_st.with_weight(700.0);
+    if let wisp_doc::ObjData::Table { header, rows, .. } = &obj.data {
+        for (i, cell) in header.iter().enumerate() {
+            widths[i] = widths[i].max(engine.measure(&table_cell_text(cell), &header_st).width);
+        }
+        for row in rows {
+            for (i, cell) in row.iter().enumerate() {
+                widths[i] = widths[i].max(engine.measure(&table_cell_text(cell), &body_st).width);
+            }
+        }
+    }
+    for width in &mut widths {
+        *width = (*width + TABLE_CELL_PAD * 2.0).max(64.0);
+    }
+    widths
+}
+
+fn table_height(engine: &TextEngine, theme: Theme, obj: &wisp_doc::Obj, layout: &Layout) -> f32 {
+    let row_count = match &obj.data {
+        wisp_doc::ObjData::Table { header, rows, .. } if !header.is_empty() => 1 + rows.len(),
+        _ => 0,
+    };
+    if row_count == 0 {
+        return PARA_GAP;
+    }
+    let st = style(layout.body_px, theme.text);
+    let row_h = layout
+        .lh(engine, &st)
+        .max(layout.text_h(engine, &st) + TABLE_GAP * 2.0);
+    row_h * row_count as f32 + PARA_GAP
+}
+
+fn paint_table_obj(
+    canvas: &flux::Canvas,
+    engine: &TextEngine,
+    theme: Theme,
+    obj: &wisp_doc::Obj,
+    y: f32,
+    layout: &Layout,
+    page_w: f32,
+) -> f32 {
+    let wisp_doc::ObjData::Table { header, rows, .. } = &obj.data else {
+        return y;
+    };
+    if header.is_empty() {
+        return y + PARA_GAP;
+    }
+    let widths = table_widths(engine, theme, obj, layout);
+    let total_w: f32 = widths.iter().sum::<f32>().min(page_content_width(page_w));
+    let body_st = style(layout.body_px, theme.text);
+    let header_st = body_st.with_weight(700.0);
+    let row_h = layout
+        .lh(engine, &body_st)
+        .max(layout.text_h(engine, &body_st) + TABLE_GAP * 2.0);
+    let mut row_y = y;
+    let paint_row = |row: &[Vec<wisp_doc::Span>], row_y: f32, header_row: bool, odd: bool| {
+        let row_bg = if header_row {
+            theme.code_bg
+        } else if odd {
+            theme
+                .muted
+                .with_alpha(if theme.is_dark() { 26 } else { 16 })
+        } else {
+            theme.background.with_alpha(0)
+        };
+        canvas.fill_rect(MARGIN, row_y, total_w, row_h, row_bg.to_flux());
+        canvas.fill_rect(
+            MARGIN,
+            row_y + row_h - 1.0,
+            total_w,
+            1.0,
+            theme
+                .muted
+                .with_alpha(if header_row { 72 } else { 34 })
+                .to_flux(),
+        );
+        let mut x = MARGIN;
+        for (i, width) in widths.iter().enumerate() {
+            if x >= MARGIN + total_w {
+                break;
+            }
+            let width = (*width).min(MARGIN + total_w - x);
+            if i > 0 {
+                canvas.fill_rect(x, row_y, 1.0, row_h, theme.muted.with_alpha(45).to_flux());
+            }
+            if let Some(cell) = row.get(i) {
+                let st = if header_row { header_st } else { body_st };
+                let text = table_cell_text(cell);
+                let text_w = engine.measure(&text, &st).width;
+                let text_x = match &obj.data {
+                    wisp_doc::ObjData::Table { aligns, .. } => match aligns.get(i) {
+                        Some(wisp_doc::Align::Right) => x + width - TABLE_CELL_PAD - text_w,
+                        Some(wisp_doc::Align::Center) => {
+                            x + ((width - text_w) * 0.5).max(TABLE_CELL_PAD)
+                        }
+                        _ => x + TABLE_CELL_PAD,
+                    },
+                    _ => x + TABLE_CELL_PAD,
+                };
+                engine.draw(
+                    canvas,
+                    text_x.max(x + TABLE_CELL_PAD),
+                    row_y + TABLE_GAP,
+                    &text,
+                    &st,
+                );
+            }
+            x += width;
+        }
+    };
+
+    paint_row(header, row_y, true, false);
+    row_y += row_h;
+    for (idx, row) in rows.iter().enumerate() {
+        paint_row(row, row_y, false, idx % 2 == 1);
+        row_y += row_h;
+    }
+    row_y + PARA_GAP
 }
 
 fn wrapped_ranges(
@@ -366,6 +638,15 @@ fn draw_text_range(
             );
         }
         engine.draw(canvas, x, y, slice, &run.style);
+        if run.strikethrough {
+            canvas.fill_rect(
+                x,
+                y + text_h * 0.58,
+                w,
+                1.25,
+                theme.muted.with_alpha(210).to_flux(),
+            );
+        }
         x += w;
     }
 }
@@ -430,6 +711,7 @@ fn paint_text_obj(
     highlights: &[(usize, usize, u32)],
     caret_box: &mut Option<(f32, f32, f32)>,
     prefix: &str,
+    checkbox: Option<bool>,
     indent: f32,
     page_w: f32,
 ) -> f32 {
@@ -439,22 +721,30 @@ fn paint_text_obj(
     let text_h = layout.text_h(engine, &fallback);
     let x = MARGIN + indent;
     let pst = style(layout.body_px, theme.muted);
-    let prefix_w = if prefix.is_empty() {
-        0.0
+    let prefix_w = if checkbox.is_some() {
+        task_checkbox_advance(layout)
     } else {
-        engine.measure(prefix, &pst).width
+        text_prefix_advance(engine, theme, layout, prefix)
     };
     let text_x = x + prefix_w;
     let content_w = (page_w - MARGIN * 2.0 - indent - prefix_w).max(40.0);
     let line_ranges = wrapped_ranges(engine, &text, &runs, &fallback, content_w);
 
     if matches!(obj.kind, wisp_doc::ObjKind::Code) {
+        let code_w = page_content_width(page_w) + 20.0;
         canvas.fill_rect(
             MARGIN - 10.0,
             y - 4.0,
-            720.0,
+            code_w,
             lh * line_ranges.len() as f32 + 8.0,
             theme.code_bg.to_flux(),
+        );
+        canvas.fill_rect(
+            MARGIN - 10.0,
+            y - 4.0,
+            3.0,
+            lh * line_ranges.len() as f32 + 8.0,
+            theme.muted.with_alpha(70).to_flux(),
         );
     }
 
@@ -469,7 +759,12 @@ fn paint_text_obj(
         if matches!(obj.kind, wisp_doc::ObjKind::Blockquote) {
             canvas.fill_rect(MARGIN - 14.0, line_y - 2.0, 3.0, lh, theme.muted.to_flux());
         }
-        if i == 0 && !prefix.is_empty() {
+        if i == 0 {
+            if let Some(checked) = checkbox {
+                paint_task_checkbox(canvas, engine, theme, layout, x, line_y, text_h, checked);
+            }
+        }
+        if i == 0 && checkbox.is_none() && !prefix.is_empty() {
             engine.draw(canvas, x, line_y, prefix, &pst);
         }
 
@@ -527,6 +822,57 @@ fn paint_text_obj(
     line_y + PARA_GAP
 }
 
+#[allow(clippy::too_many_arguments)]
+fn selection_rect_for_text_obj(
+    engine: &TextEngine,
+    theme: Theme,
+    doc: &wisp_doc::Doc,
+    obj: &wisp_doc::Obj,
+    y: f32,
+    layout: &Layout,
+    selection: Option<wisp_doc::edit::ObjRange>,
+    indent: f32,
+    prefix_w: f32,
+    page_w: f32,
+) -> Option<SelectionRect> {
+    let (text, runs) = text_and_runs_for_obj(layout, theme, obj);
+    let (sel_lo, sel_hi) = selection_offsets_for_obj(doc, obj, selection)?;
+    if sel_lo >= sel_hi {
+        return None;
+    }
+    let sel_lo = char_to_byte(&text, sel_lo);
+    let sel_hi = char_to_byte(&text, sel_hi);
+    let fallback = style_for_obj(layout, theme, obj);
+    let lh = layout.lh(engine, &fallback);
+    let text_h = layout.text_h(engine, &fallback);
+    let text_x = MARGIN + indent + prefix_w;
+    let content_w = (page_w - MARGIN * 2.0 - indent - prefix_w).max(40.0);
+    let line_ranges = wrapped_ranges(engine, &text, &runs, &fallback, content_w);
+
+    let mut rect: Option<SelectionRect> = None;
+    let mut line_y = y;
+    for range in line_ranges {
+        let lo = sel_lo.max(range.start);
+        let hi = sel_hi.min(range.end);
+        if hi > lo {
+            let x0 = measure_range(engine, &text, &runs, range.start..lo);
+            let x1 = measure_range(engine, &text, &runs, range.start..hi);
+            let fragment = SelectionRect {
+                x: text_x + x0,
+                y: line_y,
+                w: (x1 - x0).max(2.0),
+                h: text_h,
+            };
+            rect = Some(match rect {
+                Some(existing) => existing.union(fragment),
+                None => fragment,
+            });
+        }
+        line_y += lh;
+    }
+    rect
+}
+
 fn hit_test_text_obj(
     engine: &TextEngine,
     theme: Theme,
@@ -536,12 +882,12 @@ fn hit_test_text_obj(
     x: f32,
     layout: &Layout,
     indent: f32,
+    prefix_w: f32,
     page_w: f32,
 ) -> Option<wisp_doc::edit::ObjPos> {
     let (text, runs) = text_and_runs_for_obj(layout, theme, obj);
     let fallback = style_for_obj(layout, theme, obj);
     let lh = layout.lh(engine, &fallback);
-    let prefix_w = 0.0;
     let content_w = (page_w - MARGIN * 2.0 - indent - prefix_w).max(40.0);
     let line_ranges = wrapped_ranges(engine, &text, &runs, &fallback, content_w);
     let top = *y;
@@ -553,7 +899,7 @@ fn hit_test_text_obj(
     let line_idx = ((target_y - top) / lh).floor().max(0.0) as usize;
     let line_idx = line_idx.min(line_ranges.len().saturating_sub(1));
     let range = line_ranges[line_idx].clone();
-    let rel_x = (x - MARGIN - indent).max(0.0);
+    let rel_x = (x - MARGIN - indent - prefix_w).max(0.0);
     let byte = byte_for_x_in_range(engine, &text, &runs, range, rel_x).min(text.len());
     let byte = if text.is_char_boundary(byte) {
         byte
@@ -576,14 +922,103 @@ fn text_obj_height(
     obj: &wisp_doc::Obj,
     layout: &Layout,
     indent: f32,
+    prefix_w: f32,
     page_w: f32,
 ) -> f32 {
     let (text, runs) = text_and_runs_for_obj(layout, theme, obj);
     let fallback = style_for_obj(layout, theme, obj);
     let lh = layout.lh(engine, &fallback);
-    let content_w = (page_w - MARGIN * 2.0 - indent).max(40.0);
+    let content_w = (page_w - MARGIN * 2.0 - indent - prefix_w).max(40.0);
     let line_ranges = wrapped_ranges(engine, &text, &runs, &fallback, content_w);
     lh * line_ranges.len() as f32 + PARA_GAP
+}
+
+/// Return the visible page-local bounding rect for the text part of a
+/// selection. The rect uses the same coordinate space as [`paint_note`]:
+/// x is page-local, y is viewport-local after subtracting `scroll_y`.
+#[allow(clippy::too_many_arguments)]
+pub fn selection_rect_note(
+    engine: &TextEngine,
+    theme: Theme,
+    doc: &wisp_doc::Doc,
+    selection: Option<wisp_doc::edit::ObjRange>,
+    images: &ImageCache,
+    page_w: f32,
+    scroll_y: f32,
+    layout: &Layout,
+) -> Option<SelectionRect> {
+    let selection = selection?;
+    let mut y = MARGIN - scroll_y;
+    let mut rect: Option<SelectionRect> = None;
+
+    for id in doc.children(doc.root()) {
+        let obj = doc.get(*id);
+        let fragment = match obj.kind {
+            wisp_doc::ObjKind::Heading | wisp_doc::ObjKind::Paragraph | wisp_doc::ObjKind::Code => {
+                selection_rect_for_text_obj(
+                    engine,
+                    theme,
+                    doc,
+                    obj,
+                    y,
+                    layout,
+                    Some(selection),
+                    0.0,
+                    0.0,
+                    page_w,
+                )
+            }
+            wisp_doc::ObjKind::Bullet => {
+                let prefix_w = text_prefix_advance(engine, theme, layout, "•  ");
+                selection_rect_for_text_obj(
+                    engine,
+                    theme,
+                    doc,
+                    obj,
+                    y,
+                    layout,
+                    Some(selection),
+                    16.0,
+                    prefix_w,
+                    page_w,
+                )
+            }
+            wisp_doc::ObjKind::Blockquote => selection_rect_for_text_obj(
+                engine,
+                theme,
+                doc,
+                obj,
+                y,
+                layout,
+                Some(selection),
+                QUOTE_INSET,
+                0.0,
+                page_w,
+            ),
+            wisp_doc::ObjKind::TaskItem => selection_rect_for_text_obj(
+                engine,
+                theme,
+                doc,
+                obj,
+                y,
+                layout,
+                Some(selection),
+                16.0,
+                task_checkbox_advance(layout),
+                page_w,
+            ),
+            _ => None,
+        };
+        if let Some(fragment) = fragment {
+            rect = Some(match rect {
+                Some(existing) => existing.union(fragment),
+                None => fragment,
+            });
+        }
+        y += object_height(engine, theme, obj, images, layout, page_w);
+    }
+
+    rect
 }
 
 fn object_height(
@@ -596,21 +1031,31 @@ fn object_height(
 ) -> f32 {
     match obj.kind {
         wisp_doc::ObjKind::Heading | wisp_doc::ObjKind::Paragraph | wisp_doc::ObjKind::Code => {
-            text_obj_height(engine, theme, obj, layout, 0.0, page_w)
+            text_obj_height(engine, theme, obj, layout, 0.0, 0.0, page_w)
         }
-        wisp_doc::ObjKind::Bullet | wisp_doc::ObjKind::TaskItem => {
-            text_obj_height(engine, theme, obj, layout, 16.0, page_w)
+        wisp_doc::ObjKind::Bullet => {
+            let prefix_w = text_prefix_advance(engine, theme, layout, "•  ");
+            text_obj_height(engine, theme, obj, layout, 16.0, prefix_w, page_w)
         }
+        wisp_doc::ObjKind::TaskItem => text_obj_height(
+            engine,
+            theme,
+            obj,
+            layout,
+            16.0,
+            task_checkbox_advance(layout),
+            page_w,
+        ),
         wisp_doc::ObjKind::Blockquote => {
-            text_obj_height(engine, theme, obj, layout, QUOTE_INSET, page_w)
+            text_obj_height(engine, theme, obj, layout, QUOTE_INSET, 0.0, page_w)
         }
-        wisp_doc::ObjKind::Table => text_obj_height(engine, theme, obj, layout, 0.0, page_w),
+        wisp_doc::ObjKind::Table => table_height(engine, theme, obj, layout),
         wisp_doc::ObjKind::Image => {
             if let wisp_doc::ObjData::Image { src, .. } = &obj.data {
                 images
                     .get(src)
                     .map(|img| {
-                        let w = (img.width as f32).min(720.0);
+                        let w = (img.width as f32).min(page_content_width(page_w));
                         w * img.height as f32 / img.width.max(1) as f32 + PARA_GAP
                     })
                     .unwrap_or_else(|| {
@@ -728,9 +1173,7 @@ pub fn hit_test_task_checkbox(
         let bottom = block_y + h;
         if target_y >= top && target_y <= bottom {
             if obj.kind == wisp_doc::ObjKind::TaskItem {
-                let st = style(layout.body_px, theme.muted);
-                let hit_x0 = MARGIN + 16.0;
-                let hit_x1 = hit_x0 + engine.measure("[x]", &st).width + 8.0;
+                let (hit_x0, hit_x1) = task_checkbox_hit_range(layout);
                 if x >= hit_x0 && x <= hit_x1 {
                     return Some(obj.id);
                 }
@@ -742,14 +1185,42 @@ pub fn hit_test_task_checkbox(
     None
 }
 
-fn selection_covers_obj(obj: &wisp_doc::Obj, selection: Option<wisp_doc::edit::ObjRange>) -> bool {
+fn block_end_offset(obj: &wisp_doc::Obj) -> usize {
+    if obj.kind.is_text_bearing() {
+        obj.text_len()
+    } else {
+        1
+    }
+}
+
+fn selection_covers_obj(
+    doc: &wisp_doc::Doc,
+    obj: &wisp_doc::Obj,
+    selection: Option<wisp_doc::edit::ObjRange>,
+) -> bool {
     let Some(range) = selection else {
         return false;
     };
-    range.from.obj == obj.id
-        && range.to.obj == obj.id
-        && range.from.offset == 0
-        && range.to.offset == obj.text_len()
+    let index = |id| {
+        doc.children(doc.root())
+            .iter()
+            .position(|&child| child == id)
+    };
+    let (Some(from), Some(to), Some(cur)) =
+        (index(range.from.obj), index(range.to.obj), index(obj.id))
+    else {
+        return false;
+    };
+    let lo = from.min(to);
+    let hi = from.max(to);
+    if cur < lo || cur > hi {
+        return false;
+    }
+    if from == to {
+        range.from.offset == 0 && range.to.offset == block_end_offset(obj)
+    } else {
+        true
+    }
 }
 
 fn paint_block_handle(canvas: &flux::Canvas, theme: Theme, y: f32, active: bool) {
@@ -781,6 +1252,67 @@ fn paint_drop_indicator(canvas: &flux::Canvas, theme: Theme, y: f32, page_w: f32
     canvas.fill_rect(x, y - 1.0, w, 2.0, theme.accent.with_alpha(190).to_flux());
 }
 
+fn paint_block_drag_preview(
+    canvas: &flux::Canvas,
+    theme: Theme,
+    cursor_y: f32,
+    block_h: f32,
+    page_w: f32,
+) {
+    let (x, _top, w, h) = block_surface_rect(cursor_y - 10.0, block_h, page_w);
+    let y = cursor_y - 10.0;
+    wisp_render::fill_round_rect(
+        canvas,
+        x,
+        y,
+        w,
+        h,
+        4.0,
+        theme
+            .background
+            .with_alpha(if theme.is_dark() { 172 } else { 205 })
+            .to_flux(),
+    );
+    wisp_render::stroke_round_rect(
+        canvas,
+        x,
+        y,
+        w,
+        h,
+        4.0,
+        theme.accent.with_alpha(140).to_flux(),
+        1.0,
+    );
+    canvas.fill_rect(x, y, 3.0, h, theme.accent.with_alpha(160).to_flux());
+    paint_block_handle(canvas, theme, y + 5.0, true);
+}
+
+fn set_atomic_block_caret(
+    caret: Option<wisp_doc::edit::ObjPos>,
+    selection: Option<wisp_doc::edit::ObjRange>,
+    obj: &wisp_doc::Obj,
+    y: f32,
+    height: f32,
+    width: f32,
+    caret_box: &mut Option<(f32, f32, f32)>,
+) {
+    if selection.is_some() {
+        return;
+    }
+    let Some(pos) = caret else {
+        return;
+    };
+    if pos.obj != obj.id {
+        return;
+    }
+    let x = if pos.offset == 0 {
+        MARGIN - 6.0
+    } else {
+        MARGIN + width + 6.0
+    };
+    *caret_box = Some((x, y, height.max(16.0)));
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn paint_note(
     canvas: &flux::Canvas,
@@ -797,12 +1329,14 @@ pub fn paint_note(
     layout: &Layout,
     hovered_block: Option<wisp_doc::ObjId>,
     drop_indicator: Option<DropIndicator>,
+    drag_preview: Option<(wisp_doc::ObjId, f32)>,
     caret_visible: bool,
 ) -> PageMetrics {
     let mut y = MARGIN - scroll_y;
     let mut caret_box: Option<(f32, f32, f32)> = None;
     let caret_advance = layout.lh(engine, &style(layout.body_px, theme.text));
     let segments = linear_segments(doc);
+    let mut drag_preview_height = None;
 
     for id in doc.children(doc.root()) {
         let obj = doc.get(*id);
@@ -814,8 +1348,14 @@ pub fn paint_note(
         {
             paint_drop_indicator(canvas, theme, y, page_w);
         }
-        let selected_block = selection_covers_obj(obj, selection);
-        if hovered_block == Some(obj.id) || selected_block {
+        let selected_block = selection_covers_obj(doc, obj, selection);
+        let hovered = hovered_block == Some(obj.id);
+        let block_h = object_height(engine, theme, obj, images, layout, page_w);
+        if drag_preview.is_some_and(|(dragged, _)| dragged == obj.id) {
+            drag_preview_height = Some(block_h);
+        }
+        paint_block_surface(canvas, theme, y, block_h, page_w, hovered, selected_block);
+        if hovered || selected_block {
             paint_block_handle(canvas, theme, y, selected_block);
         }
         y = match obj.kind {
@@ -834,6 +1374,7 @@ pub fn paint_note(
                     &obj_highlights,
                     &mut caret_box,
                     "",
+                    None,
                     0.0,
                     page_w,
                 )
@@ -853,6 +1394,7 @@ pub fn paint_note(
                     &obj_highlights,
                     &mut caret_box,
                     "•  ",
+                    None,
                     16.0,
                     page_w,
                 )
@@ -860,10 +1402,21 @@ pub fn paint_note(
             wisp_doc::ObjKind::Image => {
                 if let wisp_doc::ObjData::Image { alt, src } = &obj.data {
                     if let Some(img) = images.get(src) {
-                        let max_w = 720.0;
+                        let max_w = page_content_width(page_w);
                         let w = (img.width as f32).min(max_w);
                         let h = w * img.height as f32 / img.width.max(1) as f32;
+                        canvas.fill_rect(
+                            MARGIN - 4.0,
+                            y - 4.0,
+                            w + 8.0,
+                            h + 8.0,
+                            theme
+                                .muted
+                                .with_alpha(if theme.is_dark() { 28 } else { 18 })
+                                .to_flux(),
+                        );
                         canvas.draw_image(&img.image, MARGIN, y, w, h);
+                        set_atomic_block_caret(caret, selection, obj, y, h, w, &mut caret_box);
                         y + h + PARA_GAP
                     } else {
                         let label = if alt.is_empty() {
@@ -872,8 +1425,37 @@ pub fn paint_note(
                             format!("{alt}  {src}")
                         };
                         let st = style(layout.body_px, theme.muted);
-                        engine.draw(canvas, MARGIN, y, &label, &st);
-                        y + layout.lh(engine, &st) + PARA_GAP
+                        let m = engine.measure(&label, &st);
+                        let h = layout.lh(engine, &st);
+                        let box_w = page_content_width(page_w);
+                        canvas.fill_rect(
+                            MARGIN,
+                            y - 2.0,
+                            box_w,
+                            h + 4.0,
+                            theme
+                                .code_bg
+                                .with_alpha(if theme.is_dark() { 150 } else { 190 })
+                                .to_flux(),
+                        );
+                        canvas.fill_rect(
+                            MARGIN,
+                            y - 2.0,
+                            3.0,
+                            h + 4.0,
+                            theme.muted.with_alpha(120).to_flux(),
+                        );
+                        engine.draw(canvas, MARGIN + 12.0, y, &label, &st);
+                        set_atomic_block_caret(
+                            caret,
+                            selection,
+                            obj,
+                            y,
+                            h,
+                            m.width + 12.0,
+                            &mut caret_box,
+                        );
+                        y + h + PARA_GAP
                     }
                 } else {
                     y
@@ -894,14 +1476,15 @@ pub fn paint_note(
                     &obj_highlights,
                     &mut caret_box,
                     "",
+                    None,
                     QUOTE_INSET,
                     page_w,
                 )
             }
             wisp_doc::ObjKind::TaskItem => {
-                let prefix = match &obj.data {
-                    wisp_doc::ObjData::TaskItem { checked, .. } if *checked => "[x]  ",
-                    _ => "[ ]  ",
+                let checked = match &obj.data {
+                    wisp_doc::ObjData::TaskItem { checked, .. } => *checked,
+                    _ => false,
                 };
                 let obj_highlights = highlight_offsets_for_obj(&segments, obj, highlights);
                 paint_text_obj(
@@ -916,33 +1499,30 @@ pub fn paint_note(
                     selection,
                     &obj_highlights,
                     &mut caret_box,
-                    prefix,
+                    "",
+                    Some(checked),
                     16.0,
                     page_w,
                 )
             }
             wisp_doc::ObjKind::ThematicBreak => {
-                canvas.fill_rect(MARGIN, y + 8.0, 720.0, 1.0, theme.muted.to_flux());
+                let w = page_content_width(page_w);
+                canvas.fill_rect(
+                    MARGIN,
+                    y + 11.0,
+                    w,
+                    1.0,
+                    theme.muted.with_alpha(120).to_flux(),
+                );
+                set_atomic_block_caret(caret, selection, obj, y, 24.0, w, &mut caret_box);
                 y + 24.0
             }
             wisp_doc::ObjKind::Table => {
-                let obj_highlights = highlight_offsets_for_obj(&segments, obj, highlights);
-                paint_text_obj(
-                    canvas,
-                    engine,
-                    theme,
-                    doc,
-                    obj,
-                    y,
-                    layout,
-                    caret,
-                    selection,
-                    &obj_highlights,
-                    &mut caret_box,
-                    "",
-                    0.0,
-                    page_w,
-                )
+                let _ = (doc, highlights);
+                let next_y = paint_table_obj(canvas, engine, theme, obj, y, layout, page_w);
+                let w = page_content_width(page_w);
+                set_atomic_block_caret(caret, selection, obj, y, next_y - y, w, &mut caret_box);
+                next_y
             }
             _ => y,
         };
@@ -954,6 +1534,10 @@ pub fn paint_note(
         {
             paint_drop_indicator(canvas, theme, y, page_w);
         }
+    }
+
+    if let (Some((_, cursor_y)), Some(block_h)) = (drag_preview, drag_preview_height) {
+        paint_block_drag_preview(canvas, theme, cursor_y, block_h, page_w);
     }
 
     if let Some((cx, cy, ch)) = caret_box {
@@ -1020,6 +1604,7 @@ pub fn hit_test_note(
                     x,
                     layout,
                     0.0,
+                    0.0,
                     page_w,
                 )
             }
@@ -1032,6 +1617,7 @@ pub fn hit_test_note(
                 x,
                 layout,
                 16.0,
+                text_prefix_advance(engine, theme, layout, "•  "),
                 page_w,
             ),
             wisp_doc::ObjKind::Image => {
@@ -1069,6 +1655,7 @@ pub fn hit_test_note(
                 x,
                 layout,
                 QUOTE_INSET,
+                0.0,
                 page_w,
             ),
             wisp_doc::ObjKind::TaskItem => hit_test_text_obj(
@@ -1080,6 +1667,7 @@ pub fn hit_test_note(
                 x,
                 layout,
                 16.0,
+                task_checkbox_advance(layout),
                 page_w,
             ),
             wisp_doc::ObjKind::ThematicBreak => {
@@ -1094,17 +1682,18 @@ pub fn hit_test_note(
                     None
                 }
             }
-            wisp_doc::ObjKind::Table => hit_test_text_obj(
-                engine,
-                theme,
-                obj,
-                &mut line_y,
-                target_y,
-                x,
-                layout,
-                0.0,
-                page_w,
-            ),
+            wisp_doc::ObjKind::Table => {
+                let top = line_y;
+                line_y += table_height(engine, theme, obj, layout);
+                if target_y >= top && target_y <= line_y {
+                    Some(wisp_doc::edit::ObjPos {
+                        obj: obj.id,
+                        offset: 0,
+                    })
+                } else {
+                    None
+                }
+            }
             _ => None,
         };
         if let Some(byte) = hit {
@@ -1144,6 +1733,59 @@ mod tests {
             highlight_offsets_for_obj(&segments, doc.get(second), &highlights),
             vec![(0, 2, 123)]
         );
+    }
+
+    #[test]
+    fn text_runs_preserve_soft_break_newlines() {
+        let obj = Obj::paragraph(vec![Span::plain("first\nsecond")]);
+        let (text, runs) = text_and_runs_for_obj(&Layout::DEFAULT, Theme::light(), &obj);
+
+        assert_eq!(text, "first\nsecond");
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].lo, 0);
+        assert_eq!(runs[0].hi, text.len());
+    }
+
+    #[test]
+    fn table_helpers_read_typed_table_cells() {
+        let obj = Obj::table(
+            vec![wisp_doc::Align::None, wisp_doc::Align::Right],
+            vec![vec![Span::plain("Name")], vec![Span::plain("Status")]],
+            vec![vec![vec![Span::plain("wisp")], vec![Span::plain("ok")]]],
+        );
+
+        assert_eq!(table_columns(&obj), 2);
+        match &obj.data {
+            wisp_doc::ObjData::Table { rows, .. } => {
+                assert_eq!(table_cell_text(&rows[0][1]), "ok");
+            }
+            other => panic!("expected table, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn selection_covers_non_text_block_selection() {
+        let mut doc = Doc::new();
+        let rule = doc.push_child(doc.root(), Obj::thematic_break());
+        let selection = wisp_doc::edit::ObjRange {
+            from: wisp_doc::edit::ObjPos::start_of(rule),
+            to: wisp_doc::edit::ObjPos {
+                obj: rule,
+                offset: 1,
+            },
+        };
+
+        assert!(selection_covers_obj(&doc, doc.get(rule), Some(selection)));
+    }
+
+    #[test]
+    fn task_checkbox_hit_range_tracks_drawn_control_geometry() {
+        let layout = Layout::DEFAULT;
+        let (x0, x1) = task_checkbox_hit_range(&layout);
+
+        assert_eq!(x0, MARGIN + 16.0);
+        assert!(((x1 - x0) - task_checkbox_advance(&layout)).abs() < 0.001);
+        assert!(task_checkbox_advance(&layout) > task_checkbox_size(&layout));
     }
 }
 

@@ -232,6 +232,7 @@ fn render_sel_png(
         &page::Layout::DEFAULT,
         None,
         None,
+        None,
         true,
     );
     canvas.end();

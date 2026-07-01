@@ -6,7 +6,7 @@ and meanings; avoid the listed synonyms.
 | Term | Definition | Related |
 |------|------------|---------|
 | **Note** | wisp's unit of content: a `NoteId`, a Markdown body, and timestamps. | [API Reference](api.md) |
-| **NoteId** | A sortable, time-ordered 128-bit identifier the store uses as a stable key; the user never sees it. Avoid "filename". | [ADR-0002](../adr/0002-plain-markdown-managed-store.md) |
+| **NoteId** | A sortable, time-ordered 128-bit identifier the store uses as a stable key; the user never sees it. Avoid "filename". | [ADR-0010](../adr/0010-sqlite-store.md) |
 | **Store** | The component that owns note and media persistence so the user never files anything. | [Storage Model](../explanation/storage-model.md) |
 | **Block** | One renderable unit of a parsed note: heading, paragraph, bullet, code, or image. | [API Reference](api.md) |
 | **Span** | An inline run within a line, carrying bold/code styling. | [API Reference](api.md) |

@@ -101,32 +101,37 @@ A single note. Fields are public.
 
 ### `Store`
 
-The auto-managed note store. Notes are `<id>.md` under `<root>/notes/`;
-media are content-addressed under `<root>/media/`. See
-[ADR-0002](../adr/0002-plain-markdown-managed-store.md) and
+The auto-managed note store. Notes, trash state, aliases, groups, and
+crash-recovery drafts live in `<root>/wisp.db`; media are content-addressed
+under `<root>/media/`. See
+[ADR-0010](../adr/0010-sqlite-store.md) and
 [Storage Model](../explanation/storage-model.md). All fallible operations
 return `std::io::Result`.
 
 | Item | Signature | Notes |
 |------|-----------|-------|
-| `Store::open` | `fn(impl AsRef<Path>) -> io::Result<Store>` | Creates `notes/`, `trash/`, and `media/` |
+| `Store::open` | `fn(impl AsRef<Path>) -> io::Result<Store>` | Creates/opens `wisp.db` and `media/` |
+| `Store::acquire_lock` | `fn(&mut self) -> io::Result<()>` | Takes the store write lock; imports legacy sidecars once |
 | `Store::open_default` | `fn() -> io::Result<Store>` | `$XDG_DATA_HOME/wisp` or `~/.local/share/wisp` |
-| `Store::notes_dir` / `trash_dir` / `media_dir` | `fn(&self) -> &Path` | Storage directories |
+| `Store::notes_dir` / `trash_dir` | `fn(&self) -> &Path` | Compatibility accessors; notes/trash are DB state |
+| `Store::media_dir` | `fn(&self) -> &Path` | Content-addressed media directory |
 | `Store::create` | `fn(&self) -> Note` | A fresh note (not written until saved) |
-| `Store::save` | `fn(&self, &mut Note) -> io::Result<()>` | Atomic write; saving an empty note removes it |
+| `Store::save` | `fn(&self, &mut Note) -> io::Result<()>` | SQLite upsert; saving an empty note removes it |
 | `Store::load` | `fn(&self, NoteId) -> io::Result<Note>` | Reads a note by id |
-| `Store::trash` | `fn(&self, NoteId) -> io::Result<()>` | Move a note to `trash/`; idempotent for missing active notes |
+| `Store::trash` | `fn(&self, NoteId) -> io::Result<()>` | Sets the note's trashed flag |
 | `Store::delete` | `fn(&self, NoteId) -> io::Result<()>` | Idempotent |
 | `Store::list` | `fn(&self, &Aliases) -> io::Result<Vec<NoteMeta>>` | Most-recently-modified first; `NoteMeta.alias` populated from the map |
 | `Store::list_trash` | `fn(&self, &Aliases) -> io::Result<Vec<NoteMeta>>` | Trashed notes, most-recently-modified first |
 | `Store::search` | `fn(&self, &str, &Aliases) -> io::Result<Vec<NoteMeta>>` | Case-insensitive alias + title + body; empty query lists all |
-| `Store::load_aliases` | `fn(&self) -> Aliases` | Loads the alias map (empty if absent) |
-| `Store::save_aliases` | `fn(&self, &Aliases) -> io::Result<()>` | Atomic write |
+| `Store::load_aliases` | `fn(&self) -> Aliases` | Loads the alias map from SQLite (empty if absent) |
+| `Store::save_aliases` | `fn(&self, &Aliases) -> io::Result<()>` | Replaces the SQLite alias table |
 | `Store::set_alias` | `fn(&self, NoteId, &str, &mut Aliases) -> io::Result<()>` | Set/replace; empty `alias` clears the entry; persists |
 | `Store::clear_alias` | `fn(&self, NoteId, &mut Aliases) -> io::Result<()>` | Remove the alias if any; persists |
-| `Store::aliases_path` | `fn(&self) -> PathBuf` | `<root>/aliases` |
+| `Store::aliases_path` | `fn(&self) -> PathBuf` | Legacy import path, `<root>/aliases` |
+| `Store::load_groups` / `save_groups` | `fn(&self) -> Groups` / `fn(&self, &Groups) -> io::Result<()>` | Load/replace user-defined groups in SQLite |
+| `Store::save_draft` / `load_draft` / `discard_draft` | `fn(&self, NoteId, &str) -> io::Result<()>` / `fn(&self, NoteId) -> Option<String>` / `fn(&self, NoteId) -> io::Result<()>` | Crash-recovery draft rows |
 | `Store::add_media` | `fn(&self, &[u8], &str) -> io::Result<String>` | Stores a blob, returns `media/<hash>.<ext>` |
-| `Store::media_path` | `fn(&self, &str) -> PathBuf` | Resolves a media reference to an absolute path |
+| `Store::media_path` | `fn(&self, &str) -> Option<PathBuf>` | Resolves a media reference to an absolute path if it stays inside `media/` |
 | `Store::read_media` | `fn(&self, &str) -> io::Result<Vec<u8>>` | Reads a media blob |
 
 `NoteMeta` fields: `id: NoteId`, `title: String` (derived from the body),
@@ -136,10 +141,9 @@ the UI-facing title (`alias` if set, otherwise `title`).
 
 ### `Aliases`
 
-User-set note titles, persisted in a `<root>/aliases` sidecar file (one
-`<id>=<alias>` per line). See [ADR-0005](../adr/0005-aliases-sidecar.md).
-The map is forgiving: missing files and malformed lines are skipped on load,
-and empty/whitespace aliases clear the entry on insert.
+User-set note titles. `Store` persists aliases in SQLite; `Aliases` remains
+the in-memory map type and still has plain-file `load`/`save` helpers for
+legacy import and tests. Empty/whitespace aliases clear the entry on insert.
 
 | Item | Signature | Notes |
 |------|-----------|-------|
@@ -158,9 +162,16 @@ The store also persists user preferences via [`Settings`](#settings):
 `Store::settings_path`, `Store::load_settings` (defaults if absent), and
 `Store::save_settings`.
 
+### `Groups`
+
+User-defined note groups. `Store` persists groups in SQLite; `Groups` remains
+the in-memory map type and still has plain-file `load`/`save` helpers for
+legacy import and tests. A group is a named set of note ids, and notes can
+belong to any number of groups.
+
 ### `Settings`
 
-User preferences, persisted as a plain `key=value` file at the store root.
+User preferences, persisted as a plain `key=value` file in the config root.
 No graphics dependency, so the model stays headless and testable. Unknown keys
 are ignored and missing keys fall back to defaults. A legacy `dark=true|false`
 line is still honoured on load and maps onto `theme`.
