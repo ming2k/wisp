@@ -94,9 +94,13 @@ impl Db {
     }
 
     pub fn delete_permanently(&self, id: &str) -> rusqlite::Result<()> {
-        self.conn
-            .execute("DELETE FROM notes WHERE id = ?1", params![id])?;
-        Ok(())
+        self.transaction(|conn| {
+            conn.execute("DELETE FROM notes WHERE id = ?1", params![id])?;
+            conn.execute("DELETE FROM aliases WHERE note_id = ?1", params![id])?;
+            conn.execute("DELETE FROM group_notes WHERE note_id = ?1", params![id])?;
+            conn.execute("DELETE FROM drafts WHERE note_id = ?1", params![id])?;
+            Ok(())
+        })
     }
 
     pub fn load_note_body(&self, id: &str) -> rusqlite::Result<Option<String>> {
@@ -113,6 +117,19 @@ impl Db {
                 "SELECT modified_ms FROM notes WHERE id = ?1",
                 params![id],
                 |row| row.get(0),
+            )
+            .optional()
+    }
+
+    pub fn note_is_trashed(&self, id: &str) -> rusqlite::Result<Option<bool>> {
+        self.conn
+            .query_row(
+                "SELECT trashed FROM notes WHERE id = ?1",
+                params![id],
+                |row| {
+                    let trashed: i64 = row.get(0)?;
+                    Ok(trashed != 0)
+                },
             )
             .optional()
     }

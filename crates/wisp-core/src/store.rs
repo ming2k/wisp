@@ -126,8 +126,8 @@ impl Store {
                     if let Some(id) = NoteId::parse(val) {
                         if self
                             .db
-                            .load_note_body(&id.to_string())
-                            .is_ok_and(|b| b.is_some())
+                            .note_is_trashed(&id.to_string())
+                            .is_ok_and(|trashed| trashed == Some(false))
                         {
                             current = Some(id);
                         }
@@ -669,6 +669,41 @@ body text"
         t.store.save(&mut n).unwrap();
         assert!(t.store.load(n.id).is_err());
         assert!(t.store.list(&Aliases::new()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn session_ignores_trashed_current_note() {
+        let t = TempStore::new();
+        let mut n = t.store.create();
+        n.body = "# Trashed".to_string();
+        t.store.save(&mut n).unwrap();
+        t.store.save_session(Some(n.id)).unwrap();
+
+        assert_eq!(t.store.load_session(), Some(n.id));
+        t.store.trash(n.id).unwrap();
+
+        assert_eq!(t.store.load_session(), None);
+    }
+
+    #[test]
+    fn permanent_delete_removes_note_metadata() {
+        let t = TempStore::new();
+        let mut n = t.store.create();
+        n.body = "# Gone".to_string();
+        t.store.save(&mut n).unwrap();
+
+        let mut aliases = Aliases::new();
+        t.store.set_alias(n.id, "Pinned title", &mut aliases).unwrap();
+        let mut groups = Groups::new();
+        t.store.add_to_group("Pinned", n.id, &mut groups).unwrap();
+        t.store.save_draft(n.id, "draft body").unwrap();
+
+        t.store.delete_permanently(n.id).unwrap();
+
+        assert!(t.store.load(n.id).is_err());
+        assert_eq!(t.store.load_aliases().get(n.id), None);
+        assert!(!t.store.load_groups().contains("Pinned", n.id));
+        assert_eq!(t.store.load_draft(n.id), None);
     }
 
     #[test]

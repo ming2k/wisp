@@ -975,6 +975,7 @@ impl App {
             return;
         }
         self.stash.remove(&id);
+        self.note_bodies.remove(&id);
         if let Err(e) = store.discard_draft(id) {
             log::warn!("could not discard draft for trashed {id}: {e}");
         }
@@ -994,6 +995,9 @@ impl App {
         }
         self.save_session();
         self.refresh_notes();
+        if self.palette.open {
+            self.refresh_palette();
+        }
     }
 
     fn commit_alias(&mut self, id: NoteId, text: String) {
@@ -1058,6 +1062,9 @@ impl App {
             return;
         }
         self.refresh_notes();
+        if self.palette.open {
+            self.refresh_palette();
+        }
         // If the user was previewing the restored note, reopen it as a
         // normal editable note (clears viewing_trash via open_note).
         if self.viewing_trash && self.note.id == id {
@@ -1078,20 +1085,32 @@ impl App {
             log::error!("could not permanently delete note {id}: {e}");
             return;
         }
+        let aliases = store.load_aliases();
+        let groups = store.load_groups();
+        let next_note = if self.viewing_trash && self.note.id == id {
+            self.notes
+                .first()
+                .and_then(|(next_id, _)| store.load(*next_id).ok())
+        } else {
+            None
+        };
         if self.viewing_trash && self.note.id == id {
             // The note we were previewing is gone; switch to the most
             // recent remaining active note, or start a fresh blank one.
-            if let Some((next_id, _)) = self.notes.first().cloned() {
-                if let Ok(note) = store.load(next_id) {
-                    self.activate_editor(note);
-                } else {
-                    self.new_note();
-                }
+            if let Some(note) = next_note {
+                self.activate_editor(note);
             } else {
                 self.new_note();
             }
         }
+        self.stash.remove(&id);
+        self.note_bodies.remove(&id);
+        self.aliases = aliases;
+        self.groups = groups;
         self.refresh_notes();
+        if self.palette.open {
+            self.refresh_palette();
+        }
     }
 
     // ---- clipboard (Ctrl+C / X / V) ---------------------------------
